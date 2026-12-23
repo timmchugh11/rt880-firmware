@@ -1,0 +1,25 @@
+[package]
+name = "rt880-app"
+version = "0.1.0"
+edition = "2021"
+publish = false
+description = "An unofficial RT-880 firmware's UI: Ferrite's look and navigation on the RT-880's keys, one no_std state machine"
+
+[features]
+# The transmitter. Without it (the default) the image is receive only: the key-up isn't compiled in, and the radio side's
+# guard refuses every transmit value, proved as it is compiled.
+transmit = []
+# The cable's DEBUG message whole: register writes, the receiver paused, crashes on purpose. For development and the RF
+# bench, never in an image for others: without it only what is read is answered.
+diag = []
+# The RF bench's image: it transmits dry only (the PA's path and drive held off by the radio side's guard, whatever keys
+# it), and can be keyed over the cable (bench.rs). Never in the image for everyday use.
+tx-bench = ["transmit", "diag"]
+
+[dependencies]
+ferrite-ui.workspace = true
+ferrite-core.workspace = true
+ferrite-app.workspace = true
+si4732.workspace = true
+uradio-bus.workspace = true
+ufmt.workspace = true

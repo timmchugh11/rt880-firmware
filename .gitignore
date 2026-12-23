@@ -1,0 +1,8 @@
+/target
+/dist
+/linktest/target
+/shots
+__pycache__/
+*.bin
+*.880spi
+*.wav

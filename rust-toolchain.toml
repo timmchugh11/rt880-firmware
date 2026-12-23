@@ -1,0 +1,6 @@
+# Ferrite's pinned nightly (its size flags need it): rustc 1.102.0-nightly (2026-12-04).
+[toolchain]
+channel = "nightly-2026-12-05"
+components = ["rust-src", "llvm-tools"]
+targets = ["thumbv7em-none-eabihf"]
+profile = "minimal"

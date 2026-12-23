@@ -1,0 +1,21 @@
+[package]
+name = "rt880-sim"
+version = "0.1.0"
+edition = "2021"
+publish = false
+description = "Desktop simulator for the rt880-ui firmware's UI: a window, or a scripted walkthrough as PNGs"
+
+[features]
+# the screens of a build that transmits; the simulator sends nothing. --no-default-features: the receive-only build's
+default = ["transmit"]
+transmit = ["rt880-app/transmit"]
+tx-bench = ["transmit", "rt880-app/tx-bench"]
+
+[dependencies]
+rt880-app = { path = "../app" }
+ferrite-ui = { workspace = true, features = ["std"] }
+ferrite-core.workspace = true
+ferrite-app.workspace = true
+# The same two Ferrite's own simulator uses.
+png = "0.17"
+minifb = "0.27"

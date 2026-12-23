@@ -1,0 +1,39 @@
+[package]
+name = "rt880-linktest"
+version = "0.1.0"
+edition = "2021"
+publish = false
+description = "The RT-880 link tested against Ferrite Console's own client code and Ferrite's own radio side"
+
+# Its own workspace: Console's core builds against the Ferrite clone beside it (../ferrite), and ferrite-ui allows only
+# one copy in a build (`links`), so here the prototype's pinned git Ferrite is patched to that same clone. Its crates
+# must stay at the tag the prototype pins (v0.9.17; the tests check the version).
+[workspace]
+
+[patch."https://github.com/FerriteFW/ferrite"]
+ferrite-ui = { path = "../../ferrite/crates/ferrite-ui" }
+ferrite-core = { path = "../../ferrite/crates/ferrite-core" }
+ferrite-app = { path = "../../ferrite/crates/ferrite-app" }
+si4732 = { path = "../../ferrite/drivers/si4732" }
+uradio-bus = { path = "../../ferrite/drivers/bus" }
+
+[features]
+# The tests are of the build that transmits. tests/rxonly.rs: cargo test --no-default-features --test rxonly
+default = ["transmit"]
+transmit = ["rt880-app/transmit"]
+# tests/bench.rs: cargo test --features tx-bench --test bench
+tx-bench = ["transmit", "rt880-app/tx-bench"]
+
+[dev-dependencies]
+rt880-app = { path = "../app" }
+# Ferrite Console's protocol core (the local clone, unchanged, used as a library): its client session, its answer
+# parsers, and RadioSide (Ferrite's real radio-side link session over a memory store). It builds against the Ferrite
+# clone beside it (../ferrite), identical in code to the v0.9.17 tag the prototype pins.
+ferrite-console-core = { path = "../../console/core" }
+# Those same Ferrite crates, to decode our records and seed RadioSide with them.
+ferrite-app-c = { package = "ferrite-app", path = "../../ferrite/crates/ferrite-app" }
+ferrite-core-c = { package = "ferrite-core", path = "../../ferrite/crates/ferrite-core" }
+ferrite-ui-c = { package = "ferrite-ui", path = "../../ferrite/crates/ferrite-ui", features = ["std"] }
+# The SI4732's driver and its bus, for the broadcast receiver's tests.
+si4732 = { path = "../../ferrite/drivers/si4732" }
+uradio-bus = { path = "../../ferrite/drivers/bus" }

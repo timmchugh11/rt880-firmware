@@ -1,0 +1,227 @@
+//! A setting's value editor: Ferrite's card with the value large, its choices, the help, and the list going on
+//! under it (as Ferrite's 0 1 Squelch screen). UP and DOWN change it live, MENU keeps it, EXIT puts it back.
+use crate::digits::DIG_46;
+use crate::draw::*;
+use crate::keys::{Ev, Key};
+use crate::menu;
+use crate::model::*;
+use crate::{App, Screen};
+use ferrite_ui::canvas;
+use ferrite_ui::fonts::{BODY, BODY_B, TITLE};
+use ferrite_ui::gfx::*;
+use ferrite_ui::panel::W;
+use ferrite_ui::text::Buf;
+use ferrite_ui::widgets as w;
+
+const CARD_Y: i32 = 46;
+const CARD_H: i32 = 160;
+
+pub(crate) fn open(app: &mut App, it: Item) {
+    if app.refused(it) {
+        return;
+    }
+    app.edit_val = app.get(it);
+    app.edit_orig = app.edit_val;
+    app.edit_slot = app.slots[app.active as usize];
+    app.go(Screen::Edit(it));
+}
+
+fn bounds(it: Item) -> (u8, u8) {
+    match it.opts() {
+        Opts::List(l) => (0, l.len() as u8 - 1),
+        Opts::Range(lo, hi) => (lo, hi),
+    }
+}
+
+pub(crate) fn key(app: &mut App, it: Item, ev: Ev) {
+    match ev {
+        Ev::Down(Key::Up) | Ev::Repeat(Key::Up) => change(app, it, 1),
+        Ev::Down(Key::Down) | Ev::Repeat(Key::Down) => change(app, it, -1),
+        Ev::Short(Key::Digit(d)) => {
+            let (lo, hi) = bounds(it);
+            if matches!(it.opts(), Opts::Range(..)) && d >= lo && d <= hi {
+                set(app, it, d);
+            }
+        }
+        Ev::Short(Key::Menu) => {
+            app.back();
+            if it == Item::Offset && app.edit_val == SPLIT {
+                return crate::entry::open(app, crate::entry::For::Split, None);
+            }
+            crate::chans::keep(app, it);
+            if it == Item::PowerOn && app.edit_val == 2 {
+                let t = app.set.pon_text;
+                crate::text::open(app, crate::text::TextFor::PowerOn, t.as_bytes());
+            }
+        }
+        Ev::Short(Key::Exit) => {
+            let o = app.edit_slot;
+            app.back();
+            if app.edit_val == app.edit_orig && !it.per_slot() {
+                return;
+            }
+            app.put(it, app.edit_orig);
+            // a slot's value the list doesn't have (a channel's -4.6 MHz shift, its tones, DMR): as it was, not the
+            // nearest in the list
+            app.unput(it, o);
+        }
+        Ev::Long(Key::Exit) => app.home(),
+        _ => {}
+    }
+}
+
+/// The slot's value when the editor opened isn't one of the list's.
+fn raw(app: &App, it: Item) -> bool {
+    let s = app.edit_slot;
+    match it {
+        Item::Mode => !MODE_IDS.contains(&s.mode),
+        Item::Tones => !TONE_IDS.contains(&s.tone) || s.tone != s.rx_tone,
+        Item::Offset => s.split || !OFFSET_IDS.contains(&s.offset),
+        _ => false,
+    }
+}
+
+/// The choices the slot's frequency leaves of its Mode or Step list, None for a setting with all of its own.
+pub(crate) fn choices(app: &App, it: Item) -> Option<&'static [u8]> {
+    let sl = &app.slots[app.active as usize];
+    match it {
+        Item::Mode => Some(sl.modes(app.ssb_patch() == crate::ssb::State::Verified)),
+        Item::Step => Some(sl.steps()),
+        _ => None,
+    }
+}
+
+/// The one `d` on from `v` in `l`, round its ends (from its start or end when `v` isn't there).
+pub(crate) fn next_of(l: &[u8], v: u8, d: i32) -> u8 {
+    let i = l.iter().position(|&x| x == v).map_or(if d > 0 { d - 1 } else { d }, |i| i as i32 + d);
+    l[i.rem_euclid(l.len() as i32) as usize]
+}
+
+fn change(app: &mut App, it: Item, d: i32) {
+    if let Some(l) = choices(app, it) {
+        return set(app, it, next_of(l, app.edit_val, d));
+    }
+    let (lo, hi) = bounds(it);
+    let span = (hi - lo + 1) as i32;
+    let v = lo as i32 + (app.edit_val as i32 - lo as i32 + d).rem_euclid(span);
+    set(app, it, v as u8);
+}
+
+fn set(app: &mut App, it: Item, v: u8) {
+    app.edit_val = v;
+    app.put(it, v);
+    app.part = true;
+}
+
+pub(crate) fn draw(app: &App, lcd: &mut AnyPanel<'_>, it: Item, d: Draw) {
+    if d == Draw::Live {
+        return;
+    }
+    let mut parent = app.nav[app.depth - 2];
+    // opened by a held digit on home: its place in Quick
+    if parent.s == Screen::Home {
+        (parent.s, parent.sel) = (Screen::Quick, menu::QUICK.iter().position(|e| matches!(e.act, menu::Act::Set(i) if i == it)).unwrap_or(0) as u16);
+    }
+    let n = menu::num(parent.s, parent.sel as usize, menu::list(app, parent.s).len());
+    if d == Draw::Full {
+        if it.per_slot() {
+            slot_line(app, lcd);
+        } else {
+            let mut p = Buf::<16>::new();
+            menu::path(parent.s, n, &mut p);
+            header(lcd, b"Setting", p.as_bytes());
+        }
+    }
+    if d == Draw::Full || it == Item::Mode {
+        rows_below(app, lcd, parent.s, parent.sel as usize); // the step goes with the mode
+    }
+    card(app, lcd, it, n);
+}
+
+fn card(app: &App, lcd: &mut AnyPanel<'_>, it: Item, n: u8) {
+    let v = app.edit_val;
+    let mut title = Buf::<24>::new();
+    title.push(&[b'0' + n]);
+    title.push(b" ");
+    title.push(it.name().as_bytes());
+    let mut right = Buf::<24>::new();
+    right.push(b"default ");
+    let first = match (it, choices(app, it)) {
+        (Item::Mode, Some(l)) => l[0], // FM, and AM where it isn't
+        (Item::Step, _) => app.slots[app.active as usize].first_step(),
+        _ => it.default(),
+    };
+    right.push(value_text(it, first).as_bytes());
+    if it.per_slot() {
+        right.push(" · VFO".as_bytes());
+    }
+    // not in the list, and not changed yet: what it is
+    let val = match (it, v == app.edit_orig && raw(app, it)) {
+        (Item::Offset, true) => Buf::from(shift_text(app.edit_slot.offset, app.edit_slot.split).as_bytes()),
+        (Item::Tones, true) => Buf::from(tone_text(app.edit_slot.tone).as_bytes()),
+        (Item::Mode, true) => Buf::from(mode_name(app.edit_slot.mode).as_bytes()),
+        _ => value_text(it, v),
+    };
+    let opts = it.opts();
+    let (y, h) = (CARD_Y, CARD_H);
+    canvas::banded(lcd, 0, y, W, h, BG, |b| {
+        card_frame(b, y, h, BLUE, true);
+        b.text4(16, y + 18, title.as_bytes(), &BODY_B, TEXT, SURFACE);
+        b.text4_aligned(224, y + 18, Align::Right, right.as_bytes(), &BODY, SUB, SURFACE);
+        match opts {
+            Opts::Range(lo, hi) => {
+                b.text4_aligned(W / 2, y + 74, Align::Center, val.as_bytes(), &DIG_46, FREQ, SURFACE);
+                let vw = text4_width(val.as_bytes(), &DIG_46);
+                b.tri(W / 2 - vw / 2 - 22, y + 44, 9, 2, SUB);
+                b.tri(W / 2 + vw / 2 + 13, y + 44, 9, 3, SUB);
+                let k = (hi - lo + 1) as i32;
+                let pitch = 208 / k;
+                for i in 0..k {
+                    let x = 16 + i * pitch;
+                    let on = lo as i32 + i <= v as i32;
+                    b.fill_r(x, y + 84, pitch - 5, 5, 2, if on { BLUE } else { LINE });
+                    let lab = value_text(it, lo + i as u8);
+                    let c = if lo as i32 + i == v as i32 { TEXT } else { SUB };
+                    b.text4_aligned(x + (pitch - 5) / 2, y + 104, Align::Center, lab.as_bytes(), &BODY, c, SURFACE);
+                }
+            }
+            Opts::List(l) => {
+                b.text4_aligned(W / 2, y + 62, Align::Center, val.as_bytes(), &TITLE, FREQ, SURFACE);
+                let vw = text4_width(val.as_bytes(), &TITLE);
+                b.tri(W / 2 - vw / 2 - 20, y + 50, 9, 2, SUB);
+                b.tri(W / 2 + vw / 2 + 11, y + 50, 9, 3, SUB);
+                let mut items: [&[u8]; 8] = [b""; 8];
+                let own = choices(app, it);
+                let k = own.map_or(l.len(), |c| c.len()).min(8);
+                for (i, s) in items[..k].iter_mut().enumerate() {
+                    *s = l[own.map_or(i, |c| c[i] as usize)].as_bytes();
+                }
+                let on = own.map_or(Some(v as usize), |c| c.iter().position(|&x| x == v));
+                w::chips_sel(b, 16, y + 80, 208, &items[..k], on, SURFACE);
+            }
+        }
+        // Under the scale (a range) or the chips (a list), to the card's foot: three lines after chips, two after a scale.
+        let base = if matches!(opts, Opts::Range(..)) { y + 127 } else { y + 119 };
+        // below 30 MHz without the patch: why three modes are missing
+        let no_ssb = it == Item::Mode && app.slots[app.active as usize].f < crate::ssb::TOP && app.ssb_patch() == crate::ssb::State::Missing;
+        let help = if no_ssb { "USB, LSB and CW need the SSB patch: not installed." } else { it.help() };
+        w::wrap(b, 16, 208, base - 13, y + h - 3, base, 15, help.as_bytes(), &BODY, TEXT, SURFACE);
+    });
+}
+
+/// The parent list's next rows under the card, as Ferrite's editor keeps them in view.
+fn rows_below(app: &App, lcd: &mut AnyPanel<'_>, ps: Screen, psel: usize) {
+    let ents = menu::list(app, ps);
+    for k in 0..4usize {
+        let i = psel + 1 + k;
+        let y = CARD_Y + CARD_H + 4 + k as i32 * 22;
+        if i < ents.len() {
+            let e = &ents[i];
+            let v = menu::row_value(app, e);
+            let grey = menu::greyed(app, e).is_some();
+            w::list_row(lcd, y, 22, &w::Row { num: Some(menu::num(ps, i, ents.len())), name: e.name.as_bytes(), value: v.as_bytes(), dot: false, selected: false, grey }, w::Cue::default(), false);
+        } else {
+            lcd.fill(0, y, W, 22, BG);
+        }
+    }
+}

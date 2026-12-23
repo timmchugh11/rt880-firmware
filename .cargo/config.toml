@@ -1,0 +1,12 @@
+# The embedded build (the RT-880's Cortex-M4): Ferrite's own size flags, plus stack sizes for the report.
+# The last two save 2.6 KB (v0.67): addresses close to each other are made from one base (consthoist-gep), and code is
+# put in line only where that is no bigger (inline-threshold). They cost 88 bytes of stack and 0.6 ms of a Home redraw.
+[target.thumbv7em-none-eabihf]
+rustflags = ["-C", "link-arg=-Tlink.x", "-C", "target-cpu=cortex-m4", "-Zlocation-detail=none",
+             "-Zunstable-options", "-Cpanic=immediate-abort", "-C", "link-arg=--icf=all",
+             "-C", "llvm-args=-enable-machine-outliner=never", "-Zmir-opt-level=1", "-Zemit-stack-sizes",
+             "-C", "llvm-args=-consthoist-gep=true", "-C", "llvm-args=-inline-threshold=0"]
+
+[alias]
+# The desktop simulator: `cargo sim` opens a window, `cargo sim shots` writes the walkthrough PNGs.
+sim = ["run", "--release", "-p", "rt880-sim", "--"]
