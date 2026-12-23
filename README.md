@@ -29,7 +29,7 @@ doesn't support it: please don't take its faults to them. What is known of the R
 | The zone editor, key lock modes, DTMF memories, home layouts | Automatic tests; little or no use on the radio |
 | Airband AM | Built; no station heard yet |
 | AM, USB, LSB and CW below 30 MHz (the SI4732; SSB needs the patch the stock firmware leaves in the radio) | Built; no antenna to try it with |
-| RT880 Console, a program for the PC: channels, settings, live screen, sound, updates over the cable | Daily use, but **not public yet**. Until it is, channels are made on the radio: tune to one, then hold 9 |
+| [RT880 Console](https://github.com/timmchugh11/rt880-console-app), a program for the PC: channels, settings, live screen, sound, updates over the cable | Daily use |
 | Transmit FM and NFM on 2 m and 70 cm, tones, DTMF, end tone, 1750 Hz | Works, used on the air. Not in this release: [why](#why-it-doesnt-transmit) |
 
 Not there: GPS, APRS and other digital modes, Bluetooth, transmitting on HF or 800 MHz.

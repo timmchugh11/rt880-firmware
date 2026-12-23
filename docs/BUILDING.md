@@ -16,7 +16,7 @@ That is the firmware. Ferrite's libraries are fetched from its own repository at
 | (none) | Receive only |
 | `--transmit` | It can transmit. Not released: read [VALIDATION.md](VALIDATION.md) first |
 | `--diag` | The cable's whole DEBUG message ([TOOLS.md](TOOLS.md)): for development and the bench |
-| `--bench` | RT880 Bench's image: keyed over the cable, with the power stage held off |
+| `--bench` | An image for a test bench: keyed over the cable, with the power stage held off |
 | `--quick` | Without the tests |
 
 ## The same file each time
@@ -25,14 +25,18 @@ The same source gives the same bytes, in any folder. `build.py` prints the file'
 
 ## The tests
 
-They check the firmware against RT880 Console's and Ferrite's own code, which have to be beside it. **RT880 Console isn't public yet,** so for now only the maintainer can run these;
-`python tools/test_flash.py`, the installer's own, runs anywhere. This is how it will be laid out:
+They check the firmware against RT880 Console's and Ferrite's own code, which have to be beside it, in folders of these names. `python tools/test_flash.py`, the installer's own, needs neither.
 
 ```
 somewhere/
   firmware/     this repository
   console/      RT880 Console
-  ferrite/      Ferrite v0.9.17 with Console's patches/ferrite-radio-rt880.patch (Console's README says how)
+  ferrite/      Ferrite v0.9.17 with Console's patches/ferrite-radio-rt880.patch
+```
+
+```sh
+git clone https://github.com/timmchugh11/rt880-console-app console
+node console/tools/setup-ferrite.mjs                   # makes ferrite/
 ```
 
 ```sh

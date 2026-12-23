@@ -14,8 +14,8 @@ v0.82, worst first. What was never tried is in [VALIDATION.md](VALIDATION.md).
 5. **A restart that isn't a crash, with PTT held,** ends in the bootloader: dark, until the radio is switched off and on.
 6. **No hardware watchdog,** on purpose: it would reset the bootloader in the middle of an update. A processor stopped dead stays so until it is switched off. The transmitter's
    own clock runs apart from the main program, but on the same processor.
-7. **The clock gains some 6 minutes a day,** and starts unset. Only RT880 Console, the PC program, sets it, and that isn't public yet: until then the radio shows no
-   time. These documents mention Console in places.
+7. **The clock gains some 6 minutes a day,** and starts unset. Only [RT880 Console](https://github.com/timmchugh11/rt880-console-app), the PC program, sets it, each
+   time it connects. Until then the radio shows no time.
 8. **The S-meter's dBm** can be 10 dB out: never checked against a known signal.
 9. **Airband AM** gave only hiss so far; no station near enough to say why.
 10. **A radio whose flash memory isn't the Puya part** tried here (JEDEC 0x856016) receives, but saves nothing and can't take its fonts.

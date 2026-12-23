@@ -33,7 +33,7 @@ v0.82's receive-only build went on the radio on 2026-12-23. The other results ar
 | Hours of random keys, calls and cable traffic; the clock's wrap at 49.7 days | Pass | Tests |
 | Power lost at every step of a write: at most the change being made is lost | Pass | Tests |
 | Install over the cable, read back; channels, settings and calibration the same before and after | Pass | v0.80 to v0.82, byte for byte |
-| Install with PTT held at switch-on, the way a first install goes | Pass | v0.82: this release's file with this installer, read back the same; channels and calibration unchanged. The radio had this firmware before, not Radtel's |
+| Install with PTT held at switch-on, the way a first install goes | Pass | v0.82: this release's file with this installer, read back the same; channels and calibration unchanged. The radio had this firmware before, not Radtel's. RT880 Console's Windows program did the same with v0.81 |
 | The installer writing the fonts onto a radio that has none | Tests | Its look at the area first, and the order it erases in, are new and were tried against a model of the radio only |
 | A crash restarts the radio | Pass | v0.81: about 3 s after a fault, 30 s after the program stops. With PTT held: untested |
 | A whole day without a restart | Not done yet | |

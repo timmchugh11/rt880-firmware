@@ -1,6 +1,6 @@
 # Where it comes from
 
-For rt880-ui. RT880 Console and RT880 Bench have their own. What is there and what the licences say; not legal advice.
+For rt880-ui. RT880 Console has its own. What is there and what the licences say; not legal advice.
 
 ## Used under a licence
 

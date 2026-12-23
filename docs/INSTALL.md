@@ -22,13 +22,15 @@ Close any other program that uses the cable.
 
 If it stops part way: switch the radio off, and start again at 1. The part that does this is never overwritten.
 
+**With a program instead:** [RT880 Console](https://github.com/timmchugh11/rt880-console-app)'s Firmware page does the same steps from the same file, under **First install and Recover**.
+
 ## After it starts
 
 - MENU 0 9 8 (About): the version, "RX only", and **Bootloader: Known**. If it says *Untried*, your radio isn't quite the one this was made on. It
   receives, but never transmits. Please open an issue saying so.
 - MENU 0 9 4: your region.
-- The channels there are examples, and receive only. Make your own on the radio: tune to it, then hold 9 on the home screen. RT880 Console, the PC program for it, isn't public yet.
+- The channels there are examples, and receive only. Make your own on the radio: tune to it, then hold 9 on the home screen. Or on the computer with [RT880 Console](https://github.com/timmchugh11/rt880-console-app): channels, zones, settings and the clock.
 
 ## Updating
 
-With this firmware running, no PTT: `python tools/rt880_flash.py PORT NEW-FILE.bin`. Channels and settings stay.
+With this firmware running, no PTT: `python tools/rt880_flash.py PORT NEW-FILE.bin`, or RT880 Console's Firmware page. Channels and settings stay.

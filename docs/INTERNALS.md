@@ -4,7 +4,7 @@ The cable link, the storage and the fonts. The version numbers say when somethin
 
 ## Console link
 
-RT880 Console, the PC program, isn't public yet.
+Console is [RT880 Console](https://github.com/timmchugh11/rt880-console-app), the PC program.
 
 `app/src/link.rs` speaks Ferrite's link protocol v1: COBS frames with a CRC-16, at 115200 on the cable. The codec
 is `ferrite-core::link`. Every record is written field by field through ferrite-app's `Persist`, in the order
