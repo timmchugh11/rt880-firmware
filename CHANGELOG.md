@@ -1,5 +1,12 @@
 # Changelog
 
+## v0.88 (the source alone so far, 2026-12-24; the newest download is v0.87)
+
+- **The APRS stations heard** ([APRS.md](docs/APRS.md)): MENU 0 5 1 lists the last 24, with position, course, altitude, path and comment, as Ferrite's two pages do.
+  They are forgotten when the radio is switched off. RT880 Console 0.3.0 shows them too.
+- The page of the keys (# on home) and the hints under six screens moved to the flash memory with the help texts. An install writes them by itself; without them they are empty.
+- Five of the cable's DEBUG commands, for measurements finished long ago, are gone.
+
 ## v0.87 (public beta, 2026-12-24)
 
 - **APRS messages** ([APRS.md](docs/APRS.md)): with APRS mode on (MENU 0 5 3, off by default) messages sent to your callsign are shown and kept. This build receives only,

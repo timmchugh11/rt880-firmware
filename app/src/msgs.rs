@@ -10,6 +10,7 @@ use crate::keys::{Ev, Key};
 use crate::model::*;
 use crate::store::{le32, MESSAGES, MS_REC};
 use crate::text::{self, TextFor};
+use crate::heard::{self, Heard};
 use crate::{tx, App, Note, Screen};
 use ferrite_ui::fonts::{BODY, BODY_B, MENU, TITLE};
 use ferrite_ui::gfx::*;
@@ -57,22 +58,6 @@ pub(crate) struct Msg {
     at: u32,
 }
 
-/// The stations heard since the start, the newest first (Ferrite's heard list, as far as home's card shows it), and how many;
-/// one that has gone from the end of the list and is heard again counts again.
-pub(crate) struct Stations {
-    pub n: u16,
-    pub list: [(Call, u32); 24],
-}
-
-impl Stations {
-    fn hear(&mut self, call: &Call, now_s: u32) {
-        let known = self.list.iter().position(|s| s.0 == *call);
-        self.n = self.n.saturating_add(known.is_none() as u16);
-        self.list[..=known.unwrap_or(23)].rotate_right(1);
-        self.list[0] = (*call, now_s);
-    }
-}
-
 /// The messages' pages, and APRS mode's own state.
 pub(crate) struct Msgs {
     /// Who the message being written is to.
@@ -82,7 +67,7 @@ pub(crate) struct Msgs {
     /// Seconds since the start, and when the last began.
     pub s: u32,
     at: u32,
-    pub stations: Stations,
+    pub heard: Heard,
     /// Messages to us not opened yet, and whether that is counted.
     pub unread: u8,
     counted: bool,
@@ -90,7 +75,7 @@ pub(crate) struct Msgs {
 
 impl Msgs {
     pub const fn new() -> Self {
-        Msgs { to: Buf::new(), own: None, s: 0, at: 0, stations: Stations { n: 0, list: [(Buf::new(), 0); 24] }, unread: 0, counted: false }
+        Msgs { to: Buf::new(), own: None, s: 0, at: 0, heard: Heard::new(), unread: 0, counted: false }
     }
 }
 
@@ -225,7 +210,7 @@ impl App {
             return;
         }
         if let Some(rx) = self.aprs.receive(frame, me.as_bytes(), self.msgs.s) {
-            self.msgs.stations.hear(&rx.from, self.msgs.s);
+            heard::hear(self, frame);
             got(self, &rx);
         }
     }
@@ -271,6 +256,10 @@ pub(crate) fn tick(app: &mut App) {
         return;
     }
     (app.msgs.at, app.msgs.s) = (app.now.wrapping_sub(dt % 1000), app.msgs.s.wrapping_add(dt / 1000));
+    // (the ages on the stations' pages)
+    if app.msgs.s % 60 < dt / 1000 {
+        app.part |= matches!(app.cur().s, Screen::Heard | Screen::Station);
+    }
     let me = app.me();
     while let Some((peer, _)) = app.aprs.failed(me.as_bytes(), app.msgs.s) {
         changed(app);

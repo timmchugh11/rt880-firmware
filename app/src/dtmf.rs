@@ -2,6 +2,7 @@
 //! tones); hold MENU keeps the digits as a memory. And the memories (A15, MENU 0 8 5 2): 16 of up to 16 symbols, each
 //! with a name; MENU or its digit opens one in the dialer, to send or change it, # names it, * clears it.
 use crate::draw::*;
+use crate::helptext::{self, words};
 use crate::keys::{Ev, Key};
 use crate::model::*;
 use crate::{App, Screen};
@@ -134,7 +135,7 @@ pub(crate) fn list_draw(app: &App, lcd: &mut AnyPanel<'_>, d: Draw) {
         let (l, v) = row_text(app, i as u8);
         row(lcd, vi, None, l.as_bytes(), v.as_bytes(), i == nav.sel as usize, false, cue(top, DTMF_MEMS as usize));
     }
-    help(lcd, b"MENU opens one; # names it; * clears it.", b"MENU 0 8 5 2");
+    help_at(lcd, words::MEMORIES, b"MENU 0 8 5 2");
 }
 
 pub(crate) fn key(app: &mut App, ev: Ev) {
@@ -232,6 +233,6 @@ pub(crate) fn draw(app: &App, lcd: &mut AnyPanel<'_>, d: Draw) {
         canvas::banded(lcd, 0, 128, W, 18, BG, |b| {
             b.text4(8, 141, l.as_bytes(), &BODY, SUB, BG);
         });
-        w::help_box(lcd, w::HINT_Y - 52, 48, b"Hold 1-4 for A-D. Hold MENU keeps it as a memory.", b"MENU 0 8 5 1");
+        w::help_box(lcd, w::HINT_Y - 52, 48, helptext::read(words::DIALER, &mut [0; helptext::MAX]), b"MENU 0 8 5 1");
     }
 }

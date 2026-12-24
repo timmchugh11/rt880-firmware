@@ -37,17 +37,15 @@ Message type 0x7E, this firmware's own. **A normal build answers only 18, 19 and
 - 01 on/off: pause the receiver loop.
 - 02 chip reg: read a BK4819 register.
 - 03 chip reg lo hi: write a BK4819 register. It goes through the transmit guard and is refused while transmitting.
-- 10-13: the SI4732's I2C write and read, its reset line, its state (0 off, 1 booting, 2 warming, 3 on, 4 tuning,
+- 13: the SI4732's state (0 off, 1 booting, 2 warming, 3 on, 4 tuning,
   5 seeking, 6 the SSB patch going in; then its last error, the error count and the part number).
 - 14: the receiver's state.
-- 15: the side-key ladder.
 - 16: the battery.
 - 17: the transmit calibration.
 - 18: the stack.
 - 19: this start: the reset flags, whether PTT was found locked, the crash before it, the keys ignored.
 - 1A addr n: the CRC-32 of the MCU's flash (the flasher's check).
 - 1B n: the transmitter's own clock tried (1 PTT let go, 2 the main loop stopped, 3 the time limit). Nothing is keyed.
-- 1C ...: how the squelch opens after a retune or a wake, a sample a millisecond (with the receiver loop paused, 01).
 - 1D: Battery Save since the start (ms asleep and awake, wakes, looks), the receiver's state, the screen's light, ms the
   processor slept, the main loop's passes, the clock.
 - 1E s: carriers hidden from the receiver loop for s seconds (60 at the most), so a signal can be made to appear.
@@ -55,6 +53,9 @@ Message type 0x7E, this firmware's own. **A normal build answers only 18, 19 and
 - 20 s c: DTMF code c for the event log, as if slot s had heard it.
 - 21: the event log emptied (not while transmitting).
 - 22: the last key-up's registers as the chip had them (v0.80): REG_36, REG_33, REG_43, REG_40. Zeros: none, or it was refused.
+
+10 to 12 (the SI4732's I2C by hand), 15 (the side-key ladder) and 1C (how the squelch opens) were for measurements finished long ago. They went
+in v0.88, for their space.
 
 The receiver loop starts again 30 s after the last of these messages, if a tool left it paused.
 

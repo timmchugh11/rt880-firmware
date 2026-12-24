@@ -1635,8 +1635,9 @@ fn main() -> ! {
     say(&[concat!("rt880-radio v", rt880_app::build!(), ": A started").as_bytes()]);
     #[cfg(not(feature = "transmit"))]
     say(&[concat!("rt880-radio v", rt880_app::build!(), " receive only: A started").as_bytes()]);
-    say(&[if fast { b"B2 core at 135 MHz" as &[u8] } else { b"B2 the PLL did not start: 8 MHz" }]);
-    say(&[b"B clocks: cfg=", &hex(rd(CRM_CFG)), b" ctrl=", &hex(rd(CRM_CTRL)), b" misc1=", &hex(rd(CRM_MISC1)), b" misc2=", &hex(rd(CRM_MISC2)), b" pllcfg=", &hex(rd(CRM + 0x04))]);
+    if !fast {
+        say(&[b"B2 the PLL did not start: 8 MHz"]);
+    }
     // the cycle counter: running?
     let c0 = rd(CYCCNT);
     for _ in 0..100 {
@@ -1663,8 +1664,6 @@ fn main() -> ! {
     Lcd::bus_on();
     lcd.init();
     lcd.fill_all(0x0000);
-    say(&[b"K display up: fagci's start-up, SPI1 at 33.75 MHz"]);
-    say(&[b"D display done; flash id=", &hex(SpiFlash::id()), b" sr1=", &hex(SpiFlash::status(0x05) as u32), b" sr2=", &hex(SpiFlash::status(0x35) as u32), b" writable=", &hex(FL_OK.load(Relaxed))]);
     // SAFETY: one thread, no interrupts: the only references to these statics
     let app = App::new_at(unsafe { &mut *addr_of_mut!(APP) });
     let link = Link::new_at(unsafe { &mut *addr_of_mut!(LINK) });
@@ -1677,7 +1676,6 @@ fn main() -> ! {
     rx.init();
     rt880_app::link::set_debug(debug);
     let mut paused = false;
-    say(&[b"F receive: BK-A id=", &hex(bk_read(0, 0) as u32), b" BK-B id=", &hex(bk_read(1, 0) as u32), b" reg52 at start=", &hex(bk_read(0, 0x52) as u32)]);
     let mut keys = Keys::new(now());
     let mut live = Live::new();
     live.rssi = [-127; 3];
@@ -1891,7 +1889,6 @@ fn main() -> ! {
             bl_set(app.backlight_duty()); // the light on once the first screen is there
             bl_duty = app.backlight_duty();
             drawn = true;
-            say(&[b"G first screen drawn, backlight on"]);
         }
         cable(link, app);
         packet_take(|f| {
@@ -4145,23 +4142,10 @@ fn debug_crc(a: u32, n: u32, out: &mut [u8]) -> (ferrite_core::link::Status, usi
 #[cfg(feature = "diag")]
 fn debug(p: &[u8], out: &mut [u8]) -> (ferrite_core::link::Status, usize) {
     use ferrite_core::link::Status;
-    use uradio_bus::I2c;
     DEBUG_AT.store(now(), Relaxed);
     match *p {
-        // v0.25, the SI4732 (pause the receiver loop first): 10 addr bytes.. an I2C write (Refused: no acknowledge);
-        // 11 addr n: a read of n bytes; 12 level: its reset pin; 13: its state, last error, error count, part number
-        [0x10, addr, ref data @ ..] => match SiBus.write(addr, data) {
-            Ok(()) => (Status::Ok, 0),
-            Err(_) => (Status::Refused, 0),
-        },
-        [0x11, addr, n] if (n as usize) <= out.len() => match SiBus.read(addr, &mut out[..n as usize]) {
-            Ok(()) => (Status::Ok, n as usize),
-            Err(_) => (Status::Refused, 0),
-        },
-        [0x12, level] => {
-            SI_RST.set(level != 0);
-            (Status::Ok, 0)
-        }
+        // (10 to 12, 15 and 1C, measurements of v0.25 to v0.51, went in v0.88)
+        // 13 (v0.25): the SI4732: its state, last error, error count, part number
         [0x13] => {
             out[..4].copy_from_slice(&SI_DIAG.load(Relaxed).to_le_bytes());
             (Status::Ok, 4)
@@ -4170,11 +4154,6 @@ fn debug(p: &[u8], out: &mut [u8]) -> (ferrite_core::link::Status, usize) {
         [0x14] => {
             out[..4].copy_from_slice(&RX_DIAG.load(Relaxed).to_le_bytes());
             (Status::Ok, 4)
-        }
-        // 15: the side keys' ladder now (ADC, 0-4095)
-        [0x15] => {
-            out[..2].copy_from_slice(&adc_keyin().to_le_bytes());
-            (Status::Ok, 2)
         }
         [0x18] => debug_stack(out),
         [0x19] => debug_start(out),
@@ -4238,37 +4217,6 @@ fn debug(p: &[u8], out: &mut [u8]) -> (ferrite_core::link::Status, usize) {
                 out[20 + k * 4..][..4].copy_from_slice(&v.to_le_bytes());
             }
             (Status::Ok, 36)
-        }
-        // 1C kind mode sq f away (v0.51, frequencies u32 in 10 Hz): how soon BK-A's squelch can be believed: kind 0,
-        // retuned to f from `away`; 1, asleep on f for 500 ms, then woken. From then REG_0C bit 1 (bit 15 here) and
-        // REG_67 every 3 ms, 100 of them. The receiver loop paused first (01), nothing keyed
-        [0x1C, kind @ 0..=1, mode, sq, f0, f1, f2, f3, a0, a1, a2, a3] if !TX_ARMED.load(Relaxed) && RX_PAUSED.load(Relaxed) && out.len() >= 200 => {
-            let (f, away) = (u32::from_le_bytes([f0, f1, f2, f3]), u32::from_le_bytes([a0, a1, a2, a3]));
-            if !bk_receives(f, mode) || !bk_receives(away, mode) {
-                return (Status::BadArg, 0);
-            }
-            let (r4d, r4e) = (bk_read(0, 0x4D), bk_read(0, 0x4E));
-            bk_tune(if kind == 0 { away } else { f }, mode);
-            squelch_set(sq, r4d, r4e);
-            delay_ms(400);
-            if kind == 0 {
-                bk_tune(f, mode);
-            } else {
-                bk_sleep();
-                delay_ms(500);
-                bk_wake();
-            }
-            let t0 = rd(CYCCNT);
-            for k in 0..100u32 {
-                let st = bk_read(0, 0x0C);
-                let v = bk_read(0, 0x67) & 0x1FF | (st >> 1 & 1) << 15;
-                out[k as usize * 2..][..2].copy_from_slice(&v.to_le_bytes());
-                beat();
-                while rd(CYCCNT).wrapping_sub(t0) < (k + 1) * 3 * (hz() / 1000) {
-                    uart_poll();
-                }
-            }
-            (Status::Ok, 200)
         }
         [0x1A, a0, a1, a2, a3, n0, n1, n2, n3] => debug_crc(u32::from_le_bytes([a0, a1, a2, a3]), u32::from_le_bytes([n0, n1, n2, n3]), out),
         // 17: the transmit calibration's general block (32 bytes; none: no marker at 0 or 0x1000)

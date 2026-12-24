@@ -18,7 +18,7 @@
 use crate::keys::{Ev, Key};
 use crate::model::*;
 use crate::store::{channel_save, zone_save, Bytes as Rd, Store, Win as Window};
-use crate::{fonts, msgs, App, Screen};
+use crate::{fonts, heard, msgs, App, Screen};
 use ferrite_app::chan::{Channel, MAX_CHANNELS};
 use ferrite_app::data::{ZoneCfg, DTMF_MEMS};
 use ferrite_app::persist::{Persist, Sink as PSink};
@@ -276,9 +276,10 @@ impl Link {
             msg::USED => used(&app.store, p, &mut o),
             msg::READ_MANY => read_many(&app.store, p, &mut o),
             msg::LOG_READ => log_read(app, p, &mut o).0,
-            // LINK-44: the APRS messages; the heard list (nothing is kept of it)
+            // LINK-44: the APRS messages; the stations heard
             msg::HEARD | msg::MSGS => {
-                lists(app, ty, p.get(..2).map_or(0, le16), &mut o);
+                // (HEARD's index is one byte)
+                lists(app, ty, u16::from_le_bytes([p.first().copied().unwrap_or(0), p.get(1).copied().unwrap_or(0)]), &mut o);
                 Status::Ok
             }
             msg::MSG_SEND | msg::MSG_STOP | msg::MSG_DELETE | msg::MSG_READ if app.keyed() => Status::Busy,
@@ -781,10 +782,20 @@ fn log_read(app: &App, p: &[u8], o: &mut Out) -> (Status, Option<u32>) {
 }
 
 /// `MSGS` (LINK-44): how many (u16), then as many as fit from the `from`th, newest first; the next one's index when some are
-/// left. Each: to us (1), the state, the tries, its age (u32 s), the station and the text (length, text). `HEARD`: none.
+/// left. Each: to us (1), the state, the tries, its age (u32 s), the station and the text (length, text). `HEARD`: how
+/// many (u8), then the stations ([`heard::record`]) from the `from`th (u8).
 fn lists(app: &App, ty: u8, from: u16, o: &mut Out) -> Option<u16> {
     if ty == msg::HEARD {
-        o.put(&[0]);
+        let (list, from) = (app.msgs.heard.list(), from as u8);
+        o.put(&[list.len() as u8]);
+        for (i, s) in list.iter().enumerate().skip(from as usize) {
+            let mut b = Buf::new();
+            heard::record(app, s, &mut b);
+            if o.n + b.len() > MAX_PAYLOAD {
+                return Some(i as u16);
+            }
+            o.put(b.as_bytes());
+        }
         return None;
     }
     o.put(&msgs::held(app).to_le_bytes());

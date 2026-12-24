@@ -714,7 +714,77 @@ fn aprs_shots(dir: PathBuf) {
         sim.tap(Key::Exit);
         sim.tap(Key::Hash);
         shot(&mut sim, "14-to");
+        heard_shots(&dir, &set, theme);
     }
+}
+
+/// Stations to hear (made up): from, to, the path, the packet, and how long after it the next one comes, in ms.
+type Said = (&'static str, &'static str, &'static [&'static str], &'static [u8], u32);
+const FAR: [Said; 12] = [
+    ("Q3FAR", "APRS", &["Q2DIG*"], b">Testing a new antenna", 3_700_000),
+    ("Q2WX", "APRS", &[], b"!4052.80N/03008.10W_220/004g005t052r000p000P000h81b10132", 1_500_000),
+    ("Q2SEA-8", "APRS", &["Q2DIG*"], b"!4047.10N/03006.90Ws212/006/A=000003Heading home", 900_000),
+    ("Q2VAN-9", "APRS", &[], b"!4046.12N/03018.40W>088/036/A=000361On the road", 400_000),
+    ("Q2ABC-9", "APRS", &[], b"!4046.30N/03015.00W>274/031Monitoring 144.800", 300_000),
+    ("Q2GATE-10", "APRS", &[], b"!4055.10NI03024.30W&RF to internet gateway", 240_000),
+    ("Q2TRK-14", "APRS", &["Q2DIG*"], b"!4049.77N/03013.02Wk181/056Deliveries", 130_000),
+    ("Q2DIG", "APRS", &[], b"!4051.33N/03019.85W#PHG5360/Digipeater on the hill", 95_000),
+    ("Q2ABC-9", "APRS", &[], b"!4046.12N/03016.40W>281/029Monitoring 144.800", 61_000),
+    ("Q2HOME", "APRS", &["Q2DIG*"], b"=/4Yb-O]4)-  !Bob, usually on after six", 45_000),
+    ("Q2GATE-10", "APRS", &[], b"}Q7WEB-5>APRS,TCPIP,Q2GATE-10*:!4043.90N/03021.10W[By way of the internet", 21_000),
+    ("Q2HT-7", "T0TV9P", &[], b"`:+0l?z[/`\"5/}Walking the dog_%", 12_000),
+];
+
+fn hear(sim: &mut Sim, from: &str, dest: &str, via: &[&str], info: &[u8]) {
+    use ferrite_app::aprs_live::uaprs::ax25::{Address, Frame};
+    let a = |t: &str| Address::from_text(t.as_bytes()).unwrap();
+    let (mut o, path): (_, Vec<Address>) = ([0u8; rt880_app::packet::FRAME_MAX], via.iter().map(|v| a(v)).collect());
+    let n = Frame::new(a(from), a(dest), &path, info).unwrap().write(&mut o).unwrap();
+    sim.app.packet(&o[..n]);
+}
+
+/// The stations heard and one of them, from packets of every kind, with callsigns that are nobody's.
+fn heard_shots(dir: &Path, set: &ferrite_app::settings::Settings, theme: &str) {
+    let mut sim = Sim::new(spi_memory());
+    sim.app.set_all(set);
+    sim.app.set_value(rt880_app::Item::AprsMode, 1);
+    sim.app.set_value(rt880_app::Item::Theme, (theme == "daylight") as u8);
+    sim.run(1500);
+    let shot = |sim: &mut Sim, name: &str| {
+        sim.run(200);
+        let p = dir.join(format!("heard-{name}-{theme}.png"));
+        save_png(&sim.fb, &p);
+        println!("{}", p.display());
+    };
+    sim.tap(Key::Menu);
+    sim.digits("051");
+    shot(&mut sim, "01-none");
+    for (from, dest, via, info, ms) in FAR {
+        hear(&mut sim, from, dest, via, info);
+        sim.run(ms);
+    }
+    while sim.app.screen() != rt880_app::Screen::Home {
+        sim.tap(Key::Exit);
+    }
+    sim.tap(Key::Menu);
+    sim.digits("051");
+    shot(&mut sim, "02-list");
+    for _ in 0..8 {
+        sim.tap(Key::Down);
+    }
+    shot(&mut sim, "03-list-down");
+    let on = |sim: &Sim, call: &str| sim.app.heard_at().is_some_and(|c| c.as_bytes() == call.as_bytes());
+    for (call, name) in [("Q2SEA-8", "04-boat"), ("Q2WX", "05-weather"), ("Q3FAR", "06-status"), ("Q2HT-7", "07-walker"), ("Q2VAN-9", "08-car")] {
+        while !on(&sim, call) {
+            sim.tap(Key::Down);
+        }
+        sim.tap(Key::Menu);
+        shot(&mut sim, name);
+        sim.tap(Key::Exit);
+    }
+    sim.tap(Key::Menu);
+    sim.tap(Key::Menu);
+    shot(&mut sim, "09-write");
 }
 
 /// Add repeater, in Dark and Daylight.
@@ -1737,7 +1807,7 @@ fn window() {
 
 /// Headless: the radio and its cable, in real time, until stopped.
 /// A station on the APRS channel (`serve` with `RT880_APRS` set to our callsign, which turns APRS mode on): it acknowledges
-/// what we send it, and answers a question.
+/// what we send it, answers a question, and says where it is after half a minute. The [`FAR`] ones were heard before.
 struct Station {
     said: u8,
     /// Its next frames, and when.
@@ -1779,7 +1849,10 @@ fn serve(port: u16) {
         sim.app.set_all(&set);
         // a receive-only radio never asks: one message to it, and once more as nobody acknowledged it
         let hello = format!(":{call:<9}:Are you on this channel?{{1");
-        Station { said: 0, due: if rt880_app::TRANSMITS { VecDeque::new() } else { VecDeque::from([(4000, hello.clone()), (20_000, hello)]) } }
+        FAR.iter().for_each(|&(from, dest, via, info, _)| hear(&mut sim, from, dest, via, info));
+        let mut due = if rt880_app::TRANSMITS { VecDeque::new() } else { VecDeque::from([(4000, hello.clone()), (20_000, hello)]) };
+        due.push_back((30_000, "!4047.80N/03005.40W>Just switched on".to_string()));
+        Station { said: 0, due }
     });
     let start = std::time::Instant::now();
     loop {

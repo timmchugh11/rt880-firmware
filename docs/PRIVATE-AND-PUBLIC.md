@@ -1,8 +1,8 @@
 # The private firmware and this one
 
-This firmware is developed in a private repository. This is what was changed for the public one, as of v0.87.
+This firmware is developed in a private repository. This is what was changed for the public one, as of v0.88.
 
-| | Private (v0.87) | Public (v0.87) |
+| | Private (v0.88) | Public (v0.88) |
 |---|---|---|
 | Transmitting | Always built in | Only with `--transmit` |
 | APRS mode | Acknowledges and sends messages | The same with `--transmit`; else it only shows them |

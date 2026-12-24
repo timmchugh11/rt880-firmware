@@ -28,12 +28,13 @@ doesn't support it: please don't take its faults to them. What is known of the R
 | Watch on Zones (every channel of the slots' zones; not while APRS mode is on), the channel editor on the radio | Used on the radio |
 | The zone editor, key lock modes, DTMF memories, home layouts | Automatic tests; little or no use on the radio |
 | [APRS messages](docs/APRS.md): this release shows and keeps those sent to you, and can't acknowledge them | New. 10 of 10 read from a test signal on 144.800 MHz; none from anybody else's radio yet |
+| [The APRS stations heard](docs/APRS.md): who, where, course, comment. In the source since v0.88, not in a download yet | New. 7 of 7 test packets read and kept right; no real station yet |
 | Airband AM | Built; no station heard yet |
 | AM, USB, LSB and CW below 30 MHz (the SI4732; SSB needs the patch the stock firmware leaves in the radio) | Built; no antenna to try it with |
 | [RT880 Console](https://github.com/timmchugh11/rt880-console-app), a program for the PC: channels, settings, live screen, sound, updates over the cable | Daily use |
 | Transmit FM and NFM on 2 m and 70 cm, tones, DTMF, end tone, 1750 Hz | Works, used on the air. Not in this release: [why](#why-it-doesnt-transmit) |
 
-Not there: GPS, APRS beacons, positions and the list of stations heard, other digital modes, Bluetooth, transmitting on HF or 800 MHz.
+Not there: GPS, APRS beacons and distances, other digital modes, Bluetooth, transmitting on HF or 800 MHz.
 
 ## Why it doesn't transmit
 

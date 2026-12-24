@@ -8827,6 +8827,21 @@ fn consoles_aprs_messages() {
     assert_eq!((m.len(), m[0].inbound, m[0].state.as_str(), m[0].peer.as_str(), m[0].text.as_str()), (1, false, "pending", "Q0ABC-9", "Hello from Console"));
     run(&mut r, 1_000);
     assert_eq!(due(&mut r).as_deref(), Some(":Q0ABC-9  :Hello from Console{1"));
+    // LINK-44: the stations heard, more than a frame holds: streamed, and asked for from an index
+    for i in 0..30u8 {
+        r.app.packet(&frame(&format!("Q2A{}{}-{}", (b'A' + i / 26) as char, (b'A' + i % 26) as char, i % 16), "!5130.12N/00007.51W>123/045/A=000361As long a comment as is kept of one, here"));
+        run(&mut r, 1_000);
+    }
+    let (_, h) = c.all(&mut r, msg::STREAM, &[msg::HEARD, 0]);
+    let all: Vec<_> = h.iter().flat_map(|a| parse_heard(&a.rest).expect("Console reads it").stations).collect();
+    assert_eq!((all.len(), parse_heard(&h[0].rest).unwrap().count), (24, 24));
+    assert!(h.len() > 5 && h.iter().all(|a| a.rest.len() <= 250));
+    assert_eq!((all[0].call.as_str(), all[23].call.as_str(), all[23].ago_s - all[0].ago_s), ("Q2ABD-13", "Q2AAG-6", 23));
+    assert_eq!((all[0].symbol_name.as_str(), all[0].course, all[0].speed, all[0].alt_m, all[0].comment.len()), ("Car", Some(123), Some(83), Some(110), 40));
+    let a = c.one(&mut r, msg::HEARD, &[20]);
+    let from: Vec<_> = parse_heard(&a.rest).unwrap().stations.into_iter().map(|s| s.call).collect();
+    assert_eq!(from[..2], [all[20].call.clone(), all[21].call.clone()]);
+    assert!(parse_heard(&c.one(&mut r, msg::HEARD, &[24]).rest).unwrap().stations.is_empty(), "past the end");
     let m = messages(&mut c, &mut r);
     assert_eq!((m[0].state.as_str(), m[0].tries), ("retrying", 1));
     // stopped: kept as cancelled, and not sent again; a second stop finds none

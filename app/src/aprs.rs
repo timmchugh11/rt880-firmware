@@ -146,7 +146,7 @@ fn base(c: &[u8]) -> &[u8] {
     &c[..c.iter().position(|&b| b == b'-').unwrap_or(c.len())]
 }
 
-fn call_of(a: &Address) -> Call {
+pub(crate) fn call_of(a: &Address) -> Call {
     let mut b = Buf::new();
     a.emit(&mut |c| b.push(&[c]));
     b

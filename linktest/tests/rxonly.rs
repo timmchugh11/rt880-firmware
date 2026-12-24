@@ -122,4 +122,19 @@ fn a_message_is_shown_and_not_acknowledged() {
         assert!(!matches!(app.screen(), Screen::Text), "{k:?} writes a message");
         run(&mut app, 1000);
     }
+    // the stations heard are kept, and a message to one from its page isn't written either
+    let n = Frame::new(a("Q0XYZ-9"), a("APRS"), &[], b"!5130.12N/00007.51W>on the road").unwrap().write(&mut f).unwrap();
+    app.packet(&f[..n]);
+    assert_eq!(app.heard(), 2);
+    app.key(Ev::Down(Key::Exit));
+    app.key(Ev::Long(Key::Exit));
+    app.key(Ev::Up(Key::Exit));
+    run(&mut app, 1000);
+    for (k, on) in [(Key::Menu, None), (Key::Digit(0), None), (Key::Digit(5), None), (Key::Digit(1), Some(Screen::Heard)), (Key::Menu, Some(Screen::Station)), (Key::Menu, Some(Screen::Station))] {
+        app.key(Ev::Down(k));
+        app.key(Ev::Short(k));
+        app.key(Ev::Up(k));
+        assert!(on.is_none_or(|s| app.screen() == s), "{k:?}");
+        run(&mut app, 100);
+    }
 }

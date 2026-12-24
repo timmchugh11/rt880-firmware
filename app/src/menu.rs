@@ -168,7 +168,7 @@ static G4: [Ent; 8] = [
 ];
 
 static G5: [Ent; 9] = [
-    grey("Heard", NOT_YET),
+    open("Heard", Screen::Heard, "The stations heard since the start."),
     open("Messages", Screen::Msgs, "Messages sent to you and by you."),
     set("APRS mode", Item::AprsMode),
     grey("Frequency", "the region's"),

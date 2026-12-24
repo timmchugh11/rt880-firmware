@@ -4,7 +4,7 @@ use crate::digits::DIG_46;
 use crate::draw::*;
 use crate::keys::{Ev, Key};
 use crate::model::*;
-use crate::App;
+use crate::{helptext, App};
 use ferrite_ui::canvas;
 use ferrite_ui::fonts::BODY;
 use ferrite_ui::gfx::*;
@@ -240,16 +240,8 @@ pub(crate) fn draw(app: &App, lcd: &mut AnyPanel<'_>, d: Draw) {
             w::badge(b, 8, HEAD_Y + 4, a, true, BG);
             b.text4(28, HEAD_Y + 15, if number { b"Channel number" } else if offset { b"Offset, MHz" } else if split { b"Split: TX frequency, MHz" } else { b"Frequency, MHz" }, &BODY, TEXT, BG);
         });
-        let t: &[u8] = if number {
-            b"MENU goes to it, EXIT deletes. For a frequency type all of it (145500), or * for the point (145*5)."
-        } else if offset {
-            b"The repeater offset: 7*6 is 7.6. UP makes it +, DOWN -; MENU keeps it."
-        } else if split {
-            b"Transmit here whatever RX is on. MENU keeps it, EXIT keeps the old shift."
-        } else {
-            b"After three digits the point comes by itself; * types it sooner (98*5 is 98.5) or later (1296*). MENU tunes, EXIT deletes."
-        };
-        w::wrap(lcd, 8, 224, 222, 296, 236, 15, t, &BODY, SUB, BG);
+        let t = helptext::words::ENTRY[if number { 0 } else if offset { 1 } else if split { 2 } else { 3 }];
+        w::wrap(lcd, 8, 224, 222, 296, 236, 15, helptext::read(t, &mut [0; helptext::MAX]), &BODY, SUB, BG);
     }
     let e = app.entry;
     canvas::banded(lcd, 0, 44, W, 64, BG, |b| {

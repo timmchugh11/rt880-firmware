@@ -14,7 +14,7 @@
 #[macro_export]
 macro_rules! build {
     () => {
-        "0.87"
+        "0.88"
     };
 }
 
@@ -70,6 +70,7 @@ pub const DRY: bool = cfg!(feature = "tx-bench");
 pub mod bench;
 pub mod aprs;
 pub mod packet;
+pub mod report;
 
 pub mod digits;
 pub mod events;
@@ -92,6 +93,7 @@ mod draw;
 mod dtmf;
 mod edit;
 mod entry;
+mod heard;
 mod home;
 mod info;
 mod layouts;
@@ -174,6 +176,9 @@ pub enum Screen {
     /// MENU 0 5 2: the APRS messages (Ferrite's C5), and one of them (C6).
     Msgs,
     Msg,
+    /// MENU 0 5 1: the stations heard (Ferrite's C3), and one of them (C4).
+    Heard,
+    Station,
     Scan,
     Status,
     About,
@@ -1219,6 +1224,7 @@ impl App {
             Screen::DtmfMems => dtmf::list_key(self, ev),
             Screen::Events | Screen::Event => log::key(self, ev),
             Screen::Msgs | Screen::Msg => msgs::key(self, ev),
+            Screen::Heard | Screen::Station => heard::key(self, ev),
             Screen::Scan => scan::key(self, ev),
             Screen::Status | Screen::About | Screen::Help => info::key(self, ev),
             Screen::Tones => tones::key(self, ev),
@@ -1401,6 +1407,7 @@ impl App {
             Screen::DtmfMems => dtmf::list_draw(self, lcd, d),
             Screen::Events | Screen::Event => log::draw(self, lcd, d),
             Screen::Msgs | Screen::Msg => msgs::draw(self, lcd, d),
+            Screen::Heard | Screen::Station => heard::draw(self, lcd, d),
             Screen::Scan => scan::draw(self, lcd, d),
             Screen::Status | Screen::About | Screen::KeyTest | Screen::Help => info::draw(self, lcd, d),
             Screen::Tones => tones::draw(self, lcd, d),
@@ -1464,6 +1471,8 @@ impl App {
             Screen::DtmfMems => "DTMF mem",
             Screen::Msgs => "Messages",
             Screen::Msg => "Message",
+            Screen::Heard => "Heard",
+            Screen::Station => "APRS",
             Screen::Events => "Events",
             Screen::Event => "Event",
             Screen::Scan => "Scan",
@@ -1522,6 +1531,8 @@ impl App {
             Screen::Msgs => &[("MENU", "Open"), ("#", "New"), ("EXIT", "Back")],
             Screen::Msg if self.depth == 2 => &[("MENU", "Reply"), ("Hold MENU", "Inbox")],
             Screen::Msg => &[("MENU", "Reply"), ("\x18\x19", "Next"), ("EXIT", "List")],
+            Screen::Heard => &[("\x18\x19", "Move"), ("MENU", "Open"), ("EXIT", "Back")],
+            Screen::Station => &[("MENU", "Msg"), ("\x18\x19", "Next"), ("EXIT", "List")],
             Screen::Events => &[("MENU", "Open"), ("#", "Go"), ("*", "Clear")],
             Screen::Event => &[("\x18\x19", "Next"), ("#", "Go"), ("EXIT", "List")],
             Screen::Scan => &[("\x18\x19", "Direction"), ("*", "Skip"), ("SIDE2", "Stop")],

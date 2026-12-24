@@ -1,6 +1,6 @@
 # Known issues
 
-v0.87, worst first. What was never tried is in [VALIDATION.md](VALIDATION.md).
+v0.88, worst first. What was never tried is in [VALIDATION.md](VALIDATION.md).
 
 **In the build that transmits**
 

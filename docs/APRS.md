@@ -34,4 +34,16 @@ Different from Ferrite:
 - The squelch doesn't stop packets: weak ones are read without it opening.
 - The tones come from the BK4819's generator, not a DAC. A busy channel is waited out, not given up after 5 s.
 - No battery saving while APRS mode is on, and the processor is nearly always busy: expect shorter battery life.
-- Left out: stations heard, beacons, digipeating, queries, FX.25, KISS, automatic replies.
+- Left out: beacons, digipeating, queries, FX.25, KISS, automatic replies.
+
+## The stations heard (v0.88)
+
+With APRS mode on, MENU 0 5 1 lists the stations heard, newest first. MENU opens one: its position, course, altitude, path and comment. UP and DOWN go to
+the next, EXIT back to the list. MENU there writes it a message (`--transmit` only). RT880 Console's Heard stations page shows the same list, asked for every 3 s.
+
+- **What counts:** every packet read, whoever it is for. One a gateway passes on from the internet counts for the gateway, and for its own sender with the
+  gateway as its path.
+- **Kept:** the last 24 stations, until the radio is switched off. Ferrite keeps more, and over a restart.
+- **What is read:** positions plain, compressed and Mic-E, objects and items, course, speed, altitude, the symbol, the comment. A new position without an altitude
+  takes the old altitude away, as in Ferrite. The reader is a small one of this firmware's own (`app/src/report.rs`), tested against Ferrite's.
+- **Not here:** distance and bearing (this radio has no GPS), weather in words (it stays as it was sent, in the comment), a map.

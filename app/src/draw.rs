@@ -1,6 +1,7 @@
 //! Shared drawing for the screens, all through ferrite-ui's widgets, fonts and colours (Ferrite's look, unchanged).
 use crate::model::*;
 use crate::store::Store;
+use crate::helptext::{self, At};
 use crate::App;
 use ferrite_ui::canvas;
 use ferrite_ui::fonts::{BODY, BODY_B, SBAR_H, TITLE};
@@ -239,6 +240,12 @@ pub(crate) fn keep_visible(sel: usize, top: usize) -> usize {
 
 pub(crate) fn help(lcd: &mut AnyPanel<'_>, text: &[u8], path: &[u8]) {
     w::help_box(lcd, HELP_Y, HELP_H, text, path);
+}
+
+/// The same with words from the part on the SPI flash.
+#[inline(never)]
+pub(crate) fn help_at(lcd: &mut AnyPanel<'_>, text: At, path: &[u8]) {
+    help(lcd, helptext::read(text, &mut [0; helptext::MAX]), path);
 }
 
 /// The S-meter: 20 segments, green, the top three amber (Ferrite's colours).

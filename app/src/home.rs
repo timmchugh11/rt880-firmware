@@ -607,16 +607,16 @@ fn aprs_card(app: &App, lcd: &mut AnyPanel<'_>, r: usize, y: i32, big: bool) {
     let now = m.s;
     // the newest three and their ages (under a minute in steps: a card isn't drawn every second), as text: what is drawn
     let mut rows = [Buf::<32>::new(); 3];
-    for (b, (call, at)) in rows.iter_mut().zip(m.stations.list.iter().filter(|s| !s.0.is_empty())) {
-        let s = now.wrapping_sub(*at);
-        b.push(call.as_bytes());
+    for (b, s) in rows.iter_mut().zip(m.heard.list()) {
+        b.push(s.call.as_bytes());
+        let s = now.wrapping_sub(s.at);
         b.push(b"\0");
         age(b, if s < 60 { s / 10 * 10 } else { s });
     }
     let mut heard = Buf::<16>::new();
-    let _ = ufmt::uwrite!(heard, "{} heard", m.stations.n);
+    let _ = ufmt::uwrite!(heard, "{} heard", m.heard.n);
     let mut hour = Buf::<16>::new();
-    let _ = ufmt::uwrite!(hour, " \u{b7} {} /hr", m.stations.list.iter().filter(|s| !s.0.is_empty() && now.wrapping_sub(s.1) < 3600).count());
+    let _ = ufmt::uwrite!(hour, " \u{b7} {} /hr", m.heard.list().iter().filter(|s| now.wrapping_sub(s.at) < 3600).count());
     let me = app.me();
     if !dirty(app, r, hash(&[&f.to_le_bytes(), heard.as_bytes(), hour.as_bytes(), rows[0].as_bytes(), rows[1].as_bytes(), rows[2].as_bytes(), &[m.unread], me.as_bytes()])) {
         return;

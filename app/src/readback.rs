@@ -82,6 +82,7 @@ fn screen_id(s: Screen) -> &'static str {
         Screen::DtmfMems => "DtmfMems",
         Screen::Events | Screen::Event => "Log",
         Screen::Msgs | Screen::Msg => "Msgs",
+        Screen::Heard | Screen::Station => "Heard",
         Screen::Scan => "Scan",
         Screen::Status => "Status",
         Screen::About => "About",
@@ -376,6 +377,10 @@ fn body(app: &App, k: usize, l: &mut Line) {
         Screen::Msgs | Screen::Msg => {
             l.push(b"value \"Messages\"");
             kq(l, "text", crate::msgs::shown(app).as_bytes());
+        }
+        Screen::Heard | Screen::Station => {
+            l.push(b"value \"Heard\"");
+            kq(l, "text", crate::heard::at(app).map_or(&[][..], |s| s.call.as_bytes()));
         }
         Screen::Emergency => {
             l.push(b"value \"Emergency frequency\"");

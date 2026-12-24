@@ -427,3 +427,57 @@ fn no_voice_on_the_aprs_slot() {
     assert!(std::iter::from_fn(|| r.app.pop_cmd()).all(|c| !matches!(c, rt880_app::Cmd::Tx(true))));
     r.app.key(Ev::Up(Key::Ptt));
 }
+
+/// APRS-3, APRS-3.1, APRS-5: the stations heard on MENU 0 5 1: the row stays on its station as others come in above it, MENU
+/// opens it, MENU there writes it a message, and the ages count on.
+#[test]
+fn the_heard_pages() {
+    let mut r = Radio::aprs("Q0AAA");
+    r.menu(&[0, 5, 1]);
+    assert_eq!(r.app.screen(), Screen::Heard);
+    for k in [Key::Menu, Key::Up, Key::Down] {
+        r.tap(k);
+        assert_eq!((r.app.screen(), r.app.heard_at()), (Screen::Heard, None), "nothing in it");
+    }
+    let hear = |r: &mut Radio, from: &str| {
+        r.app.packet(&frame(from, &[], b"!5130.12N/00007.51W>on the road"));
+        r.run(20);
+    };
+    let on = |r: &Radio| r.app.heard_at().unwrap().as_bytes().to_vec();
+    ["Q1AAA", "Q1BBB", "Q1CCC"].iter().for_each(|c| hear(&mut r, c));
+    assert_eq!(on(&r), b"Q1AAA", "where it was, now the third");
+    r.tap(Key::Down);
+    assert_eq!(on(&r), b"Q1CCC", "round to the newest");
+    r.tap(Key::Down);
+    assert_eq!(on(&r), b"Q1BBB");
+    r.tap(Key::Menu);
+    assert_eq!(r.app.screen(), Screen::Station);
+    for c in ["Q1DDD-9", "Q1BBB", "Q1AAA"] {
+        hear(&mut r, c);
+        assert_eq!((r.app.screen(), on(&r)), (Screen::Station, b"Q1BBB".to_vec()), "its page stays too");
+    }
+    r.tap(Key::Up);
+    assert_eq!(on(&r), b"Q1AAA", "the next from its page");
+    // a message to it
+    r.tap(Key::Menu);
+    assert_eq!(r.app.screen(), Screen::Text);
+    r.typed(&[(4, 2), (4, 3)]);
+    r.tap(Key::Menu);
+    r.run(1000);
+    assert_eq!(info(&r.due().expect("sent")), ":Q1AAA    :hi{1");
+    // more than it holds: the oldest goes, and the row's station with it once it is the one
+    r.menu(&[0, 5, 1]);
+    for i in 0..30 {
+        hear(&mut r, &format!("Q3A{}{}", (b'A' + i / 10) as char, (b'A' + i % 10) as char));
+        assert!(r.app.heard_at().is_some());
+    }
+    assert_eq!(r.app.heard(), 24);
+    assert_eq!(on(&r), b"Q3AAG", "the last there is");
+    r.tap(Key::Exit);
+    assert_ne!(r.app.screen(), Screen::Heard);
+    // off: nothing is heard, and what was stays
+    r.app.set_value(Item::AprsMode, 0);
+    r.run(20);
+    hear(&mut r, "Q9ZZZ");
+    assert_eq!(r.app.heard(), 24);
+}

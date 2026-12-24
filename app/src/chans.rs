@@ -3,6 +3,7 @@
 //! channel (Ferrite's SLOT, and Edit among a channel's actions), # makes a new zone or skips the channel, * deletes
 //! after asking.
 use crate::draw::*;
+use crate::helptext::words;
 use crate::keys::{Ev, Key};
 use crate::model::*;
 use crate::store::trim;
@@ -281,8 +282,5 @@ pub(crate) fn draw(app: &App, lcd: &mut AnyPanel<'_>, d: Draw) {
         }
         row(lcd, vi, None, name.as_bytes(), v.as_bytes(), i == sel, false, cue(top, n));
     }
-    match z {
-        Some(_) => help(lcd, b"MENU tunes the active slot to it; hold MENU edits it.", b""),
-        None => help(lcd, b"Hold MENU: a zone's name and scan settings.", b""),
-    }
+    help_at(lcd, if z.is_some() { words::CHANNELS } else { words::ZONES }, b"");
 }

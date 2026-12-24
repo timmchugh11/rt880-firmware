@@ -3,7 +3,7 @@
 One radio, a Radtel RT-880 without GPS, 2026-12-21 to 2026-12-24. **Measured:** with an instrument (an uncalibrated SDR) or read back from the radio. **By ear:** used and
 heard. **Tests:** automatic, on a PC. This is a hobby project's record, not a certificate: nothing here says the radio meets a standard.
 
-v0.82's receive-only build went on the radio on 2026-12-23, v0.84's and v0.87's on 2026-12-24. Some of v0.87's results are the private v0.87's, the same code but for the transmit rules ([what differs](PRIVATE-AND-PUBLIC.md)). The other results are v0.78's to v0.81's, which it is made from. What it changes is in the [changelog](../CHANGELOG.md), checked by tests.
+v0.82's receive-only build went on the radio on 2026-12-23, v0.84's and v0.87's on 2026-12-24. v0.88's hasn't been on a radio yet: what is said of v0.88 here is the private v0.88's. Some of v0.87's results are the private v0.87's, the same code but for the transmit rules ([what differs](PRIVATE-AND-PUBLIC.md)). The other results are v0.78's to v0.81's, which it is made from. What it changes is in the [changelog](../CHANGELOG.md), checked by tests.
 
 ## The receive-only build
 
@@ -30,7 +30,7 @@ v0.82's receive-only build went on the radio on 2026-12-23, v0.84's and v0.87's 
 | Airband AM | Inconclusive | Hiss alone |
 | AM, SSB and CW below 30 MHz | Untested | No antenna |
 
-## APRS messages (v0.84)
+## APRS (messages v0.84, stations heard v0.88)
 
 A test signal from an SDR beside the radio, 0.005 mW or less. On 433.525 MHz the radio had the bench image: the same receiving code, its power stage held off.
 
@@ -44,7 +44,11 @@ A test signal from an SDR beside the radio, 0.005 mW or less. On 433.525 MHz the
 | Menus with APRS mode on | Pass | A menu row in 169 ms, 124 without |
 | The receive-only build never answers a message | Pass | On the air as above. Tests: 60 s after one, and 200,000 random keys: nothing to send |
 | RT880 Console's Messages page | Pass | With this build: the kept messages shown, sending one refused |
-| Another make of radio; a busy channel; the power stage on; battery life | Untested | |
+| The stations heard: a status, positions, Mic-E, one passed on by a gateway, weather, a station heard twice | Pass | The private v0.88 on 144.800 MHz, 15 dB over the noise: 7 of 7 kept right, nothing sent back. The list, a station's page and the way out read back from the radio |
+| RT880 Console's Heard stations page | Pass | The private v0.88 and the private Console: the same seven, over the cable |
+| What a packet says of its station | Pass | Tests, against Ferrite's own parser: its sample packets, and 400,000 damaged ones |
+| Stations heard: compressed positions, objects and items, more than 24 stations | Tests | Not tried on the radio |
+| Another make of radio; real stations; a busy channel; the power stage on; battery life | Untested | |
 
 ## Keeping going
 

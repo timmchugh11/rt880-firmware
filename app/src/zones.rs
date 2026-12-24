@@ -3,6 +3,7 @@
 //! # resets it; saved as the channel editor saves. Ferrite's rows that the RT-880 has no use for are grey. And the
 //! question before a zone or a channel is deleted (its confirm screen, MENU-23).
 use crate::draw::*;
+use crate::helptext::{at, At};
 use crate::keys::{Ev, Key};
 use crate::store::{trim, ZONE_CAP, ZONE_CFG};
 use crate::{App, Screen};
@@ -14,7 +15,8 @@ use ferrite_ui::widgets as w;
 use ufmt::uwrite;
 
 pub(crate) const ROWS_N: usize = 8;
-const ROW: [(&str, &str); ROWS_N] = [
+/// The rows' names and what each is for; only where the words are is in the image (helptext.rs).
+pub(crate) const ROW: [(&str, &str); ROWS_N] = [
     ("Name", "Up to 16 characters"),
     ("Scan all", "The RT-880 scans one zone at a time."),
     ("Shown on home", "The RT-880 has no keys for the zones on home."),
@@ -24,6 +26,15 @@ const ROW: [(&str, &str); ROWS_N] = [
     ("Priority 1", "Checked during scans"),
     ("Priority 2", "Checked during scans"),
 ];
+
+static ROWS: [(&str, At); ROWS_N] = {
+    let (mut r, mut i) = ([("", at(false, "")); ROWS_N], 0);
+    while i < ROWS_N {
+        r[i] = (ROW[i].0, at(false, ROW[i].1));
+        i += 1;
+    }
+    r
+};
 
 /// The rows this radio has no use for (Console can set them).
 pub(crate) fn grey(i: usize) -> bool {
@@ -66,7 +77,7 @@ pub(crate) fn row_text(app: &App, z: u8, i: usize) -> (&'static str, Buf<16>) {
             None => b.push(b"None"),
         },
     }
-    (ROW[i].0, b)
+    (ROWS[i].0, b)
 }
 
 /// A setting a step that way, or (0) back to its default.
@@ -173,7 +184,7 @@ pub(crate) fn draw(app: &App, lcd: &mut AnyPanel<'_>, z: u8, d: Draw) {
         let (l, v) = row_text(app, z, i);
         row(lcd, i, None, l.as_bytes(), v.as_bytes(), i == sel, grey(i), cue(0, ROWS_N));
     }
-    help(lcd, ROW[sel % ROWS_N].1.as_bytes(), b"MENU 0 2 1");
+    help_at(lcd, ROWS[sel % ROWS_N].1, b"MENU 0 2 1");
 }
 
 /// What is asked about before it is deleted.

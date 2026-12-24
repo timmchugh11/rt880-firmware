@@ -20,7 +20,7 @@ Ferrite's own link session writes it, so Console decodes it exactly as it decode
 | BEGIN, END | A write session |
 | STATE, TUNE, SLOT | Ferrite's layouts: Console stops a scan before it writes. SLOT reads a slot or makes it the active one (v0.70; busy while an editor or menu is open on the radio); it sets nothing else |
 | UI, MORE, STREAM of UI | The screen readback (LINK-19), home as cards, every other screen as drawn (LINK-19.5) |
-| STREAM of MSGS and HEARD; MSG_SEND, MSG_STOP, MSG_DELETE, MSG_READ | The APRS messages (LINK-44, LINK-45, LINK-49, LINK-52; v0.84), Ferrite's records. Stations heard aren't kept: always none. MSG_SEND is refused by the receive-only build |
+| STREAM of MSGS and HEARD; MSG_SEND, MSG_STOP, MSG_DELETE, MSG_READ | The APRS messages (LINK-44, LINK-45, LINK-49, LINK-52; v0.84) and the stations heard (LINK-44; v0.88), Ferrite's records. MSG_SEND is refused by the receive-only build |
 | LOG_READ, and STREAM of it | The event log (LINK-42, v0.57), Ferrite's records byte for byte, newest first. Only DTMF: the one source of Ferrite's nine that this radio decodes |
 | BAUD | 115200 and 230400 (v0.59, Console's High speed). Back to 115200 with no HELLO in 3 s, or when bytes come that don't fit |
 | AUDIO, AUDIO_DATA | Listen (LINK-13, v0.59): at 230400 only, ended by a HELLO, by 10 s of quiet or by going back to 115200 |
@@ -67,7 +67,7 @@ over the cable: `tools/rt880_flash.py` looks at it first, but the firmware itsel
 | 0x0EE000-0x0EFFFF | Free (8 KB) |
 | 0x0F0000-0x0F1FFF | The event log (v0.57) |
 | 0x0F2000-0x0F3FFF | The slots' log (v0.49) |
-| 0x0F4000-0x0FBFFF | The fonts of the channel names (v0.67), the large digits (v0.72) and the help texts (v0.85): 25.6 KB of 32 |
+| 0x0F4000-0x0FBFFF | The fonts of the channel names (v0.67), the large digits (v0.72) and the help texts (v0.85, the page of the keys and more hints since v0.88): 27.1 KB of 32 |
 | 0x0FC000-0x0FFFFF, and 0x0C6000-0x0D5FFF | Free (16 KB and 64 KB) |
 
 - **Slots** are 64 bytes: a state byte (empty, in use, deleted), the length, then Ferrite's record (a channel is 41 bytes, a zone 26). Slot 0 of each sector is its header.

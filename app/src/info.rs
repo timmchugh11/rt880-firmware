@@ -2,7 +2,7 @@
 use crate::draw::*;
 use crate::keys::{Ev, Key};
 use crate::model::*;
-use crate::{App, Screen};
+use crate::{helptext, App, Screen};
 use ferrite_ui::canvas;
 use ferrite_ui::fonts::{BODY, SBAR_H, TITLE};
 use ferrite_ui::gfx::*;
@@ -14,45 +14,6 @@ const STATUS_N: usize = 13;
 const ABOUT_N: usize = 8;
 /// Status's row of the SSB patch: MENU 0 9 6 opens there.
 pub(crate) const SSB_ROW: usize = 11;
-/// HOME-10 (# on home): the keys, the RT-880's layout of Ferrite's (v0.31), and the digits held (KEY-11), Ferrite's names;
-/// "HF" is a VFO below 30 MHz (home.rs's hf_key).
-/// One string (a table of names is 16 bytes a row more).
-const HELP: &[u8] = b"\
-    EXIT|Next slot\
-    |Hold EXIT|Zones\
-    |MENU|Quick menu\
-    |Hold MENU|More\
-    |*|Mute; * * off\
-    |Hold *|VFO / channel\
-    |#|Keys; watch pause\
-    |Hold #|Lock\
-    |SIDE1|Monitor\
-    |SIDE1 + UP/DN|Squelch\
-    |SIDE2|Scan; seek on FM\
-    |SIDE2 + UP/DN|Big steps\
-    |Hold SIDE2|Counter\
-    |ALARM|Antenna A1 / A2\
-    |Hold ALARM|Reverse\
-    |0-9|Channel, frequency\
-    |Hold 0|Home channel\
-    |Hold 1|Band scope\
-    |Hold 2|TX power\
-    |Hold 3|Squelch\
-    |Hold 4|Watch on/off\
-    |Hold 5|Tones\
-    |Hold 6|Step\
-    |Hold 7|Shift\
-    |Hold 8|Offset\
-    |Hold 9|Copy VFO/channel\
-    |MENU 0 0|Status\
-    |HF: SIDE1|Next band\
-    |HF: hold SIDE1|Band before\
-    |HF: SIDE1 + UP/DN|Step\
-    |HF: SIDE2|Mode\
-    |Scan: *|Skip once\
-    |Scan: #|Skip for good\
-";
-const HELP_N: usize = 33;
 const ROW: i32 = 18;
 /// The rows of it on the screen.
 const HELP_ROWS: usize = 15;
@@ -62,7 +23,7 @@ const LICENCE: &[u8] = b"Experimental. Built from Ferrite, not supported by it. 
 pub(crate) fn key(app: &mut App, ev: Ev) {
     let n = match app.cur().s {
         Screen::Status => STATUS_N,
-        Screen::Help => HELP_N,
+        Screen::Help => helptext::KEYS_N,
         _ => ABOUT_N,
     };
     match ev {
@@ -204,8 +165,9 @@ fn help(app: &App, lcd: &mut AnyPanel<'_>, d: Draw) {
     }
     let sel = app.cur().sel as usize;
     let top = sel.saturating_sub(HELP_ROWS - 1);
-    let cue = w::Cue::new(SBAR_H + 1, HELP_ROWS as i32 * ROW, top as u32, HELP_ROWS as u32, HELP_N as u32);
-    let mut words = HELP.split(|&c| c == b'|');
+    let cue = w::Cue::new(SBAR_H + 1, HELP_ROWS as i32 * ROW, top as u32, HELP_ROWS as u32, helptext::KEYS_N as u32);
+    let mut b = [0; _];
+    let mut words = helptext::keys(&mut b).split(|&c| c == b'|');
     for i in 0..top + HELP_ROWS {
         let (Some(k), Some(v)) = (words.next(), words.next()) else { return };
         if i >= top {
