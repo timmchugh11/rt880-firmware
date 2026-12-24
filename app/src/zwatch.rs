@@ -92,7 +92,7 @@ fn refresh(app: &mut App) {
 /// Channel `c` onto slot `k`'s list, unless one there (on any slot's) hears its frequency already.
 fn add(zw: &mut ZoneWatch, kept: &mut [[(Freq10, u16); MAX]; SLOTS], k: usize, c: &ferrite_app::chan::Channel) {
     let (f, t) = (c.cfg.rx_of(c.rx), c.cfg.heard_tone());
-    if !listens(f, c.cfg.mode) || kept.iter().flatten().any(|x| x.0 == f && (x.1 == 0 || x.1 == t)) {
+    if !listens(f, crate::chans::mode_on(c)) || kept.iter().flatten().any(|x| x.0 == f && (x.1 == 0 || x.1 == t)) {
         return;
     }
     let mut n = zw.len[k] as usize;

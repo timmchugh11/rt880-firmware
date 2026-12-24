@@ -116,10 +116,11 @@ impl Flash for Spi {
     }
 }
 
-/// The fonts' part for this build: Ferrite's header, the names' pixels, the digits'.
+/// The fonts' part for this build: Ferrite's header, the names' pixels, the digits', the help texts.
 fn font_part() -> Vec<u8> {
     let mut body = ferrite_ui::names::body();
     body.extend(rt880_app::digits::body());
+    body.extend(rt880_app::helptext::body());
     let mut v = ferrite_core::part::header(&ferrite_core::part::NAMES, ferrite_core::BUILD, &body).to_vec();
     v.extend(body);
     v
@@ -608,6 +609,111 @@ fn log_shots(dir: PathBuf) {
         shot(&mut sim, "7-clear");
         sim.tap(Key::Menu);
         shot(&mut sim, "8-cleared");
+    }
+}
+
+/// APRS (MENU 0 5): the messages, one coming in, one written and sent, in Dark and Daylight.
+fn aprs_shots(dir: PathBuf) {
+    use ferrite_app::aprs_live::uaprs::ax25::{Address, Frame};
+    std::fs::create_dir_all(&dir).expect("shots dir");
+    for (t, theme) in ["dark", "daylight"].into_iter().enumerate() {
+        let mut sim = Sim::new(spi_memory());
+        let mut set = ferrite_app::settings::Settings::DEFAULT;
+        set.theme = t as u8;
+        set.region = 3;
+        set.set_callsign(b"Q0TEST");
+        sim.app.set_all(&set);
+        sim.app.set_value(rt880_app::Item::Theme, t as u8);
+        let shot = |sim: &mut Sim, name: &str| {
+            sim.run(200);
+            let p = dir.join(format!("aprs-{name}-{theme}.png"));
+            save_png(&sim.fb, &p);
+            println!("{}", p.display());
+        };
+        let hear = |sim: &mut Sim, from: &str, info: &str| {
+            let a = |t: &str| Address::from_text(t.as_bytes()).unwrap();
+            let mut o = [0u8; rt880_app::packet::FRAME_MAX];
+            let n = Frame::new(a(from), a("APRS"), &[], info.as_bytes()).unwrap().write(&mut o).unwrap();
+            sim.app.packet(&o[..n]);
+        };
+        sim.run(1500);
+        sim.tap(Key::Menu);
+        sim.digits("05");
+        shot(&mut sim, "01-group");
+        sim.digits("2");
+        shot(&mut sim, "02-off");
+        sim.tap(Key::Exit);
+        sim.digits("3");
+        shot(&mut sim, "03-mode");
+        sim.tap(Key::Up);
+        sim.tap(Key::Menu);
+        shot(&mut sim, "04-mode-on");
+        sim.digits("5");
+        shot(&mut sim, "05-station");
+        for _ in 0..5 {
+            sim.tap(Key::Exit);
+        }
+        sim.run(3000);
+        shot(&mut sim, "06-home");
+        // home's APRS card: small and large, nothing heard yet, stations heard, a message; slots that receive
+        fn quiet(_: u32, l: &mut Live) {
+            (l.rx, l.rssi) = ([false; 3], [-122, -119, -124]);
+        }
+        sim.script = Some(quiet);
+        let to_c = |sim: &mut Sim| while sim.app.active() != 2 { sim.tap(Key::Exit) };
+        to_c(&mut sim);
+        shot(&mut sim, "20-home-none");
+        for (from, ms) in [("Q0GATE-1", 1_500_000), ("Q0VAN-9", 400_000), ("Q0HILL", 90_000), ("Q0ABC-9", 20_000)] {
+            hear(&mut sim, from, "!5046.12N/00118.40W>On the road");
+            sim.run(ms);
+        }
+        shot(&mut sim, "21-home-heard");
+        sim.script = Some(|_, l| (l.rx, l.rssi) = ([true, false, false], [-84, -119, -124]));
+        shot(&mut sim, "22-home-a-receives");
+        while sim.app.active() != 0 {
+            sim.tap(Key::Exit);
+        }
+        sim.script = Some(|_, l| (l.rx, l.rssi) = ([false, true, true], [-122, -71, -80]));
+        shot(&mut sim, "23-home-b-c-receive");
+        sim.script = Some(quiet);
+        shot(&mut sim, "24-home-quiet");
+        hear(&mut sim, "Q0ABC-9", ":Q0TEST-7 :Hello there! We are parked by the lake, kettle is on. See you at 6?{12");
+        shot(&mut sim, "07-comes-in");
+        sim.tap(Key::Menu);
+        shot(&mut sim, "08-reply");
+        for d in ["66", "33", "0", "9999", "33", "0", "2", "777", "33"] {
+            sim.digits(d);
+            sim.run(1100);
+        }
+        shot(&mut sim, "09-reply-typed");
+        sim.run(100);
+        sim.tap(Key::Menu);
+        shot(&mut sim, "10-queued");
+        let mut f = [0u8; rt880_app::packet::FRAME_MAX];
+        while sim.app.packet_due(&mut f).is_some() {}
+        hear(&mut sim, "Q0XYZ", ":QST      :Net tonight at eight on the usual frequency");
+        hear(&mut sim, "Q0LONG-12", ":Q0TEST-7 :Second one{3");
+        for k in 0..7 {
+            hear(&mut sim, "Q0MORE-1", &format!(":Q0TEST-7 :Number {k}{{{k}"));
+            sim.run(65_000);
+        }
+        for _ in 0..5 {
+            sim.tap(Key::Exit);
+        }
+        to_c(&mut sim);
+        shot(&mut sim, "25-home-new");
+        sim.tap(Key::Menu);
+        sim.digits("052");
+        shot(&mut sim, "11-list");
+        for _ in 0..9 {
+            sim.tap(Key::Down);
+        }
+        shot(&mut sim, "12-list-down");
+        sim.tap(Key::Menu);
+        shot(&mut sim, "13-ours");
+        sim.tap(Key::Exit);
+        sim.tap(Key::Hash);
+        shot(&mut sim, "14-to");
     }
 }
 
@@ -1630,13 +1736,59 @@ fn window() {
 }
 
 /// Headless: the radio and its cable, in real time, until stopped.
+/// A station on the APRS channel (`serve` with `RT880_APRS` set to our callsign, which turns APRS mode on): it acknowledges
+/// what we send it, and answers a question.
+struct Station {
+    said: u8,
+    /// Its next frames, and when.
+    due: VecDeque<(u32, String)>,
+}
+
+impl Station {
+    fn turn(&mut self, sim: &mut Sim) {
+        use ferrite_app::aprs_live::uaprs::ax25::{Address, Frame};
+        let mut f = [0u8; rt880_app::packet::FRAME_MAX];
+        if let Some(n) = sim.app.packet_due(&mut f) {
+            sim.app.packet_sent(Ok(900));
+            let p = Frame::parse(&f[..n]).expect("a frame");
+            let (from, info) = (p.src.to_string(), String::from_utf8_lossy(p.info).into_owned());
+            println!("on the air: {from}: {info}");
+            if let Some((text, id)) = info.split_once('{') {
+                self.due.push_back((sim.ms + 4000, format!(":{from:<9}:ack{id}")));
+                if text.ends_with('?') {
+                    self.said += 1;
+                    self.due.push_back((sim.ms + 7000, format!(":{from:<9}:Yes, see you there{{{}", self.said)));
+                }
+            }
+        }
+        if self.due.front().is_some_and(|d| d.0 <= sim.ms) {
+            let (_, info) = self.due.pop_front().expect("due");
+            let a = |t: &str| Address::from_text(t.as_bytes()).expect("a callsign");
+            let n = Frame::new(a("Q0ABC-9"), a("APRS"), &[], info.as_bytes()).and_then(|p| p.write(&mut f)).expect("fits");
+            sim.app.packet(&f[..n]);
+        }
+    }
+}
+
 fn serve(port: u16) {
     let mut sim = Sim::new(spi_file()).with_cable(port);
+    let mut station = std::env::var("RT880_APRS").ok().map(|call| {
+        let mut set = ferrite_app::settings::Settings::DEFAULT;
+        (set.region, set.aprs_mode) = (3, !call.is_empty()); // "": off, for a test that turns it on over the cable
+        set.set_callsign(call.as_bytes());
+        sim.app.set_all(&set);
+        // a receive-only radio never asks: one message to it, and once more as nobody acknowledged it
+        let hello = format!(":{call:<9}:Are you on this channel?{{1");
+        Station { said: 0, due: if rt880_app::TRANSMITS { VecDeque::new() } else { VecDeque::from([(4000, hello.clone()), (20_000, hello)]) } }
+    });
     let start = std::time::Instant::now();
     loop {
         let now = start.elapsed().as_millis() as u32;
         if now > sim.ms {
             sim.run(now - sim.ms);
+        }
+        if let Some(s) = station.as_mut() {
+            s.turn(&mut sim);
         }
         std::thread::sleep(std::time::Duration::from_millis(5));
     }
@@ -1653,6 +1805,7 @@ fn main() {
         Some("repeater-shots") => repeater_shots(PathBuf::from(args.get(2).map(|s| s.as_str()).unwrap_or("shots"))),
         Some("hello-shots") => hello_shots(PathBuf::from(args.get(2).map(|s| s.as_str()).unwrap_or("shots"))),
         Some("everyday-shots") => everyday_shots(PathBuf::from(args.get(2).map(|s| s.as_str()).unwrap_or("shots"))),
+        Some("aprs-shots") => aprs_shots(PathBuf::from(args.get(2).map(|s| s.as_str()).unwrap_or("shots"))),
         Some("log-shots") => log_shots(PathBuf::from(args.get(2).map(|s| s.as_str()).unwrap_or("shots"))),
         Some("scan-shots") => scan_shots(PathBuf::from(args.get(2).map(|s| s.as_str()).unwrap_or("shots"))),
         Some("fm-shots") => fm_shots(PathBuf::from(args.get(2).map(|s| s.as_str()).unwrap_or("shots"))),

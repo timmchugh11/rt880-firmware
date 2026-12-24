@@ -21,6 +21,7 @@ import sys
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 ELF = ROOT / "target/thumbv7em-none-eabihf/release/rt880-radio"
+TARGET = ROOT / "radio/thumbv7em-none-eabihf.json"  # the compiler's own, without the frame pointer (.cargo/config.toml)
 RAW = ROOT / "target/radio/rt880-radio.bin"
 NAMES = ROOT / "target/radio/names.bin"
 sys.path.insert(0, str(ROOT / "tools"))
@@ -57,8 +58,8 @@ def main():
         run("cargo", "test", "-q", "--no-default-features", "--test", "rxonly", cwd=ROOT / "linktest")
         if o.bench:
             run("cargo", "test", "-q", "--features", "tx-bench", "--test", "bench", cwd=ROOT / "linktest")
-    run("cargo", "build", "--release", "-p", "rt880-radio", "--target", "thumbv7em-none-eabihf", "-Zbuild-std=core",
-        "-Zbuild-std-features=optimize_for_size", *(["--features", ",".join(features)] if features else []))
+    run("cargo", "build", "--release", "-p", "rt880-radio", "--target", TARGET, "-Zjson-target-spec",
+        "-Zbuild-std=core", "-Zbuild-std-features=optimize_for_size", *(["--features", ",".join(features)] if features else []))
     RAW.parent.mkdir(parents=True, exist_ok=True)
     out.parent.mkdir(exist_ok=True)
     run(llvm("llvm-objcopy"), "-O", "binary", ELF, RAW)

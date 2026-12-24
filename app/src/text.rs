@@ -29,15 +29,22 @@ pub(crate) enum TextFor {
     Callsign,
     /// The startup screen's (0 7 3 2).
     PowerOn,
+    /// Who an APRS message is to, and the message.
+    MsgTo,
+    MsgText,
 }
 
 /// The most characters it takes.
 fn max(to: TextFor) -> usize {
     match to {
         TextFor::DtmfName(_) | TextFor::Callsign => 10,
+        TextFor::MsgTo => 9,
+        TextFor::MsgText => TEXT_MAX,
         _ => 16,
     }
 }
+
+const TEXT_MAX: usize = crate::aprs::TEXT;
 
 const UPPER: [&[u8]; 10] = [b"0", b".-/1", b"ABC2", b"DEF3", b"GHI4", b"JKL5", b"MNO6", b"PQRS7", b"TUV8", b"WXYZ9"];
 const LOWER: [&[u8]; 10] = [b"0", b".-/1", b"abc2", b"def3", b"ghi4", b"jkl5", b"mno6", b"pqrs7", b"tuv8", b"wxyz9"];
@@ -69,20 +76,33 @@ impl Text {
     /// The layout the keys type in.
     fn keys(self) -> u8 {
         match (self.mode, self.to) {
-            (3, TextFor::DtmfName(_) | TextFor::ZoneName(_) | TextFor::PowerOn) => 4,
-            (0, TextFor::Callsign) => 5,
+            (3, TextFor::DtmfName(_) | TextFor::ZoneName(_) | TextFor::PowerOn | TextFor::MsgText) => 4,
+            (0, TextFor::Callsign | TextFor::MsgTo) => 5,
+            (m @ 0..=1, TextFor::MsgText) => m | MARKS,
             (m, _) => m,
         }
     }
 
     /// The mode # goes to.
     pub(crate) fn next(self) -> u8 {
-        if self.to == TextFor::Callsign { 2 - self.mode } else { (self.mode + 1) % 4 }
+        if self.to.call() { 2 - self.mode } else { (self.mode + 1) % 4 }
+    }
+}
+
+/// A layout's bit: 1 has a message's punctuation.
+const MARKS: u8 = 8;
+
+impl TextFor {
+    /// A callsign: capitals and digits, no space.
+    fn call(self) -> bool {
+        matches!(self, TextFor::Callsign | TextFor::MsgTo)
     }
 }
 
 fn label(to: TextFor) -> &'static [u8] {
     match to {
+        TextFor::MsgTo => b"Message to",
+        TextFor::MsgText => b"Message",
         TextFor::ChannelName | TextFor::SaveName => b"Channel name",
         TextFor::DtmfName(_) => b"DTMF memory name",
         TextFor::ZoneName(_) => b"Zone name",
@@ -95,6 +115,7 @@ fn label(to: TextFor) -> &'static [u8] {
 pub(crate) fn open(app: &mut App, to: TextFor, start: &[u8]) {
     app.text = Buf::from(start);
     app.text_st = Text::new(to);
+    app.text_st.mode = (to == TextFor::MsgText) as u8; // (lower case)
     app.go(Screen::Text);
 }
 
@@ -103,11 +124,14 @@ fn legend(mode: u8, d: u8) -> &'static [u8] {
     if (mode, d) == (5, 1) {
         return b"-/1";
     }
-    LEGENDS[mode as usize % LEGENDS.len()][d as usize % 10]
+    if mode & MARKS != 0 && d == 1 {
+        return b".,?!'-/1";
+    }
+    LEGENDS[(mode & !MARKS) as usize % LEGENDS.len()][d as usize % 10]
 }
 
 /// Ferrite's multi-tap step: a new character, or the next on the same key within TAP_MS.
-fn tap(b: &mut Buf<16>, max: usize, mode: u8, d: u8, last: u8, at: u32, now: u32) -> (u8, u32) {
+fn tap(b: &mut Buf<TEXT_MAX>, max: usize, mode: u8, d: u8, last: u8, at: u32, now: u32) -> (u8, u32) {
     let keys = legend(mode, d);
     let again = last == d + 1 && now.wrapping_sub(at) < TAP_MS && !b.is_empty() && keys.len() > 1;
     if again {
@@ -121,7 +145,7 @@ fn tap(b: &mut Buf<16>, max: usize, mode: u8, d: u8, last: u8, at: u32, now: u32
     (d + 1, now)
 }
 
-fn delete(b: &mut Buf<16>) {
+fn delete(b: &mut Buf<TEXT_MAX>) {
     let n = b.len().saturating_sub(1);
     *b = Buf::from(&b.as_bytes()[..n]);
 }
@@ -130,7 +154,7 @@ pub(crate) fn key(app: &mut App, ev: Ev) {
     let mut s = app.text_st;
     let n = app.text.len();
     let k = (s.tail as usize).min(n);
-    let after = Buf::<16>::from(&app.text.as_bytes()[n - k..]);
+    let after = Buf::<TEXT_MAX>::from(&app.text.as_bytes()[n - k..]);
     app.text = Buf::from(&app.text.as_bytes()[..n - k]);
     let max = max(s.to) - k;
     match ev {
@@ -152,7 +176,7 @@ pub(crate) fn key(app: &mut App, ev: Ev) {
             s.last = 0;
         }
         Ev::Short(Key::Star) => {
-            if app.text.len() < max && s.to != TextFor::Callsign {
+            if app.text.len() < max && !s.to.call() {
                 app.text.push(b" ");
             }
             s.last = 0;
@@ -166,7 +190,7 @@ pub(crate) fn key(app: &mut App, ev: Ev) {
         }
         Ev::Short(Key::Menu) => {
             app.text.push(after.as_bytes());
-            return keep(app, s.to);
+            return if s.to == TextFor::MsgText { crate::msgs::send(app) } else { keep(app, s.to) };
         }
         _ => {}
     }
@@ -184,6 +208,8 @@ fn keep(app: &mut App, to: TextFor) {
     }
     app.back();
     match to {
+        TextFor::MsgTo => crate::msgs::addressed(app, t.as_bytes()),
+        TextFor::MsgText => {}
         TextFor::ChannelName => crate::chedit::set_name(app, t.as_bytes()),
         TextFor::SaveName => app.part = true,
         TextFor::DtmfName(i) => crate::dtmf::rename(app, i, t.as_bytes()),
@@ -206,24 +232,41 @@ pub(crate) fn draw(app: &App, lcd: &mut AnyPanel<'_>, d: Draw) {
     }
     let s = app.text_st;
     let t = app.text;
-    w::field(lcd, 8, 224, 24, 41, 37, label(s.to), &w::st(&UI_12B, TEXT, BG, Align::Left));
-    field_box(lcd, 8, 44, 224, 30, b"", t.as_bytes(), true, s.tail == 0);
-    if s.tail > 0 {
-        let k = t.len() - (s.tail as usize).min(t.len());
-        let x = 16 + text4_width(&t.as_bytes()[..k], &ferrite_ui::fonts::BODY_B);
-        lcd.fill(x, 64 - 12, 2, 15, TEXT);
+    // a message's box has four lines, the rest that much lower
+    let msg = s.to == TextFor::MsgText;
+    let y = if msg { 46 } else { 0 };
+    let mut head = Buf::<24>::from(label(s.to));
+    let k = t.len() - (s.tail as usize).min(t.len());
+    if msg {
+        head.push(b" to ");
+        head.push(app.msgs.to.as_bytes());
+        let mut all = Buf::<{ TEXT_MAX + 1 }>::from(&t.as_bytes()[..k]);
+        all.push(b"_");
+        all.push(&t.as_bytes()[k..]);
+        canvas::banded(lcd, 8, 44, 224, 30 + y, BG, |lcd| {
+            lcd.fill_r(8, 44, 224, 30 + y, 2, FOCUS);
+            w::wrap(lcd, 14, 212, 47, 71 + y, 60, 17, all.as_bytes(), &ferrite_ui::fonts::BODY_B, TEXT, FOCUS);
+            lcd.frame_r(8, 44, 224, 30 + y, 2, BLUE);
+        });
+    } else {
+        field_box(lcd, 8, 44, 224, 30, b"", t.as_bytes(), true, s.tail == 0);
+        if s.tail > 0 {
+            let x = 16 + text4_width(&t.as_bytes()[..k], &ferrite_ui::fonts::BODY_B);
+            lcd.fill(x, 64 - 12, 2, 15, TEXT);
+        }
     }
+    w::field(lcd, 8, 224, 24, 41, 37, head.as_bytes(), &w::st(&UI_12B, TEXT, BG, Align::Left));
     let mut c = Buf::<16>::new();
     let _ = uwrite!(c, "{}/{}", t.len(), max(s.to));
-    w::field(lcd, 8, 100, 78, 95, 91, c.as_bytes(), &w::st(&UI_12, SUB, BG, Align::Left));
-    canvas::banded(lcd, 108, 78, 132, 17, BG, |lcd| {
-        w::tag(lcd, 232, 78, MODES[s.mode as usize % 4].as_bytes(), BLUE, BG);
+    w::field(lcd, 8, 100, 78 + y, 95 + y, 91 + y, c.as_bytes(), &w::st(&UI_12, SUB, BG, Align::Left));
+    canvas::banded(lcd, 108, 78 + y, 132, 17, BG, |lcd| {
+        w::tag(lcd, 232, 78 + y, MODES[s.mode as usize % 4].as_bytes(), BLUE, BG);
     });
     if d == Draw::Full || s.mode != app.text_drawn_mode.get() {
         app.text_drawn_mode.set(s.mode);
-        let call = s.to == TextFor::Callsign;
-        keypad(lcd, 104, |dg| legend(s.keys(), dg), if call { b"" } else { b"space" }, MODES[s.next() as usize].as_bytes());
-        w::field(lcd, 8, 224, 206, 222, 218, b"Tap a key again: its next letter.", &w::st(&UI_12, SUB, BG, Align::Left));
-        w::field(lcd, 8, 224, 223, 239, 235, if call { b"#: letters, digits." } else { b"#: case, symbols. *: a space." }, &w::st(&UI_12, SUB, BG, Align::Left));
+        let call = s.to.call();
+        keypad(lcd, 104 + y, |dg| legend(s.keys(), dg), if call { b"" } else { b"space" }, MODES[s.next() as usize].as_bytes());
+        w::field(lcd, 8, 224, 206 + y, 222 + y, 218 + y, b"Tap a key again: its next letter.", &w::st(&UI_12, SUB, BG, Align::Left));
+        w::field(lcd, 8, 224, 223 + y, 239 + y, 235 + y, if call { b"#: letters, digits." } else { b"#: case, symbols. *: a space." }, &w::st(&UI_12, SUB, BG, Align::Left));
     }
 }

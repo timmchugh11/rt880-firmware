@@ -1,10 +1,11 @@
 # The private firmware and this one
 
-This firmware is developed in a private repository. This is what was changed for the public one, as of v0.82.
+This firmware is developed in a private repository. This is what was changed for the public one, as of v0.87.
 
-| | Private (v0.81) | Public (v0.82) |
+| | Private (v0.87) | Public (v0.87) |
 |---|---|---|
 | Transmitting | Always built in | Only with `--transmit` |
+| APRS mode | Acknowledges and sends messages | The same with `--transmit`; else it only shows them |
 | The DEBUG message | All of it | What is read; the rest with `--diag` |
 | Another bootloader than the one tried | Not looked at | Receive only |
 | No region set | 144-146 and 430-440 MHz, as Ferrite | Nothing |

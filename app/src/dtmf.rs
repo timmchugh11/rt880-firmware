@@ -134,7 +134,7 @@ pub(crate) fn list_draw(app: &App, lcd: &mut AnyPanel<'_>, d: Draw) {
         let (l, v) = row_text(app, i as u8);
         row(lcd, vi, None, l.as_bytes(), v.as_bytes(), i == nav.sel as usize, false, cue(top, DTMF_MEMS as usize));
     }
-    help(lcd, "MENU opens one; # names it; * clears it.", b"MENU 0 8 5 2");
+    help(lcd, b"MENU opens one; # names it; * clears it.", b"MENU 0 8 5 2");
 }
 
 pub(crate) fn key(app: &mut App, ev: Ev) {

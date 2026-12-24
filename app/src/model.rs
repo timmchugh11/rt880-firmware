@@ -312,6 +312,8 @@ pub enum Item {
     FmSleep,
     /// (appended) Ferrite's Layout (0 7 2, HOME-3).
     Layout,
+    /// (appended) The SSID after the callsign in APRS (0 5 5 1, APRS-30); Ferrite keeps it in another record.
+    Ssid,
     /// From here on in Ferrite's settings record alone, with no place among the prototype's own values (`ITEMS`; so their
     /// order is free): its Colour (0 7 1 2, DISP-18.2).
     Color,
@@ -338,8 +340,10 @@ pub enum Item {
     /// The startup screen's line and what it is (0 7 3 2, 0 7 3 3; BOOT-9, SETUP-11).
     PowerOn,
     BootScreen,
+    /// APRS mode (0 5 3, APRS-15): slot C for it.
+    AprsMode,
 }
-pub const ITEMS: usize = 38;
+pub const ITEMS: usize = 39;
 
 /// Ferrite's CTCSS tones (0.1 Hz) and DCS codes, for the radio side's tone search.
 pub use ferrite_app::slot::{CTCSS, DCS};
@@ -532,6 +536,8 @@ impl Item {
             Item::RxHpf => "RX high-pass",
             Item::PowerOn => "Power-on",
             Item::BootScreen => "Boot screen",
+            Item::Ssid => "SSID",
+            Item::AprsMode => "APRS mode",
         }
     }
 
@@ -547,7 +553,8 @@ impl Item {
             Item::BattSave => Opts::List(&BATT_SAVE),
             Item::Resume => Opts::List(&RESUME),
             Item::Priority => Opts::List(&PRIORITY),
-            Item::Beep | Item::Spare | Item::BusyLock | Item::TxLight | Item::Dim | Item::FmMonitor => Opts::List(&OFF_ON),
+            Item::Beep | Item::Spare | Item::BusyLock | Item::TxLight | Item::Dim | Item::FmMonitor | Item::AprsMode => Opts::List(&OFF_ON),
+            Item::Ssid => Opts::Range(0, 15),
             Item::Theme => Opts::List(&THEMES),
             Item::Bright => Opts::Range(1, 10),
             Item::AutoLock => Opts::List(&AUTO_LOCK),
@@ -643,6 +650,8 @@ impl Item {
             Item::RxHpf => "Off: more bass. Not with a tone or RX tail removal.",
             Item::PowerOn => "Off, callsign or text.",
             Item::BootScreen => "Logo, or the owner card.",
+            Item::Ssid => "0-15 after your callsign.",
+            Item::AprsMode => "Slot C takes APRS messages, and sends yours.",
         }
     }
 
@@ -673,6 +682,7 @@ impl Item {
             Item::MicGain => 8,
             Item::FmStep => 1,
             Item::TxLight | Item::FmMonitor => 1,
+            Item::Ssid => 7,
             _ => 0,
         }
     }
@@ -728,6 +738,7 @@ pub(crate) const ALL: [Item; ITEMS] = [
     Item::FmStep,
     Item::FmSleep,
     Item::Layout,
+    Item::Ssid,
 ];
 
 /// What the radio side reports each tick.

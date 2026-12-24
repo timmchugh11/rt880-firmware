@@ -269,7 +269,7 @@ At start-up, before anything else: the transmit gates (PC15, PB11) low, the rela
 - **This firmware's areas:**
   - The store: 0x0D8000-0x0E9FFF, the event log 0x0F0000-0x0F1FFF and the slots' log
     0x0F2000-0x0F3FFF ([INTERNALS.md](INTERNALS.md)).
-  - The fonts of the channel names and the large digits: 0x0F4000-0x0FBFFF (22,857 bytes used). Blank on the radio tried, and no address of stock's (v1.12 to v1.16: nothing between 0x0D7FFF and 0x100000), nicFW's (up to
+  - The fonts of the channel names and the large digits, and the help texts: 0x0F4000-0x0FBFFF (26,262 bytes used). Blank on the radio tried, and no address of stock's (v1.12 to v1.16: nothing between 0x0D7FFF and 0x100000), nicFW's (up to
     0x08CFFF) or fagci's (0x3E0000 up). [radio, and the decompiled code]
 - **Writes** go only to the store's sectors, and to the fonts' area when an install writes it over the link. The
   driver checks the bounds and the JEDEC ID, and reads back each write. [radio]

@@ -168,6 +168,41 @@ fn keyed_over_the_cable() {
         assert!(!bench::keyed());
     }
     assert_eq!(r.cmds(), []);
+    // test packets (APRS): when they are due, and that Ferrite's own modem reads what the radio side is told to send
+    use ferrite_core_c::audio::uafsk::{demod::Config, Demodulator};
+    assert_eq!(r.key(&[key::PTT, key::ON, a as u8, 40, 2 | 30 << 2, 2]), Ok(()));
+    assert_eq!((bench::source(), bench::packets(r.now)), ((0, false), None), "a pause first");
+    let way = bench::packets(r.now + 300).expect("then the first");
+    assert_eq!(way, bench::Way { low: 40, high: 60, both: false, own_dev: true });
+    let mut rx: Demodulator = Demodulator::new(Config::new(12_000));
+    let (mut phase, mut heard, mut bits) = (0f64, Vec::new(), 0);
+    for _ in 0..3 {
+        bench::packet(|mark| {
+            bits += 1;
+            for _ in 0..10 {
+                phase += std::f64::consts::TAU * if mark { 1200.0 } else { 2200.0 } / 12_000.0;
+                rx.push((phase.sin() * 16_000.0) as i16, |f| heard.push(f.to_vec()));
+            }
+            true
+        });
+        (0..3_000).for_each(|_| rx.push(0, |f| heard.push(f.to_vec())));
+    }
+    assert_eq!(heard.len(), 3, "each read");
+    assert!(heard[1].ends_with(b"\x03\xF0:N0CALL-9 :RT-880 transmit test 02, the quick brown fox jumps{02"), "{:?}", String::from_utf8_lossy(&heard[1]));
+    assert!(bits / 3 < 1_400, "one is under the transmitter's clock's 1.5 s: {bits}");
+    // the time one takes, with the cable not read, isn't silence on it
+    r.tx = (1, "");
+    r.now += 1_100;
+    bench::sent(1_100, r.now);
+    assert_eq!((bench::packets(r.now + 299), bench::packets(r.now + 300)), (None, Some(way)));
+    r.tick(1_999);
+    assert!(bench::keyed());
+    r.tick(1);
+    assert!(!bench::keyed() && bench::packets(r.now).is_none());
+    r.tx = (0, "");
+    r.tick(10);
+    r.cmds();
+    assert!(r.key(&[key::PTT, key::ON, a as u8, 128, 0, 2]).is_err());
     // no tone, the chip's output at its most
     assert_eq!(r.key(&[key::PTT, key::ON, a as u8, 0, 0, 1]), Ok(()));
     assert_eq!(bench::source(), (0, true));

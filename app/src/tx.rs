@@ -20,7 +20,7 @@ pub(crate) fn tx_freq(sl: &Slot) -> Freq10 {
 }
 
 /// The region set (MENU 0 9 4), None while it isn't.
-fn region(app: &App) -> Option<Region> {
+pub(crate) fn region(app: &App) -> Option<Region> {
     let v = app.vals[Item::Region as usize] as usize;
     (1..=Region::ALL.len()).contains(&v).then(|| Region::ALL[v - 1])
 }
@@ -41,7 +41,15 @@ pub(crate) fn refusal(app: &App) -> Option<(&'static str, Buf<28>)> {
 
 /// The checks, an emergency frequency passing when `emergency_ok` (PTT's own prompt decides it, TX-3).
 pub(crate) fn refusal_with(app: &App, emergency_ok: bool) -> Option<(&'static str, Buf<28>)> {
-    let sl = app.slots[app.active as usize];
+    refusal_for(app, app.active as usize, emergency_ok, false)
+}
+
+/// The checks for slot `a`; `packet`: an APRS frame, all that goes out on the APRS slot.
+pub(crate) fn refusal_for(app: &App, a: usize, emergency_ok: bool, packet: bool) -> Option<(&'static str, Buf<28>)> {
+    if a == crate::msgs::C && app.aprs_on() && !packet {
+        return Some(("Slot C held by", Buf::from(b"APRS mode")));
+    }
+    let sl = app.slots[a];
     let f = tx_freq(&sl);
     let mut b = Buf::<28>::new();
     if !crate::TRANSMITS {
@@ -108,7 +116,12 @@ pub(crate) fn refusal_with(app: &App, emergency_ok: bool) -> Option<(&'static st
         b.push(b"this channel");
         return Some(("Receive only", b));
     }
-    if ch.map_or(app.vals[Item::BusyLock as usize] == 1, |c| c.cfg.busy != 0) && app.live.rx[app.active as usize] && app.monitor() & 1 << app.active == 0 {
+    // heard in FM where the broadcast receiver doesn't go (chans::mode_on), it is still a WFM channel: TX-20
+    if ch.is_some_and(|c| c.cfg.mode == 6) {
+        b.push(b"this channel is WFM");
+        return Some(("Receive only", b));
+    }
+    if ch.map_or(app.vals[Item::BusyLock as usize] == 1, |c| c.cfg.busy != 0) && app.live.rx[a] && app.monitor() & 1 << a == 0 {
         // (with the monitor open the squelch says nothing, and the channel is heard)
         b.push(b"busy lock is on");
         return Some(("Busy", b));
@@ -142,6 +155,13 @@ pub(crate) fn ptt(app: &mut App, down: bool) {
     if down {
         if app.cur().s == Screen::Tx {
             return;
+        }
+        // APRS-18: PTT sends the message being written, and on the APRS slot opens a new one: no voice there
+        if app.cur().s == Screen::Text && app.text_st.to == crate::text::TextFor::MsgText {
+            return crate::msgs::send(app);
+        }
+        if app.aprs_on() && app.active as usize == crate::msgs::C && matches!(app.cur().s, Screen::Home | Screen::Msgs) {
+            return if app.locked() { app.say_locked() } else { crate::msgs::compose(app, b"") };
         }
         // SCOPE-12: on the scope, PTT transmits only while listening, on that frequency
         if app.cur().s == Screen::Scope && !crate::scope::ptt(app) {
@@ -187,7 +207,7 @@ pub(crate) fn ptt(app: &mut App, down: bool) {
 pub(crate) const TX_PAUSE_MS: u32 = 30_000;
 
 fn pause_watch(app: &mut App) {
-    if app.vals[Item::Watch as usize] != 0 && (app.paused_until.is_none() || app.tx_pause) {
+    if (app.vals[Item::Watch as usize] != 0 || app.aprs_on()) && (app.paused_until.is_none() || app.tx_pause) {
         (app.paused_until, app.tx_pause) = (Some(app.now.wrapping_add(TX_PAUSE_MS)), true);
         app.hints_dirty = true;
     }

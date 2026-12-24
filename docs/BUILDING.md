@@ -6,7 +6,7 @@ You need [Rust through rustup](https://rustup.rs) and Python 3. The pinned Rust 
 ```sh
 git clone https://github.com/timmchugh11/rt880-firmware firmware
 cd firmware
-python tools/build.py --quick              # dist/rt880-ui-v0.82-receive-only-slot.bin
+python tools/build.py --quick              # dist/rt880-ui-v0.87-receive-only-slot.bin
 ```
 
 That is the firmware. Ferrite's libraries are fetched from its own repository at the tag v0.9.17.

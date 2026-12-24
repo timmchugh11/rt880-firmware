@@ -198,7 +198,7 @@ pub(crate) fn draw(app: &App, lcd: &mut AnyPanel<'_>, d: Draw) {
     let s = app.tones;
     if d == Draw::Full {
         slot_line(app, lcd);
-        help(lcd, "RX and TX are set apart: any cross mode is a pair.", b"MENU 4");
+        help(lcd, b"RX and TX are set apart: any cross mode is a pair.", b"MENU 4");
     }
     let (rx, tx) = (get(app, true), get(app, false));
     for (i, (label, t)) in [("RX tone", rx), ("TX tone", tx)].into_iter().enumerate() {

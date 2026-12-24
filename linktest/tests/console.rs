@@ -82,9 +82,9 @@ impl Spi {
     }
 }
 
-/// The store's sectors, the event log and the slots' log, written out here on their own.
+/// The store's sectors, the APRS messages, the event log and the slots' log, written out here on their own.
 fn ours(a: u32) -> bool {
-    (0x0D_8000..0x0E_A000).contains(&a) || (0x0F_0000..0x0F_4000).contains(&a)
+    (0x0D_8000..0x0E_E000).contains(&a) || (0x0F_0000..0x0F_4000).contains(&a)
 }
 
 impl Flash for Spi {
@@ -450,11 +450,9 @@ fn what_isnt_there_yet_is_refused_or_unknown_as_console_expects() {
     assert!(rt880_app::link::reboot_asked(), "asked once");
     assert!(!rt880_app::link::reboot_asked(), "and only once");
     assert_eq!(c.one(&mut r, msg::SUBSCRIBE, &[0, 0, 0, 0]).status, Status::UnknownType as u8, "Console polls instead");
-    for inner in [msg::HEARD, msg::MSGS] {
-        let (seq, answers) = c.all(&mut r, msg::STREAM, &[inner, 0, 0, 0, 0]);
-        let a = answers.iter().find(|a| a.answers(msg::STREAM, seq)).expect("an answer");
-        assert_eq!(a.status, Status::UnknownType as u8, "no such list on this firmware: {inner:#04x}");
-    }
+    let (seq, answers) = c.all(&mut r, msg::STREAM, &[msg::ACARS, 0, 0, 0, 0]);
+    let a = answers.iter().find(|a| a.answers(msg::STREAM, seq)).expect("an answer");
+    assert_eq!(a.status, Status::UnknownType as u8, "no such list on this firmware");
     assert_eq!(c.one(&mut r, msg::BAUD, &460_800u32.to_le_bytes()).status, Status::Refused as u8, "Console never asks for it");
     assert_eq!(c.one(&mut r, msg::BAUD, &115_200u32.to_le_bytes()).status, Status::Ok as u8);
     assert_eq!(r.link.rate_asked(), None, "the rate it has already");
@@ -2106,6 +2104,7 @@ fn a_backup_of_a_radio_mounts_whole() {
     let mut app = App::new();
     let how = spi.mount(&mut app);
     println!("{how:?}: {} channels, {} zones; region {}, Extend TX {}", app.store().count(), app.store().zones(), app.get(Item::Region), app.get(Item::ExtendTx));
+    println!("APRS mode {}, SSID {}, {} messages", app.get(Item::AprsMode), app.get(Item::Ssid), app.held_messages());
     println!("CW ID {}, audio filters {:#x}, {:?}", app.get(Item::CwId), app.tx_extras().tx_af, rt880_app::model::rx_af(&app.slot(0), false, app.tx_extras().rx_bass));
     assert!(matches!(how, Mounted::Found | Mounted::Recovered));
     assert_eq!(app.store().count() as usize, used(&d));
@@ -2113,6 +2112,10 @@ fn a_backup_of_a_radio_mounts_whole() {
     assert_eq!(all.iter().flatten().count(), used(&d), "each reads as a channel");
     app.save_now();
     app.unmount();
+    // as this version leaves it, for an older one's own run of this test: can the radio go back to it?
+    if let Ok(out) = std::env::var("RT880_STORE_OUT") {
+        std::fs::write(out, (0..d.len() as u32 / SECTOR).flat_map(|k| spi.sector(META + k * SECTOR).to_vec()).collect::<Vec<u8>>()).unwrap();
+    }
     let mut app = App::new();
     assert_eq!(spi.mount(&mut app), Mounted::Found);
     assert!((0..1000).map(|n| app.store().get(n)).eq(all), "the same after its first saves");
@@ -5183,6 +5186,58 @@ fn an_lsb_channel_goes_both_ways() {
     assert_eq!(rt880_app::tx_refusal(&r.app).map(|x| x.0), Some("Receive only here"));
 }
 
+/// v0.86: a channel stored as WFM where the broadcast receiver doesn't go (PMR 8 was, 2026-12-24: silent, and as the active
+/// slot it stopped Watch) is received in FM on its slot and in the zone watch. It stays as stored, and
+/// receive only as Ferrite has WFM, until its mode is set; a WFM channel in 64-108 MHz is the broadcast receiver's as ever.
+#[test]
+fn a_wfm_channel_off_the_broadcast_band_is_heard_in_fm() {
+    use ferrite_console_core::channels::channel_record;
+    use rt880_app::model::{bk_receives, si_receives, Item};
+    let mut r = three_zones();
+    r.app.set_value(Item::ExtendTx, 1);
+    let pmr8 = 44_609_375;
+    let n = r.app.slot(2).chan.unwrap();
+    let was = r.app.store().get(n).unwrap();
+    assert_eq!((r.app.slot(2).f, was.cfg.mode), (pmr8, 1));
+    while r.app.active() != 2 {
+        tap(&mut r, Key::Exit);
+    }
+    assert!(rt880_app::tx_refusal(&r.app).is_none(), "{:?}", rt880_app::tx_refusal(&r.app).map(|x| x.0));
+    let write = |r: &mut Rt880, rx: u32, mode: u8| {
+        let mut ch = r.app.store().get(n).unwrap();
+        (ch.rx, ch.cfg.mode, ch.cfg.narrow) = (rx, mode, false);
+        let mut c = Console::open(r);
+        let a = c.one(r, msg::WRITE_MANY, &many(what::CHANNEL, &[(n, channel_record(&ch))]));
+        assert_eq!((a.status, a.rest), (Status::Ok as u8, vec![1]));
+    };
+    write(&mut r, pmr8, 6);
+    let s = r.app.slot(2).air();
+    assert_eq!((s.f, s.mode, s.chan), (pmr8, 0, Some(n)));
+    assert!(bk_receives(s.f, s.mode) && !si_receives(s.f, s.mode));
+    let look = (0..100).filter_map(|_| r.app.zone_next(false)).find(|(_, s)| s.f == pmr8).expect("in the zone watch").1;
+    assert_eq!((look.mode, look.chan), (0, Some(n)));
+    assert_eq!(r.app.store().get(n).unwrap().cfg.mode, 6, "as it was stored");
+    let (h, b) = rt880_app::tx_refusal(&r.app).expect("receive only");
+    assert_eq!((h, std::str::from_utf8(b.as_bytes()).unwrap()), ("Receive only", "this channel is WFM"));
+    // its Mode setting, kept: the channel is FM now, and transmits as any other
+    for k in [Key::Menu, Key::Digit(3), Key::Menu] {
+        tap(&mut r, k);
+    }
+    assert_eq!((r.app.store().get(n).unwrap().cfg.mode, r.app.slot(2).mode), (0, 0));
+    assert!(rt880_app::tx_refusal(&r.app).is_none());
+    // the broadcast band: the SI4732's, and not the zone watch's
+    r.app.key(Ev::Long(Key::Exit));
+    write(&mut r, 9_820_000, 6);
+    let s = r.app.slot(2);
+    assert_eq!((s.f, s.mode), (9_820_000, 6));
+    assert!((0..100).filter_map(|_| r.app.zone_next(false)).all(|(_, s)| s.f != 9_820_000));
+    // where neither receiver goes, and AM and SSB, as stored
+    write(&mut r, 70_000_000, 6);
+    assert_eq!(r.app.slot(2).mode, 6);
+    write(&mut r, 12_100_000, 2);
+    assert_eq!(r.app.slot(2).mode, 2);
+}
+
 /// Ferrite's keys for HF, on a VFO below 30 MHz: SIDE1 its bands (HF-32; the table is checked against Ferrite's own),
 /// SIDE2 the mode, SIDE1 + ▲▼ the step. A channel there, and a VFO anywhere else, keep the keys they have.
 #[test]
@@ -6320,6 +6375,27 @@ fn consoles_dtmf_times_are_the_nearest() {
     assert_eq!((now.dtmf_ms, now.dtmf_delay), (200, 50), "what is sent");
 }
 
+/// HOME-5: a green border round a slot that receives, the active one's stays blue; gone with the signal.
+#[test]
+fn green_round_a_slot_that_receives() {
+    use ferrite_ui_c::gfx::{BLUE, GREEN, LINE};
+    let _t = theme_lock();
+    let mut r = ready_to_talk();
+    r.app.set_value(rt880_app::model::Item::Theme, 0);
+    let mut fb = ferrite_ui_c::fb::FrameBuffer::new();
+    let mut look = |r: &mut Rt880, at: u32, rx: [bool; 3]| {
+        r.app.tick(at, &Live { rx, ..quiet() });
+        r.app.render(&mut fb);
+        // the cards' left edges, half way down: the active one's is 124 high, the others' 67
+        [87, 188, 254].map(|y| fb.px[y * 240 + 6])
+    };
+    assert_eq!(r.app.active(), 0);
+    assert_eq!(look(&mut r, 9_000, [false; 3]), [BLUE, LINE, LINE]);
+    assert_eq!(look(&mut r, 9_100, [true, true, false]), [BLUE, GREEN, LINE]);
+    assert_eq!(look(&mut r, 9_200, [false, false, true]), [BLUE, LINE, GREEN]);
+    assert_eq!(look(&mut r, 9_300, [false; 3]), [BLUE, LINE, LINE]);
+}
+
 /// MENU 0 4 1 (INBOX-6, INBOX-10): the event log's pages, read from the flash as they are drawn: the list newest first,
 /// one event whole, # tunes the active slot to it, * empties the log after asking.
 #[test]
@@ -6348,7 +6424,7 @@ fn the_event_log_on_the_radio() {
     };
     (0..12).for_each(|k| log(&mut r, k));
     let words = drawn(&mut r);
-    for want in ["12", "111", "14:16", "Slot C", "144.137", "104", "14:09"] {
+    for want in ["12 events", "111", "14:16", "Slot C", "144.137", "104", "14:09"] {
         assert!(words.iter().any(|s| s == want), "{want}: {words:?}");
     }
     assert!(!words.iter().any(|s| s == "103"), "eight on the page");
@@ -8349,7 +8425,7 @@ fn a_channels_split_is_typed() {
 fn a_grey_rows_reason_is_whole() {
     let _t = theme_lock();
     let mut r = ready_to_talk();
-    let mut grey = vec![(Screen::More, "05".to_string(), "APRS")];
+    let mut grey = vec![];
     for g in 1..=99u8 {
         for (i, (name, _)) in rt880_app::menu_rows(g).enumerate().filter(|(_, x)| x.1) {
             let of = if g < 10 { format!("0{g}") } else { format!("0{}{}", g / 10, g % 10) };
@@ -8671,4 +8747,139 @@ fn a_call_doesnt_move_the_slot_as_it_is_keyed() {
     assert_eq!(r.app.slot(a).chan, own, "the dialler");
     r.app.tick(43_000, &hear(0));
     assert_eq!(r.app.slot(a).chan, Some(45), "then as ever");
+}
+
+/// The APRS messages as Console's Messages page reads them, both ways it may ask: how many, and each.
+fn messages(c: &mut Console, r: &mut Rt880) -> Vec<ferrite_console_core::aprs::Message> {
+    use ferrite_console_core::aprs::parse_msgs;
+    let (seq, answers) = c.all(r, msg::STREAM, &[msg::MSGS, 0, 0]);
+    let (mut out, mut count) = (Vec::new(), None);
+    for (k, a) in answers.iter().enumerate() {
+        let ty = if k + 1 < answers.len() { msg::STREAM_MORE } else { msg::STREAM };
+        assert!(a.answers(ty, seq.wrapping_add(k as u8)) && a.status == 0, "frame {k} in turn");
+        let m = parse_msgs(&a.rest).expect("Console reads it");
+        assert_eq!(*count.get_or_insert(m.count), m.count);
+        out.extend(m.messages);
+    }
+    assert_eq!(count, Some(out.len() as u16));
+    let mut paged = Vec::new();
+    loop {
+        let a = c.one(r, msg::MSGS, &(paged.len() as u16).to_le_bytes());
+        let m = parse_msgs(&a.rest).unwrap().messages;
+        paged.extend(m);
+        if paged.len() == out.len() {
+            break;
+        }
+    }
+    assert_eq!(paged, out);
+    out
+}
+
+/// LINK-44, LINK-45, LINK-49, LINK-52: Console's Messages page on the RT-880: the list, one sent, stopped, deleted, read;
+/// refusals in words; and the messages kept over a power-off, 96 to 128 of them.
+#[test]
+fn consoles_aprs_messages() {
+    use ferrite_app_c::aprs_live::uaprs::ax25::{Address, Frame};
+    use ferrite_console_core::aprs::{msg_delete_payload, msg_read_payload, msg_send_payload, parse_heard};
+    use rt880_app::model::Item;
+    let _t = theme_lock();
+    let frame = |from: &str, info: &str| {
+        let (a, mut o) = (|t: &str| Address::from_text(t.as_bytes()).unwrap(), [0u8; 328]);
+        let n = Frame::new(a(from), a("APRS"), &[], info.as_bytes()).unwrap().write(&mut o).unwrap();
+        o[..n].to_vec()
+    };
+    let due = |r: &mut Rt880| {
+        let mut f = [0u8; 328];
+        r.app.packet_due(&mut f).map(|n| String::from_utf8_lossy(Frame::parse(&f[..n]).unwrap().info).into_owned())
+    };
+    let mut r = Rt880::new();
+    let mut s = ferrite_app_c::settings::Settings::DEFAULT;
+    s.region = 3;
+    r.app.set_all(&s);
+    let mut now = 1_000;
+    let mut run = |r: &mut Rt880, ms: u32| {
+        now += ms;
+        r.app.tick(now, &quiet());
+    };
+    run(&mut r, 10);
+    let mut c = Console::open(&mut r);
+    assert!(messages(&mut c, &mut r).is_empty());
+    let (_, h) = c.all(&mut r, msg::STREAM, &[msg::HEARD, 0]);
+    assert_eq!((h.len(), parse_heard(&h[0].rest).unwrap().count), (1, 0));
+    let no = |c: &mut Console, r: &mut Rt880, to: &str, text: &str| {
+        let a = c.one(r, msg::MSG_SEND, &msg_send_payload(to, text).unwrap());
+        assert_eq!(a.status, Status::Invalid as u8, "{to} {text}");
+        String::from_utf8(a.rest).unwrap()
+    };
+    assert_eq!(no(&mut c, &mut r, "Q0ABC", "hello"), "APRS mode is off: MENU 0 5 3");
+    r.app.set_value(Item::AprsMode, 1);
+    run(&mut r, 10);
+    assert_eq!(no(&mut c, &mut r, "Q0ABC", "hello"), "No callsign: MENU 0 8 6 1");
+    s.set_callsign(b"Q0TEST");
+    s.aprs_mode = true;
+    r.app.set_all(&s);
+    run(&mut r, 10);
+    assert_eq!(no(&mut c, &mut r, "Q0ABC-99", "hello"), "to: a callsign, -0 to -15");
+    // one sent, from Console: on the radio's list, and out by its rules
+    let a = c.one(&mut r, msg::MSG_SEND, &msg_send_payload("Q0ABC-9", "Hello from Console").unwrap());
+    assert_eq!((a.status, a.rest), (0, vec![1]));
+    let m = messages(&mut c, &mut r);
+    assert_eq!((m.len(), m[0].inbound, m[0].state.as_str(), m[0].peer.as_str(), m[0].text.as_str()), (1, false, "pending", "Q0ABC-9", "Hello from Console"));
+    run(&mut r, 1_000);
+    assert_eq!(due(&mut r).as_deref(), Some(":Q0ABC-9  :Hello from Console{1"));
+    let m = messages(&mut c, &mut r);
+    assert_eq!((m[0].state.as_str(), m[0].tries), ("retrying", 1));
+    // stopped: kept as cancelled, and not sent again; a second stop finds none
+    let stop = msg_send_payload("Q0ABC-9", "Hello from Console").unwrap();
+    assert_eq!(c.one(&mut r, msg::MSG_STOP, &stop).status, 0);
+    assert_eq!(messages(&mut c, &mut r)[0].state, "cancelled");
+    for _ in 0..200 {
+        run(&mut r, 5_000);
+        assert_eq!(due(&mut r), None);
+    }
+    let a = c.one(&mut r, msg::MSG_STOP, &stop);
+    assert_eq!((a.status, a.rest.as_slice()), (Status::Invalid as u8, &b"not being sent"[..]));
+    // delivered; refused
+    for (text, answer, state) in [("two", "ack2", "acked"), ("three", "rej3", "rejected")] {
+        assert_eq!(c.one(&mut r, msg::MSG_SEND, &msg_send_payload("Q0ABC-9", text).unwrap()).status, 0);
+        run(&mut r, 1_000);
+        due(&mut r).expect("sent");
+        r.app.packet(&frame("Q0ABC-9", &format!(":Q0TEST-7 :{answer}")));
+        assert_eq!(messages(&mut c, &mut r)[0].state, state);
+    }
+    // two in: read by station, as an open conversation does
+    r.app.packet(&frame("Q0ABC-9", ":Q0TEST-7 :one for you{7"));
+    r.app.packet(&frame("Q0XYZ", ":Q0TEST-7 :another{8"));
+    let state = |m: &[ferrite_console_core::aprs::Message], t: &str| m.iter().find(|m| m.text == t).unwrap().state.clone();
+    let a = c.one(&mut r, msg::MSG_READ, &msg_read_payload("q0abc-9"));
+    assert_eq!(a.rest, vec![1]);
+    let m = messages(&mut c, &mut r);
+    assert_eq!((state(&m, "one for you").as_str(), state(&m, "another").as_str()), ("read", "unread"));
+    // one deleted; and again: there is none
+    let del = msg_delete_payload(true, "Q0ABC-9", "one for you");
+    assert_eq!(c.one(&mut r, msg::MSG_DELETE, &del).status, 0);
+    assert_eq!(c.one(&mut r, msg::MSG_DELETE, &del).rest, b"no such message");
+    // one still being tried when the power goes: nothing goes on trying it, so it failed; the rest as it was
+    assert_eq!(c.one(&mut r, msg::MSG_SEND, &msg_send_payload("Q0ABC-9", "four").unwrap()).status, 0);
+    let before = messages(&mut c, &mut r);
+    r.restart();
+    r.app.set_all(&s);
+    run(&mut r, 10);
+    let mut c = Console::open(&mut r);
+    let after = messages(&mut c, &mut r);
+    assert_eq!(after[0].state, "failed");
+    let same = |m: &ferrite_console_core::aprs::Message| (m.inbound, m.state_n, m.peer.clone(), m.text.clone());
+    assert_eq!(after[1..].iter().map(same).collect::<Vec<_>>(), before[1..].iter().map(same).collect::<Vec<_>>());
+    assert_eq!(after.len(), 5);
+    assert!(after.iter().all(|m| m.ago_s == u32::MAX), "no clock: how long ago isn't known");
+    // the oldest make room, a sector of them at a time
+    for k in 0..300 {
+        r.app.packet(&frame("Q0ABC-9", &format!(":Q0TEST-7 :number {k}{{{}", k % 100)));
+        run(&mut r, 100);
+        let n = r.app.held_messages();
+        assert!(n <= 128 && (k < 128 || n >= 96), "{k}: {n}");
+    }
+    let m = messages(&mut c, &mut r);
+    assert_eq!(m[0].text, "number 299");
+    assert!(m.windows(2).all(|w| w[0].text[7..].parse::<u32>().unwrap() == w[1].text[7..].parse::<u32>().unwrap() + 1));
 }

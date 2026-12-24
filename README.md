@@ -25,14 +25,15 @@ doesn't support it: please don't take its faults to them. What is known of the R
 | Receive FM and NFM, squelch, CTCSS, DCS, DTMF decoding, S-meter | Daily use |
 | FM broadcast with RDS | Daily use |
 | Watch over three slots, scan, monitor, mute, band scope with waterfall, frequency counter, tone search | Used on the radio |
-| Watch on Zones (every channel of the slots' zones), the channel editor on the radio | Used on the radio |
+| Watch on Zones (every channel of the slots' zones; not while APRS mode is on), the channel editor on the radio | Used on the radio |
 | The zone editor, key lock modes, DTMF memories, home layouts | Automatic tests; little or no use on the radio |
+| [APRS messages](docs/APRS.md): this release shows and keeps those sent to you, and can't acknowledge them | New. 10 of 10 read from a test signal on 144.800 MHz; none from anybody else's radio yet |
 | Airband AM | Built; no station heard yet |
 | AM, USB, LSB and CW below 30 MHz (the SI4732; SSB needs the patch the stock firmware leaves in the radio) | Built; no antenna to try it with |
 | [RT880 Console](https://github.com/timmchugh11/rt880-console-app), a program for the PC: channels, settings, live screen, sound, updates over the cable | Daily use |
 | Transmit FM and NFM on 2 m and 70 cm, tones, DTMF, end tone, 1750 Hz | Works, used on the air. Not in this release: [why](#why-it-doesnt-transmit) |
 
-Not there: GPS, APRS and other digital modes, Bluetooth, transmitting on HF or 800 MHz.
+Not there: GPS, APRS beacons, positions and the list of stations heard, other digital modes, Bluetooth, transmitting on HF or 800 MHz.
 
 ## Why it doesn't transmit
 
@@ -55,7 +56,7 @@ Nothing here says the radio meets any standard, with this firmware or without it
 | | |
 |---|---|
 | [INSTALL.md](docs/INSTALL.md), [RECOVERY.md](docs/RECOVERY.md) | Putting it on, and getting back |
-| [KEYS.md](docs/KEYS.md) | What each key does |
+| [KEYS.md](docs/KEYS.md), [APRS.md](docs/APRS.md) | What each key does; APRS messages |
 | [KNOWN-ISSUES.md](docs/KNOWN-ISSUES.md) | What is wrong |
 | [VALIDATION.md](docs/VALIDATION.md) | What was checked, how, and what wasn't |
 | [BUILDING.md](docs/BUILDING.md), [TOOLS.md](docs/TOOLS.md) | Building it, the same file each time; the scripts |
@@ -70,7 +71,8 @@ Nothing here says the radio meets any standard, with this firmware or without it
 - **On a radio with another bootloader** than the one tried, it never transmits.
 - **The build that transmits:** nothing goes out until a region is set. A new radio's example channels are receive only, every slot starts on Low.
   A clock of its own turns the transmitter off when PTT is let go, when the firmware stops, or at the time limit.
-- **Nothing sent over the cable makes it transmit.** Console has no way to key it.
+- **Nothing sent over the cable makes it transmit,** with one exception in the build that transmits: a message Console writes goes out when APRS mode is on.
+  APRS mode is also the one thing that transmits with nobody at PTT. It is off until you turn it on, and sends nothing without a callsign.
 - **A crash** turns the transmitter off and restarts the radio.
 - **It writes only its own part of the flash memory.** Where that holds data it doesn't know, it saves nothing there, and the installer stops before it writes the fonts.
 

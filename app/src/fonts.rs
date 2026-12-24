@@ -10,7 +10,7 @@
 //!
 //! **Installed** over the link: `DATA_WRITE` takes this area alone (link.rs), and [`ASK`] says what the radio has.
 //! `tools/build.py` puts the part after the slot image in the one file that is installed.
-use crate::digits;
+use crate::{digits, helptext};
 use crate::store::{owned, EV, LOG_END, REGION, SECTOR, STORE_END};
 use core::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use ferrite_core::part::{self, NAMES};
@@ -39,7 +39,7 @@ pub const fn ours(a: u32, len: u32) -> bool {
 }
 
 /// `DATA_READ`'s op for the fonts (not Ferrite's; a firmware with its pixels built in answers "bad argument"): the
-/// op alone; the answer is 1 when the part is good, names and digits, the area's address and size (u32 each), the build
+/// op alone; the answer is 1 when the part is good, names, digits and help texts, the area's address and size (u32 each), the build
 /// it must be for (16 bytes, 0-filled).
 pub const ASK: u8 = 0x80;
 
@@ -63,8 +63,9 @@ static WANT: [u8; 24] = {
 
 /// The area has been written since it was last checked: nothing is read from it until it is checked again.
 static STALE: AtomicBool = AtomicBool::new(false);
-/// The part is good and has this firmware's digits after its names.
+/// The part is good and has this firmware's digits after its names, and its help texts after those.
 static DIGITS: AtomicBool = AtomicBool::new(false);
+static TEXTS: AtomicBool = AtomicBool::new(false);
 
 /// Where Ferrite's address `a` is on this radio's flash, for the reader: the part's own place alone, so no other of
 /// Ferrite's parts is looked for in the stock data.
@@ -82,8 +83,12 @@ pub fn mount(read: part::ReadFn) {
 fn check() {
     STALE.store(false, Relaxed);
     part::mount();
-    let mut b = [0; 4];
-    DIGITS.store(part::read_body(&NAMES, digits::STAMP_AT, &mut b) && b == digits::STAMP, Relaxed);
+    let has = |at, stamp| {
+        let mut b = [0; 4];
+        part::read_body(&NAMES, at, &mut b) && b == stamp
+    };
+    DIGITS.store(has(digits::STAMP_AT, digits::STAMP), Relaxed);
+    TEXTS.store(has(helptext::STAMP_AT, helptext::STAMP), Relaxed);
 }
 
 /// About to be written: what was there no longer counts.
@@ -91,16 +96,17 @@ pub(crate) fn changing() {
     if !STALE.swap(true, Relaxed) {
         part::mount(); // reads nothing now: every part is "not good"
         DIGITS.store(false, Relaxed);
+        TEXTS.store(false, Relaxed);
     }
 }
 
-/// Whether names and digits have their fonts; after a write, the part checked first (the second is true then: draw again).
+/// Whether names and digits have their fonts and the help box its words; after a write, the part checked first (the second is true then: draw again).
 pub(crate) fn good() -> (bool, bool) {
     let again = STALE.load(Relaxed);
     if again {
         check();
     }
-    (digits(), again)
+    (digits() && texts(), again)
 }
 
 /// Whether the digits are there; the names are too then.
@@ -108,9 +114,15 @@ pub fn digits() -> bool {
     DIGITS.load(Relaxed)
 }
 
-/// Digits, or names too, draw in a plain font: no good part, or an older one, on a radio that needs one.
+/// Whether the help texts are there.
+pub(crate) fn texts() -> bool {
+    TEXTS.load(Relaxed)
+}
+
+/// Digits, or names too, draw in a plain font, or the help box is empty: no good part, or an older one, on a radio that
+/// needs one.
 pub(crate) fn missing() -> bool {
-    !digits() && ferrite_ui::names::from_part(&ferrite_ui::assets::NAME_26)
+    !(digits() && texts()) && ferrite_ui::names::from_part(&ferrite_ui::assets::NAME_26)
 }
 
 /// The build this firmware's part must be for.

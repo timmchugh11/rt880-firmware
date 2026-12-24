@@ -96,11 +96,16 @@ impl App {
 
     /// How long ago, in seconds, or [`AGO_UNKNOWN`].
     pub(crate) fn event_ago(&self, e: &Event) -> u32 {
-        if self.store.event_is_new(e) {
-            return self.now.wrapping_sub(e.at) / 1000;
+        self.ago(crate::store::EVENTS, e.seq, e.utc, e.at)
+    }
+
+    /// The same for a record of log `k`: its number, its time of day (0 not known), and since that start.
+    pub(crate) fn ago(&self, k: usize, seq: u32, utc: u32, at: u32) -> u32 {
+        if self.store.log_new(k, seq) {
+            return self.now.wrapping_sub(at) / 1000;
         }
         match self.utc() {
-            Some(t) if e.utc != 0 && t >= e.utc => t - e.utc,
+            Some(t) if utc != 0 && t >= utc => t - utc,
             _ => AGO_UNKNOWN,
         }
     }

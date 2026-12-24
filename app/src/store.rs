@@ -3,7 +3,7 @@
 //!
 //! **Where:** the region the radio's SPI dump shows free, 0x0D8000-0x0FFFFF: outside every stock, nicFW and fagci
 //! area and far from the factory calibration at 0x000000 and 0x001000. The store's sectors are 0x0D8000-0x0E9FFF and
-//! 0x0F0000-0x0F3FFF; 0x0EA000-0x0EFFFF between them and 0x0FC000-0x0FFFFF are free. Every erase and program goes through a guard
+//! 0x0F0000-0x0F3FFF, and the messages' 0x0EA000-0x0EDFFF; 0x0EE000-0x0EFFFF and 0x0FC000-0x0FFFFF are free. Every erase and program goes through a guard
 //! that stops anything outside the store's sectors.
 //!
 //! | Sector | What |
@@ -11,7 +11,8 @@
 //! | 0x0D8000 | meta: the header, the prototype's values, Ferrite's settings record (1 KB), zones 1-24, the slots, the DTMF memories (v0.66; 5 slots free after them) |
 //! | 0x0D9000 | scratch: a sector's new copy while it is rewritten |
 //! | 0x0DA000-0x0E9FFF | channels: 16 sectors of 63 slots, channels 1-1000 |
-//! | 0x0F0000-0x0F1FFF | the event log (v0.57; 0x0EA000-0x0EFFFF before it is free) |
+//! | 0x0EA000-0x0EDFFF | the APRS messages (0x0EE000-0x0EFFFF after them is free) |
+//! | 0x0F0000-0x0F1FFF | the event log (v0.57) |
 //! | 0x0F2000-0x0F3FFF | the slots' log (v0.49) |
 //! | 0x0F4000-0x0FBFFF | not the store's: the name fonts' part ([`crate::fonts`]), written by an install alone |
 //!
@@ -21,7 +22,8 @@
 //! is right counts. The meta sector's own slots record is what an older version left, read when the log is empty.
 //!
 //! **The event log ([`crate::events`]):** 64-byte records in two sectors, 64 in each, written as the slots' log is: one
-//! erase in 64 events, which drops the oldest 64.
+//! erase in 64 events, which drops the oldest 64. **The APRS messages ([`crate::msgs`])** the same, 128-byte records in four
+//! sectors: 96 to 128 of them. What becomes of one later (read, delivered, deleted) is bits cleared in its state byte.
 //!
 //! **Slots:** 64 bytes; slot 0 of a sector is its header. A slot is its state (0xFF empty, 0xFE in use, 0x00
 //! deleted), the record's length and the record; a channel's slot is fixed by its number. A record into an empty
@@ -311,45 +313,77 @@ const LOG_MAGIC: [u8; 2] = *b"SL";
 /// The event log.
 pub const EV: u32 = 0x0F_0000;
 pub const EV_END: u32 = EV + 2 * SECTOR;
-const EV_REC: u32 = 64;
-const EV_N: u32 = 2 * SECTOR / EV_REC;
-const EV_PER: u32 = SECTOR / EV_REC;
-const EV_MAGIC: [u8; 2] = *b"EV";
+const EV_REC: usize = 64;
 const EV_TEXT: usize = 24;
-const EV_SUM: usize = 60;
-const _: () = assert!(EV_TEXT + crate::events::TEXT <= EV_SUM && EV_END == LOG);
+const _: () = assert!(EV_TEXT + crate::events::TEXT <= EV_REC - 4 && EV_END == LOG);
+
+/// The APRS messages' log.
+pub const MS: u32 = STORE_END;
+pub const MS_END: u32 = MS + 4 * SECTOR;
+pub const MS_REC: usize = 128;
+
+/// The logs of records, [`Store::log_add`]'s `k`: where, a record's length, how many, and what they are marked with. A
+/// record: the state, the text's length, the mark, its number, ..., the sum of all before it (from the length on).
+struct Ring {
+    base: u32,
+    rec: usize,
+    n: u32,
+    magic: [u8; 2],
+}
+pub const EVENTS: usize = 0;
+pub const MESSAGES: usize = 1;
+static RINGS: [Ring; 2] = [
+    Ring { base: EV, rec: EV_REC, n: (EV_END - EV) / EV_REC as u32, magic: *b"EV" },
+    Ring { base: MS, rec: MS_REC, n: (MS_END - MS) / MS_REC as u32, magic: *b"MS" },
+];
+
+impl Ring {
+    fn at(&self, i: u32) -> u32 {
+        self.base + i * self.rec as u32
+    }
+
+    /// The first record of a sector.
+    fn first(&self, i: u32) -> bool {
+        self.at(i) % SECTOR == 0
+    }
+
+    fn sum(&self, b: &[u8]) -> [u8; 4] {
+        fnv(0x811C_9DC5, &b[1..self.rec - 4]).to_le_bytes()
+    }
+
+    /// Record `i` read: whether it is one (a deleted one too).
+    fn read(&self, f: &dyn Flash, i: u32, b: &mut [u8]) -> bool {
+        f.read(self.at(i), &mut b[..self.rec]);
+        b[0] != EMPTY && b[2..4] == self.magic && self.sum(b) == b[self.rec - 4..self.rec]
+    }
+}
 
 /// The flash the store writes, and nothing else is: its sectors and the two logs. (The radio's driver checks it too.)
 pub const fn owned(a: u32, len: u32) -> bool {
     let end = a.saturating_add(len);
-    a >= META && end <= STORE_END || a >= EV && end <= LOG_END
+    a >= META && end <= MS_END || a >= EV && end <= LOG_END
 }
 
-/// An event's record: the state, the text's length, the magic, the number, the source, the slot, the frequency, the time
-/// of day, the time since that start, the text, the sum of all before it (from the length on).
-fn ev_rec(seq: u32, e: &Event) -> [u8; EV_REC as usize] {
-    let mut b = [0u8; EV_REC as usize];
+/// An event's record: the source, the slot, the frequency, the time of day, the time since that start, the text.
+fn ev_rec(e: &Event) -> [u8; EV_REC] {
+    let mut b = [0u8; EV_REC];
     let t = e.text.as_bytes();
-    (b[0], b[1]) = (USED, t.len() as u8);
-    b[2..4].copy_from_slice(&EV_MAGIC);
-    b[4..8].copy_from_slice(&seq.to_le_bytes());
+    b[1] = t.len() as u8;
     (b[8], b[9]) = (e.src, e.slot);
     b[12..16].copy_from_slice(&e.freq.to_le_bytes());
     b[16..20].copy_from_slice(&e.utc.to_le_bytes());
     b[20..24].copy_from_slice(&e.at.to_le_bytes());
     b[EV_TEXT..EV_TEXT + t.len()].copy_from_slice(t);
-    let sum = fnv(0x811C_9DC5, &b[1..EV_SUM]);
-    b[EV_SUM..].copy_from_slice(&sum.to_le_bytes());
     b
 }
 
-fn ev_of(b: &[u8; EV_REC as usize]) -> Option<Event> {
-    if b[0] != USED || b[2..4] != EV_MAGIC || fnv(0x811C_9DC5, &b[1..EV_SUM]).to_le_bytes() != b[EV_SUM..] {
-        return None;
-    }
-    let le32 = |i: usize| u32::from_le_bytes([b[i], b[i + 1], b[i + 2], b[i + 3]]);
+fn ev_of(b: &[u8; EV_REC]) -> Event {
     let n = (b[1] as usize).min(crate::events::TEXT);
-    Some(Event { seq: le32(4), src: b[8], slot: b[9], freq: le32(12), utc: le32(16), at: le32(20), text: Buf::from(&b[EV_TEXT..EV_TEXT + n]) })
+    Event { seq: le32(b, 4), src: b[8], slot: b[9], freq: le32(b, 12), utc: le32(b, 16), at: le32(b, 20), text: Buf::from(&b[EV_TEXT..EV_TEXT + n]) }
+}
+
+pub(crate) fn le32(b: &[u8], i: usize) -> u32 {
+    u32::from_le_bytes([b[i], b[i + 1], b[i + 2], b[i + 3]])
 }
 
 /// A slots record: the state, the data's length, the magic, the number that counts up, the data, the sum of all before
@@ -602,7 +636,7 @@ struct Log {
     ours: bool,
 }
 
-/// Where the event log is.
+/// Where a log of records is.
 #[derive(Clone, Copy)]
 struct EvLog {
     /// The newest record's place, where the next goes, and its number; how many are held.
@@ -623,7 +657,7 @@ pub struct Store {
     /// Each channel's zone by number, LOOSE, or NONE.
     pub(crate) zone: [u8; CH_CAP as usize],
     log: Log,
-    ev: EvLog,
+    logs: [EvLog; 2],
     n: u16,
     nz: u16,
     per_zone: [u16; ZONE_CAP],
@@ -642,7 +676,7 @@ impl Default for Store {
 impl Store {
     /// No flash yet: empty until [`Store::mount`].
     pub const fn new() -> Store {
-        Store { f: None, zone: [NONE; CH_CAP as usize], log: Log { newest: None, next: 0, seq: 0, ours: false }, ev: EV_NONE, n: 0, nz: 0, per_zone: [0; ZONE_CAP], ver: [0; 3], locked: false }
+        Store { f: None, zone: [NONE; CH_CAP as usize], log: Log { newest: None, next: 0, seq: 0, ours: false }, logs: [EV_NONE; 2], n: 0, nz: 0, per_zone: [0; ZONE_CAP], ver: [0; 3], locked: false }
     }
 
     /// The flash attached: a rewrite cut short finished, layout 1 found (or made, with the demo channels and zones,
@@ -683,8 +717,9 @@ impl Store {
             self.index();
         }
         self.log = self.log_find();
-        self.ev = self.ev_find();
-        self.ev.start = self.ev.seq;
+        for k in [EVENTS, MESSAGES] {
+            self.logs[k] = self.ring_find(k);
+        }
         how
     }
 
@@ -1151,104 +1186,139 @@ impl Store {
         Err(FAULT)
     }
 
-    /// The event log as it is on the flash.
-    fn ev_find(&self) -> EvLog {
-        let mut l = EvLog { start: self.ev.start, ..EV_NONE };
+    /// Log `k` as it is on the flash.
+    fn ring_find(&self, k: usize) -> EvLog {
+        let (mut l, r) = (EV_NONE, &RINGS[k]);
         let Some(f) = self.f.as_deref() else { return l };
         let (mut clean, mut mine) = (true, false);
-        let mut b = [0u8; EV_REC as usize];
-        for i in 0..EV_N {
-            f.read(EV + i * EV_REC, &mut b);
-            clean &= blank(&b);
-            mine |= b[2..4] == EV_MAGIC;
-            let Some(e) = ev_of(&b) else { continue };
+        let mut b = [0u8; MS_REC];
+        for i in 0..r.n {
+            let good = r.read(f, i, &mut b);
+            clean &= blank(&b[..r.rec]);
+            mine |= b[2..4] == r.magic;
+            if !good {
+                continue;
+            }
             l.held += 1;
-            if l.newest.is_none() || e.seq.wrapping_sub(l.seq) as i32 >= 0 {
-                (l.newest, l.seq) = (Some(i), e.seq.wrapping_add(1));
+            let seq = le32(&b, 4);
+            if l.newest.is_none() || seq.wrapping_sub(l.seq) as i32 >= 0 {
+                (l.newest, l.seq) = (Some(i), seq.wrapping_add(1));
             }
         }
         l.ours = clean || mine;
+        l.start = l.seq;
         if let Some(i) = l.newest {
-            // the next blank record after it (one cut short is passed), else the other sector's first
+            // the next blank record after it (one cut short is passed), else the next sector's first
             l.next = i + 1;
-            while l.next % EV_PER != 0 {
-                f.read(EV + l.next * EV_REC, &mut b);
-                if blank(&b) {
+            while !r.first(l.next) {
+                r.read(f, l.next, &mut b);
+                if blank(&b[..r.rec]) {
                     break;
                 }
                 l.next += 1;
             }
-            l.next %= EV_N;
+            l.next %= r.n;
         }
         l
     }
 
-    /// An event into the log's next record, with the next number. One that doesn't take: the record after it.
-    pub fn log_event(&mut self, e: &Event) -> Done {
-        if !self.writable() || !self.ev.ours {
+    /// A record into log `k` as its next, with the next number, the mark and the sum. One that doesn't take: the record
+    /// after it.
+    pub fn log_add(&mut self, k: usize, b: &mut [u8]) -> Done {
+        let (r, l) = (&RINGS[k], &mut self.logs[k]);
+        if self.locked || !l.ours || !self.f.as_deref().is_some_and(|f| f.writable()) {
             return Err(READ_ONLY);
         }
+        let mut g = Guard(self.f.as_deref_mut().ok_or("no flash")?);
+        b[0] = USED;
+        b[2..4].copy_from_slice(&r.magic);
+        b[4..8].copy_from_slice(&l.seq.to_le_bytes());
+        let sum = r.sum(b);
+        b[r.rec - 4..].copy_from_slice(&sum);
         for _ in 0..3 {
-            let a = EV + self.ev.next * EV_REC;
-            let mut g = Guard(self.f.as_deref_mut().ok_or("no flash")?);
-            if self.ev.next % EV_PER == 0 {
+            if r.first(l.next) {
                 // the oldest sector makes room
-                let mut v = [0u8; EV_REC as usize];
+                let mut v = [0u8; MS_REC];
                 let (mut used, mut gone) = (false, 0);
-                for x in (a..a + SECTOR).step_by(EV_REC as usize) {
-                    g.read(x, &mut v);
-                    used |= !blank(&v);
-                    gone += ev_of(&v).is_some() as u16;
+                for i in l.next..l.next + SECTOR / r.rec as u32 {
+                    gone += r.read(&*g.0, i, &mut v) as u16;
+                    used |= !blank(&v[..r.rec]);
                 }
                 if used {
-                    g.erase(a)?;
-                    self.ev.held -= gone;
+                    g.erase(r.at(l.next))?;
+                    l.held -= gone;
                 }
             }
-            let r = place(&mut g, a, &ev_rec(self.ev.seq, e));
-            let at = self.ev.next;
-            self.ev.next = (at + 1) % EV_N;
-            if r.is_ok() {
-                (self.ev.newest, self.ev.seq, self.ev.held) = (Some(at), self.ev.seq.wrapping_add(1), self.ev.held + 1);
+            let at = l.next;
+            let done = place(&mut g, r.at(at), b);
+            l.next = (at + 1) % r.n;
+            if done.is_ok() {
+                (l.newest, l.seq, l.held) = (Some(at), l.seq.wrapping_add(1), l.held + 1);
                 return Ok(());
             }
-            if self.ev.next % EV_PER == 0 {
-                break; // the other sector is the next event's to try
+            if r.first(l.next) {
+                break; // the next sector is the next record's to try
             }
         }
         Err(FAULT)
     }
 
+    /// Log `k`'s records back from the newest: the next at or after `back`, which moves past it, and where it is.
+    pub fn log_next(&self, k: usize, back: &mut u32, b: &mut [u8]) -> Option<u32> {
+        let r = &RINGS[k];
+        let newest = self.logs[k].newest?;
+        let f = self.f.as_deref()?;
+        while *back < r.n {
+            let i = (newest + r.n - *back) % r.n;
+            *back += 1;
+            if r.read(f, i, b) && b[0] != GONE {
+                return Some(i);
+            }
+        }
+        None
+    }
+
+    /// A record's state byte with fewer bits.
+    pub fn log_mark(&mut self, k: usize, i: u32, state: u8) -> Done {
+        if !self.writable() {
+            return Err(READ_ONLY);
+        }
+        Guard(self.f.as_deref_mut().ok_or("no flash")?).program(RINGS[k].at(i), &[state])
+    }
+
+    /// Whether record number `seq` was logged since this start.
+    pub fn log_new(&self, k: usize, seq: u32) -> bool {
+        seq.wrapping_sub(self.logs[k].start) as i32 >= 0
+    }
+
+    /// An event into the log.
+    pub fn log_event(&mut self, e: &Event) -> Done {
+        self.log_add(EVENTS, &mut ev_rec(e))
+    }
+
     /// The events held, newest first.
     pub fn events(&self) -> impl Iterator<Item = Event> + '_ {
-        let from = self.ev.newest.unwrap_or(0);
-        let n = if self.ev.newest.is_some() { EV_N } else { 0 };
-        (0..n).filter_map(move |k| {
-            let mut b = [0u8; EV_REC as usize];
-            self.f.as_deref()?.read(EV + (from + EV_N - k) % EV_N * EV_REC, &mut b);
-            ev_of(&b)
+        let mut back = 0;
+        core::iter::from_fn(move || {
+            let mut b = [0u8; EV_REC];
+            self.log_next(EVENTS, &mut back, &mut b).map(|_| ev_of(&b))
         })
     }
 
     /// The next event's number, and how many are held.
     pub fn events_top(&self) -> (u32, u16) {
-        (self.ev.seq, self.ev.held)
-    }
-
-    /// Whether an event was logged since this start.
-    pub fn event_is_new(&self, e: &Event) -> bool {
-        e.seq.wrapping_sub(self.ev.start) as i32 >= 0
+        (self.logs[EVENTS].seq, self.logs[EVENTS].held)
     }
 
     /// The event log emptied; the numbers go on until the next start.
     pub fn clear_events(&mut self) -> Done {
-        if !self.writable() || !self.ev.ours {
+        if !self.writable() || !self.logs[EVENTS].ours {
             return Err(READ_ONLY);
         }
         let mut g = Guard(self.f.as_deref_mut().ok_or("no flash")?);
         g.erase(EV)?;
         g.erase(EV + SECTOR)?;
-        self.ev = EvLog { newest: None, next: 0, held: 0, ..self.ev };
+        self.logs[EVENTS] = EvLog { newest: None, next: 0, held: 0, ..self.logs[EVENTS] };
         Ok(())
     }
 

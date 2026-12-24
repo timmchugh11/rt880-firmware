@@ -1,9 +1,9 @@
 # What was checked
 
-One radio, a Radtel RT-880 without GPS, 2026-12-21 to 2026-12-23. **Measured:** with an instrument (an uncalibrated SDR) or read back from the radio. **By ear:** used and
+One radio, a Radtel RT-880 without GPS, 2026-12-21 to 2026-12-24. **Measured:** with an instrument (an uncalibrated SDR) or read back from the radio. **By ear:** used and
 heard. **Tests:** automatic, on a PC. This is a hobby project's record, not a certificate: nothing here says the radio meets a standard.
 
-v0.82's receive-only build went on the radio on 2026-12-23. The other results are v0.78's to v0.81's, which it is made from. What it changes is in the [changelog](../CHANGELOG.md), checked by tests.
+v0.82's receive-only build went on the radio on 2026-12-23, v0.84's and v0.87's on 2026-12-24. Some of v0.87's results are the private v0.87's, the same code but for the transmit rules ([what differs](PRIVATE-AND-PUBLIC.md)). The other results are v0.78's to v0.81's, which it is made from. What it changes is in the [changelog](../CHANGELOG.md), checked by tests.
 
 ## The receive-only build
 
@@ -11,7 +11,8 @@ v0.82's receive-only build went on the radio on 2026-12-23. The other results ar
 |---|---|---|
 | No way to transmit | Pass | No key-up function in the image (its symbols read); every value of the four transmit registers tried against the rule as it is compiled; PTT in every region and band, and 200,000 random keys: no transmit command. On the radio, PTT says "Receive only" and another radio on the frequency hears nothing |
 | The same source, the same file | Pass | Built in several folders on one PC: identical. On another PC or system: untested |
-| Installed on the radio over the cable, starts, read back the same; channels, settings and calibration unchanged; the bootloader recognised; register writes over the cable refused | Pass | v0.82 |
+| Installed on the radio over the cable, starts, read back the same; channels and settings unchanged | Pass | v0.82, v0.84, v0.87 |
+| The calibration unchanged; the bootloader recognised; register writes over the cable refused | Pass | v0.82 |
 | Receives calls as before; About says RX only and that the bootloader is known; a channel renamed on the radio is still there after switching off | Pass | v0.82, by hand |
 
 ## Receiving
@@ -22,14 +23,35 @@ v0.82's receive-only build went on the radio on 2026-12-23. The other results ar
 | DCS | Pass | By ear: opened and rejected |
 | Watch, scan, scope, counter, tone search | Pass | Used on the radio |
 | Watch on Zones with real calls; a channel renamed on the radio | Pass | v0.82, by hand |
+| Watch on Zones finds a call by itself | Pass | v0.87, a test signal on 446.09375 MHz: 3 of 3, within 1.5 s |
+| Watch A+B+C with the active slot where the radio has no receiver (700 MHz) | Pass | v0.87, the same signal: 3 of 3 on the next slot. v0.86: 0 of 3 |
+| A channel stored as WFM off the broadcast band | Pass | v0.86, the same signal: heard in FM, 3 of 3 at -51 dBm; v0.87 3 of 3 at -42 dBm. At -59 dBm in a noisy place 0 of 3, and the same on a channel stored as FM; in NFM 3 of 3 |
 | Sensitivity, squelch levels, rejection of the next channel, against stock | Untested | Needs a signal source and attenuators |
 | Airband AM | Inconclusive | Hiss alone |
 | AM, SSB and CW below 30 MHz | Untested | No antenna |
+
+## APRS messages (v0.84)
+
+A test signal from an SDR beside the radio, 0.005 mW or less. On 433.525 MHz the radio had the bench image: the same receiving code, its power stage held off.
+
+| What | State | How |
+|---|---|---|
+| This build on 144.800 MHz: messages read and kept, none answered | Pass | v0.84 and v0.87, 10 of 10 each; the SDR heard nothing from the radio after any of them. The signal was 17 dB over the noise; at 4 dB none was read |
+| Messages to the radio read, shown and kept, on 433.525 MHz | Pass | 10 of 10, at two levels |
+| Acknowledged; the radio's own messages sent and seen delivered (`--transmit`'s code) | Pass, with the power stage off | 10 of 10 acknowledged, 3 of 3 delivered. In a later talk by hand three acknowledgements in a row weren't heard by the SDR: not explained |
+| The message rules, the packets | Pass | Tests, against Ferrite's own code |
+| The message screens: the card over home, the list, a message, and back | Pass | v0.87, 10 messages to the radio over two runs |
+| Menus with APRS mode on | Pass | A menu row in 169 ms, 124 without |
+| The receive-only build never answers a message | Pass | On the air as above. Tests: 60 s after one, and 200,000 random keys: nothing to send |
+| RT880 Console's Messages page | Pass | With this build: the kept messages shown, sending one refused |
+| Another make of radio; a busy channel; the power stage on; battery life | Untested | |
 
 ## Keeping going
 
 | What | State | How |
 |---|---|---|
+| Every menu and setting opened and closed on the radio | Pass | v0.87: 155 rows, 66 settings, no restart seen |
+| An install cut off half way, then done again with `--recover` | Pass | v0.87: a USB hub dropped out at block 52 of 246. Written whole through the bootloader; channels, settings and calibration unchanged |
 | Hours of random keys, calls and cable traffic; the clock's wrap at 49.7 days | Pass | Tests |
 | Power lost at every step of a write: at most the change being made is lost | Pass | Tests |
 | Install over the cable, read back; channels, settings and calibration the same before and after | Pass | v0.80 to v0.82, byte for byte |

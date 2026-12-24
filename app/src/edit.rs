@@ -5,7 +5,7 @@ use crate::draw::*;
 use crate::keys::{Ev, Key};
 use crate::menu;
 use crate::model::*;
-use crate::{App, Screen};
+use crate::{helptext, App, Screen};
 use ferrite_ui::canvas;
 use ferrite_ui::fonts::{BODY, BODY_B, TITLE};
 use ferrite_ui::gfx::*;
@@ -164,6 +164,10 @@ fn card(app: &App, lcd: &mut AnyPanel<'_>, it: Item, n: u8) {
     };
     let opts = it.opts();
     let (y, h) = (CARD_Y, CARD_H);
+    // below 30 MHz without the patch: why three modes are missing
+    let no_ssb = it == Item::Mode && app.slots[app.active as usize].f < crate::ssb::TOP && app.ssb_patch() == crate::ssb::State::Missing;
+    let mut text = [0; helptext::MAX];
+    let help: &[u8] = if no_ssb { b"USB, LSB and CW need the SSB patch: not installed." } else { helptext::read(helptext::of(it), &mut text) };
     canvas::banded(lcd, 0, y, W, h, BG, |b| {
         card_frame(b, y, h, BLUE, true);
         b.text4(16, y + 18, title.as_bytes(), &BODY_B, TEXT, SURFACE);
@@ -202,10 +206,7 @@ fn card(app: &App, lcd: &mut AnyPanel<'_>, it: Item, n: u8) {
         }
         // Under the scale (a range) or the chips (a list), to the card's foot: three lines after chips, two after a scale.
         let base = if matches!(opts, Opts::Range(..)) { y + 127 } else { y + 119 };
-        // below 30 MHz without the patch: why three modes are missing
-        let no_ssb = it == Item::Mode && app.slots[app.active as usize].f < crate::ssb::TOP && app.ssb_patch() == crate::ssb::State::Missing;
-        let help = if no_ssb { "USB, LSB and CW need the SSB patch: not installed." } else { it.help() };
-        w::wrap(b, 16, 208, base - 13, y + h - 3, base, 15, help.as_bytes(), &BODY, TEXT, SURFACE);
+        w::wrap(b, 16, 208, base - 13, y + h - 3, base, 15, help, &BODY, TEXT, SURFACE);
     });
 }
 

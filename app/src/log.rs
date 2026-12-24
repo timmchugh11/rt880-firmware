@@ -1,23 +1,18 @@
 //! The event log's pages (MENU 0 4 1; Ferrite's C1 and C2, INBOX-6 and INBOX-10): newest first; MENU opens one, # tunes
 //! the active slot to it, * empties the log after asking (Ferrite's is in hold MENU's options, which opens the question
 //! here too). A row is read from the flash as it is drawn, nothing of the log is in RAM. DTMF is the one source here
-//! ([`crate::events`]), so there is no filter by source, and nothing is marked unread. Drawn with the rows the other
-//! pages have, two to an event.
+//! ([`crate::events`]), so there is no filter by source, and nothing is marked unread. Drawn as Ferrite's.
 use crate::draw::*;
 use crate::events::Event;
 use crate::keys::{Ev, Key};
 use crate::zones::{self, Ask};
 use crate::{App, Screen};
 use ferrite_app::data::AGO_UNKNOWN;
-use ferrite_ui::fonts::BODY;
 use ferrite_ui::gfx::*;
-use ferrite_ui::panel::W;
 use ferrite_ui::text::Buf;
 use ferrite_ui::widgets as w;
 
-/// Two lines an event, eight events on the page.
-const EV_H: i32 = 32;
-const SHOWN: usize = 8;
+const SHOWN: usize = ROWS2;
 
 /// The list's place in the pages open: this one, or the one under a detail.
 fn list(app: &App) -> usize {
@@ -100,49 +95,24 @@ pub(crate) fn draw(app: &App, lcd: &mut AnyPanel<'_>, d: Draw) {
     }
     let (top, n) = (nav.top as usize, app.store.events_top().1 as usize);
     let mut l = Buf::<16>::new();
-    let _ = ufmt::uwrite!(l, "{}", n);
-    header(lcd, b"Newest first", l.as_bytes());
-    let cue = if n > SHOWN { w::Cue::new(LIST_Y, SHOWN as i32 * EV_H, top as u32, SHOWN as u32, n as u32) } else { w::Cue::default() };
+    let _ = ufmt::uwrite!(l, "{} event{}", n, if n == 1 { "" } else { "s" });
+    header(lcd, l.as_bytes(), b"newest first");
     let mut y = LIST_Y;
     for (i, e) in app.store.events().enumerate().skip(top).take(SHOWN) {
-        let selected = i == nav.sel as usize;
-        let (t, f) = (time(app, &e), w::freq3(e.freq));
-        for (y, h, name, value, grey) in [(y, 17, w::fit(e.text.as_bytes(), &BODY, 178), t.as_bytes(), false), (y + 17, 14, &slot(&e)[..], f.as_bytes(), true)] {
-            w::list_row(lcd, y, h, &w::Row { num: None, name, value, dot: false, selected, grey }, cue, false);
-        }
-        lcd.fill(0, y + EV_H - 1, W, 1, LINE);
-        y += EV_H;
+        let (t, f, s) = (time(app, &e), w::freq3(e.freq), slot(&e));
+        row2(lcd, y, &Row2 { sub: &s, sub_right: f.as_bytes(), selected: i == nav.sel as usize, ..top_row(&e, &t) }, cue2(top, n));
+        y += ROW2_H;
     }
-    lcd.fill(0, y, W, w::HINT_Y - y, BG);
-    if n == 0 {
-        w::field(lcd, 8, W - 16, 130, 147, 143, b"Nothing logged", &w::st(&BODY, SUB, BG, Align::Center));
-    }
+    end2(lcd, y, b"Nothing logged");
 }
 
-/// One event. A long string is on two rows.
+/// An event's first line.
+fn top_row<'a>(e: &'a Event, t: &'a Buf<16>) -> Row2<'a> {
+    Row2 { tag: b"DTMF", title: e.text.as_bytes(), right: t.as_bytes(), ..Row2::default() }
+}
+
+/// One event.
 fn detail(app: &App, lcd: &mut AnyPanel<'_>, e: &Event) {
-    header(lcd, b"DTMF sequence", time(app, e).as_bytes());
-    let mut ago = Buf::<16>::new();
-    let s = app.event_ago(e);
-    if s == AGO_UNKNOWN {
-        ago.push(b"Before restart");
-    } else {
-        let (n, u) = match s {
-            0..=59 => (s, "s"),
-            60..=3599 => (s / 60, "min"),
-            3600..=86_399 => (s / 3600, "h"),
-            _ => (s / 86_400, "d"),
-        };
-        let _ = ufmt::uwrite!(ago, "{} {} ago", n, u);
-    }
-    let (a, b) = e.text.as_bytes().split_at(e.text.len().min(16));
-    let (slot, f) = (slot(e), w::freq3(e.freq));
-    let mut y = LIST_Y;
-    for (l, v) in [("Sequence", a), ("", b), ("Slot", &slot[5..]), ("Freq", f.as_bytes()), ("Heard", ago.as_bytes())] {
-        if !v.is_empty() {
-            w::kv(lcd, y, 18, &w::KV_STATUS, l.as_bytes(), v, TEXT, false, w::Cue::default());
-            y += 18;
-        }
-    }
-    lcd.fill(0, y, W, 18, BG);
+    let (ago, slot, f, t) = (ago_text(app.event_ago(e)), slot(e), w::freq3(e.freq), time(app, e));
+    page2(lcd, &Row2 { sub: b"DTMF sequence", ..top_row(e, &t) }, &[("Slot", &slot[5..], TEXT), ("Freq", f.as_bytes(), TEXT), ("Heard", ago.as_bytes(), TEXT)], e.text.as_bytes());
 }

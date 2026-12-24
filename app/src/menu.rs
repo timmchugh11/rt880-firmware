@@ -4,9 +4,10 @@
 use crate::draw::*;
 use crate::keys::{Ev, Key};
 use crate::model::*;
-use crate::{edit, App, Screen};
+use crate::{edit, helptext, App, Screen};
 use ferrite_ui::text::Buf;
 
+#[derive(Clone, Copy)]
 pub(crate) enum Act {
     Set(Item),
     Open(Screen),
@@ -16,32 +17,71 @@ pub(crate) enum Act {
     Call,
 }
 
+impl Act {
+    pub const fn is_grey(self) -> bool {
+        matches!(self, Act::Grey)
+    }
+}
+
+/// A row as it is written here; in the image it is an [`Ent`].
+#[derive(Clone, Copy)]
+pub(crate) struct Row {
+    name: &'static str,
+    pub act: Act,
+    pub text: &'static str,
+}
+
+#[derive(Clone, Copy)]
 pub(crate) struct Ent {
     pub name: &'static str,
     pub act: Act,
-    pub help: &'static str,
+    /// Its help, or why it is grey ([`crate::helptext`]).
+    pub text: helptext::At,
 }
 
-const fn set(name: &'static str, it: Item) -> Ent {
-    Ent { name, act: Act::Set(it), help: it.help() }
+const fn set(name: &'static str, it: Item) -> Row {
+    Row { name, act: Act::Set(it), text: it.help() }
 }
-const fn open(name: &'static str, s: Screen, help: &'static str) -> Ent {
-    Ent { name, act: Act::Open(s), help }
+const fn open(name: &'static str, s: Screen, text: &'static str) -> Row {
+    Row { name, act: Act::Open(s), text }
 }
 /// `why`: a few words after the name (the toast's room), and the help box's text.
-const fn grey(name: &'static str, why: &'static str) -> Ent {
-    Ent { name, act: Act::Grey, help: why }
+const fn grey(name: &'static str, why: &'static str) -> Row {
+    Row { name, act: Act::Grey, text: why }
 }
+
+const fn ents<const N: usize>(r: [Row; N]) -> [Ent; N] {
+    let (mut e, mut k) = ([Ent { name: "", act: Act::Grey, text: helptext::at(true, "") }; N], 0);
+    while k < N {
+        e[k] = Ent { name: r[k].name, act: r[k].act, text: helptext::at(r[k].act.is_grey(), r[k].text) };
+        k += 1;
+    }
+    e
+}
+
+macro_rules! tables {
+    ($($(#[$a:meta])* $v:vis static $name:ident: [Ent; $n:literal] = $rows:expr;)*) => {
+        $($(#[$a])* $v static $name: [Ent; $n] = ents($rows);)*
+        /// Every table, for the texts to be put together.
+        pub(crate) const TABLES: &[&[Row]] = &[$({ const R: [Row; $n] = $rows; &R }),*];
+    };
+}
+
+const NOT_YET: &str = "not built yet";
+const LEFT_OUT: &str = "not on the RT-880";
+const NO_GPS: &str = "no GPS here";
+
+tables! {
 
 pub(crate) static QUICK: [Ent; 10] = [
     set("Squelch", Item::Squelch),
     set("TX power", Item::Power),
     set("Mode", Item::Mode),
-    Ent { name: "Tones", act: Act::Open(Screen::Tones), help: "RX and TX tones, set apart." },
+    Row { name: "Tones", act: Act::Open(Screen::Tones), text: "RX and TX tones, set apart." },
     set("Offset", Item::Offset),
     set("Step", Item::Step),
     set("Watch", Item::Watch),
-    Ent { name: "Channel", act: Act::SaveChan, help: "Edit this channel, or save the VFO as one." },
+    Row { name: "Channel", act: Act::SaveChan, text: "Edit this channel, or save the VFO as one." },
     set("Battery Save", Item::BattSave),
     open("More", Screen::More, "Every setting, in groups."),
 ];
@@ -61,16 +101,12 @@ pub(crate) static MORE: [Ent; 9] = [
     open("Channels", Screen::Group(2), "Zones and their channels, FM broadcast."),
     open("Tools", Screen::Group(3), "Scope, counter, tone search."),
     open("Decoders and alerts", Screen::Group(4), "The event log."),
-    grey("APRS", LEFT_OUT),
+    open("APRS", Screen::Group(5), "Messages over packet radio."),
     open("GPS and time", Screen::Group(6), "The clock. No GPS here."),
     open("Display, sound, power", Screen::Group(7), "Theme, layout, backlight, sounds, power."),
     open("Transmit", Screen::Group(8), "Timeout, mic gain, DTMF, callsign, ID."),
     open("System", Screen::Group(9), "Keys, region, SSB patch, About."),
 ];
-
-const NOT_YET: &str = "not built yet";
-const LEFT_OUT: &str = "not on the RT-880";
-const NO_GPS: &str = "no GPS here";
 
 static G1: [Ent; 6] = [
     set("Watch", Item::Watch),
@@ -129,6 +165,29 @@ static G4: [Ent; 8] = [
     grey("CW decode", LEFT_OUT),
     grey("Fox hunt", NOT_YET),
     grey("Message card", LEFT_OUT),
+];
+
+static G5: [Ent; 9] = [
+    grey("Heard", NOT_YET),
+    open("Messages", Screen::Msgs, "Messages sent to you and by you."),
+    set("APRS mode", Item::AprsMode),
+    grey("Frequency", "the region's"),
+    open("My station", Screen::Group(55), "The SSID after your callsign."),
+    grey("Beacon", NO_GPS),
+    grey("Digipeat", LEFT_OUT),
+    grey("KISS port", LEFT_OUT),
+    grey("Advanced", NOT_YET),
+];
+
+/// MENU 0 5 5.
+static G55: [Ent; 7] = [
+    set("SSID", Item::Ssid),
+    grey("Symbol", NO_GPS),
+    grey("Comment", NO_GPS),
+    grey("Position source", NO_GPS),
+    grey("Fixed position", NO_GPS),
+    grey("Ambiguity", NO_GPS),
+    grey("Mic-E", NO_GPS),
 ];
 
 static G6: [Ent; 9] = [
@@ -212,7 +271,7 @@ static G85: [Ent; 5] = [
 ];
 
 /// MENU 0 8 6.
-static G86: [Ent; 2] = [Ent { name: "Callsign", act: Act::Call, help: "The status bar shows it until the clock is set." }, set("CW ID", Item::CwId)];
+static G86: [Ent; 2] = [Row { name: "Callsign", act: Act::Call, text: "The status bar shows it until the clock is set." }, set("CW ID", Item::CwId)];
 
 /// MENU 0 8 8.
 static G88: [Ent; 9] = [
@@ -247,6 +306,8 @@ static G91: [Ent; 4] = [
     grey("PTT B", "one PTT here"),
 ];
 
+}
+
 /// A menu's rows as they are now: Quick's go with the slot.
 pub(crate) fn list(app: &App, s: Screen) -> &'static [Ent] {
     let sl = app.slots[app.active as usize];
@@ -275,6 +336,8 @@ fn group(g: u8) -> (&'static str, &'static str, &'static [Ent]) {
         3 => ("Tools", "Tools", &G3),
         31 => ("Band scope", "Band scope", &G31),
         4 => ("Decoders and alerts", "Decoders", &G4),
+        5 => ("APRS", "APRS", &G5),
+        55 => ("My station", "Station", &G55),
         6 => ("GPS and time", "Time", &G6),
         7 => ("Display, sound, power", "Display", &G7),
         71 => ("Theme", "Theme", &G71),
@@ -355,8 +418,10 @@ pub(crate) fn row_value(app: &App, e: &Ent) -> Buf<16> {
         Act::Open(Screen::Status) => v.push(crate::ssb::text(app.ssb.state).as_bytes()),
         Act::Open(Screen::Group(91)) if app.vals[Item::AutoLock as usize] == 0 => v.push(b"Manual lock"),
         // a group's row shows its first setting, as Ferrite's (DTMF's its speed)
-        Act::Open(Screen::Group(g @ (6 | 31 | 71 | 73..=75 | 77 | 83 | 85 | 91))) => {
+        Act::Open(Screen::Group(g @ (5 | 55 | 6 | 31 | 71 | 73..=75 | 77 | 83 | 85 | 91))) => {
             let it = match g {
+                5 => Item::AprsMode,
+                55 => Item::Ssid,
                 6 => Item::Clock,
                 31 => Item::ScopeBars,
                 71 => Item::Theme,
@@ -416,10 +481,18 @@ fn place(app: &App, n: usize) -> (usize, usize) {
 /// Why the row does nothing: this radio lacks it, or its slot does now (MENU-14).
 pub(crate) fn greyed(app: &App, e: &Ent) -> Option<&'static str> {
     match e.act {
-        Act::Grey => Some(e.help),
+        Act::Grey => Some(helptext::why(e.text)),
         Act::Set(it) => app.greyed(it),
         Act::Open(Screen::Tones) => app.greyed(Item::Tones),
         _ => None,
+    }
+}
+
+/// The help box's words for a row: why it does nothing, or its help.
+pub(crate) fn words<'a>(app: &App, e: &Ent, b: &'a mut [u8; helptext::MAX]) -> &'a [u8] {
+    match greyed(app, e) {
+        Some(why) => why.as_bytes(),
+        None => helptext::read(e.text, b),
     }
 }
 
@@ -439,7 +512,7 @@ fn activate(app: &mut App, i: usize) {
             app.set_sel(crate::info::SSB_ROW);
         }
         Act::Open(s) => app.go(s),
-        Act::Grey => app.note(e.name, e.help),
+        Act::Grey => app.note(e.name, helptext::why(e.text)),
         Act::Call => {
             let c = Buf::<10>::from(app.set.callsign.as_bytes());
             crate::text::open(app, crate::text::TextFor::Callsign, c.as_bytes())
@@ -482,5 +555,5 @@ pub(crate) fn draw(app: &App, lcd: &mut AnyPanel<'_>, d: Draw) {
     }
     let mut p = Buf::<16>::new();
     path(nav.s, num(nav.s, sel, n), &mut p);
-    help(lcd, greyed(app, &ents[sel]).unwrap_or(ents[sel].help), p.as_bytes());
+    help(lcd, words(app, &ents[sel], &mut [0; helptext::MAX]), p.as_bytes());
 }

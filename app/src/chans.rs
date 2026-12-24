@@ -99,14 +99,21 @@ pub(crate) fn tune(app: &mut App, s: u8, num: u16) {
 pub(crate) fn apply(app: &mut App, s: u8, c: &ferrite_app::chan::Channel) {
     let k = s as usize;
     app.slots[k] = slot_on(&app.slots[k], app.own_sq[k], c);
-    app.push(Cmd::Tune { slot: s, f: c.rx, mode: c.cfg.mode });
+    app.push(Cmd::Tune { slot: s, f: c.rx, mode: app.slots[k].mode });
+}
+
+/// The mode channel `c` is received in: its own, but for WFM outside 64-108 MHz (the broadcast receiver's, which stops
+/// there): FM, which BK-A hears. Nothing was heard there until v0.86, and with the slot active Watch stopped too. The channel stays as stored, and receive only (`tx::refusal_for`), until its mode is set.
+pub(crate) fn mode_on(c: &ferrite_app::chan::Channel) -> u8 {
+    let f = c.cfg.rx_of(c.rx);
+    if c.cfg.mode == 6 && !si_receives(f, 6) && bk_receives(f, 0) { 0 } else { c.cfg.mode }
 }
 
 /// Slot `sl` (its own squelch `own`) as it is on channel `c`.
 pub(crate) fn slot_on(sl: &Slot, own: u8, c: &ferrite_app::chan::Channel) -> Slot {
     Slot {
         f: c.rx,
-        mode: c.cfg.mode,
+        mode: mode_on(c),
         // v0.43: the channel's power, and its squelch unless it follows the slot's (SQ_GLOBAL, CHAN-14)
         sq: if c.cfg.squelch < SQ_GLOBAL { c.cfg.squelch } else { own },
         power: c.cfg.power.min(2),
@@ -275,7 +282,7 @@ pub(crate) fn draw(app: &App, lcd: &mut AnyPanel<'_>, d: Draw) {
         row(lcd, vi, None, name.as_bytes(), v.as_bytes(), i == sel, false, cue(top, n));
     }
     match z {
-        Some(_) => help(lcd, "MENU tunes the active slot to it; hold MENU edits it.", b""),
-        None => help(lcd, "Hold MENU: a zone's name and scan settings.", b""),
+        Some(_) => help(lcd, b"MENU tunes the active slot to it; hold MENU edits it.", b""),
+        None => help(lcd, b"Hold MENU: a zone's name and scan settings.", b""),
     }
 }

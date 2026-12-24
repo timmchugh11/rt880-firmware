@@ -173,7 +173,7 @@ pub(crate) fn draw(app: &App, lcd: &mut AnyPanel<'_>, z: u8, d: Draw) {
         let (l, v) = row_text(app, z, i);
         row(lcd, i, None, l.as_bytes(), v.as_bytes(), i == sel, grey(i), cue(0, ROWS_N));
     }
-    help(lcd, ROW[sel % ROWS_N].1, b"MENU 0 2 1");
+    help(lcd, ROW[sel % ROWS_N].1.as_bytes(), b"MENU 0 2 1");
 }
 
 /// What is asked about before it is deleted.

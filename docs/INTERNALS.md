@@ -20,6 +20,7 @@ Ferrite's own link session writes it, so Console decodes it exactly as it decode
 | BEGIN, END | A write session |
 | STATE, TUNE, SLOT | Ferrite's layouts: Console stops a scan before it writes. SLOT reads a slot or makes it the active one (v0.70; busy while an editor or menu is open on the radio); it sets nothing else |
 | UI, MORE, STREAM of UI | The screen readback (LINK-19), home as cards, every other screen as drawn (LINK-19.5) |
+| STREAM of MSGS and HEARD; MSG_SEND, MSG_STOP, MSG_DELETE, MSG_READ | The APRS messages (LINK-44, LINK-45, LINK-49, LINK-52; v0.84), Ferrite's records. Stations heard aren't kept: always none. MSG_SEND is refused by the receive-only build |
 | LOG_READ, and STREAM of it | The event log (LINK-42, v0.57), Ferrite's records byte for byte, newest first. Only DTMF: the one source of Ferrite's nine that this radio decodes |
 | BAUD | 115200 and 230400 (v0.59, Console's High speed). Back to 115200 with no HELLO in 3 s, or when bytes come that don't fit |
 | AUDIO, AUDIO_DATA | Listen (LINK-13, v0.59): at 230400 only, ended by a HELLO, by 10 s of quiet or by going back to 115200 |
@@ -62,10 +63,11 @@ over the cable: `tools/rt880_flash.py` looks at it first, but the firmware itsel
 | 0x0D8000 | Meta: the header, the firmware's values, Ferrite's settings record (1 KB set aside; it is 482 bytes), zones 1-24, the slots record |
 | 0x0D9000 | Scratch: a sector's new copy while it is rewritten |
 | 0x0DA000-0x0E9FFF | Channels: 16 sectors of 63 slots, channels 1-1000 |
-| 0x0EA000-0x0EFFFF | Free (24 KB; kept for the name-font part until v0.56, never written on the radio) |
+| 0x0EA000-0x0EDFFF | The APRS messages (v0.84): 128-byte records, 32 to a sector, the oldest sector erased when all are full |
+| 0x0EE000-0x0EFFFF | Free (8 KB) |
 | 0x0F0000-0x0F1FFF | The event log (v0.57) |
 | 0x0F2000-0x0F3FFF | The slots' log (v0.49) |
-| 0x0F4000-0x0FBFFF | The fonts of the channel names (v0.67) and the large digits (v0.72): 22.3 KB of 32 |
+| 0x0F4000-0x0FBFFF | The fonts of the channel names (v0.67), the large digits (v0.72) and the help texts (v0.85): 25.6 KB of 32 |
 | 0x0FC000-0x0FFFFF, and 0x0C6000-0x0D5FFF | Free (16 KB and 64 KB) |
 
 - **Slots** are 64 bytes: a state byte (empty, in use, deleted), the length, then Ferrite's record (a channel is 41 bytes, a zone 26). Slot 0 of each sector is its header.
@@ -98,6 +100,8 @@ over the cable: `tools/rt880_flash.py` looks at it first, but the firmware itsel
 ## Fonts
 
 The pixels of the channel names' fonts (NAME_26, NAME_22; v0.67) and of the frequencies' large digits (DIG_46, DIG_28, DIG_26; v0.72) are on the SPI flash, in one part of Ferrite's own form: a header with the build it is for, its length and its CRC-32, then the pixels. The rest is in the MCU. The file `tools/build.py` makes is the slot image with the part after it: the bootloader takes the image, then the new firmware takes the part over the cable, reading back each write (`app/src/fonts.rs`, `app/src/digits.rs`). The radio checks the part at each start. Without a good one, or with v0.67 to v0.69's, which has no digits, nothing is blank: names are in the title font and frequencies in the small digits, and About says "Fonts missing".
+
+Since v0.85 the help box's words (a line for each setting and menu) follow the digits in that part (`app/src/helptext.rs`), which frees 4 KB of the MCU's flash. With an older part, or none, the box shows the menu's path alone. An older firmware takes this part as its own.
 
 The home cards draw names as Ferrite's do (HOME-4): on the active card the name large (26 px when it fits, else 22) with the frequency small under it; on the others in 22 px when it fits 150 px, else the title font.
 

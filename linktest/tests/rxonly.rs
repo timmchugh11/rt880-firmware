@@ -2,7 +2,9 @@
 //! set. That the radio side couldn't do it either is proved as it is compiled (`rx_ok` in radio/src/main.rs).
 //! cargo test --no-default-features --test rxonly
 #![cfg(not(feature = "transmit"))]
+use ferrite_app_c::aprs_live::uaprs::ax25::{Address, Frame};
 use rt880_app::model::Item;
+use rt880_app::packet::FRAME_MAX;
 use rt880_app::{App, Cmd, Ev, Key, Live, Screen};
 
 fn quiet(app: &mut App, what: &str) {
@@ -65,5 +67,59 @@ fn no_key_finds_a_way() {
         t = t.wrapping_add(next(400) as u32);
         app.tick(t, &Live::new());
         quiet(&mut app, "a key");
+        assert!(app.packet_due(&mut [0; FRAME_MAX]).is_none(), "a packet to send");
+    }
+}
+
+/// A blank SPI flash, for the messages.
+struct Spi(Vec<u8>);
+
+impl rt880_app::store::Flash for Spi {
+    fn read(&self, a: u32, b: &mut [u8]) {
+        b.copy_from_slice(&self.0[a as usize..a as usize + b.len()]);
+    }
+    fn erase(&mut self, a: u32) -> rt880_app::store::Done {
+        self.0[a as usize..a as usize + 4096].fill(0xFF);
+        Ok(())
+    }
+    fn program(&mut self, a: u32, d: &[u8]) -> rt880_app::store::Done {
+        self.0[a as usize..].iter_mut().zip(d).for_each(|(x, y)| *x &= y);
+        Ok(())
+    }
+}
+
+/// APRS mode with a callsign: a message to us is kept and shown, and neither it nor anything asked of the radio is sent.
+#[test]
+fn a_message_is_shown_and_not_acknowledged() {
+    let mut app = App::new();
+    app.mount(Box::leak(Box::new(Spi(vec![0xFF; 4 << 20]))));
+    let mut s = ferrite_app_c::settings::Settings::DEFAULT;
+    s.region = 3;
+    s.aprs_mode = true;
+    s.set_callsign(b"Q0TEST");
+    app.set_all(&s);
+    let (mut t, mut out) = (1u32, [0u8; FRAME_MAX]);
+    let mut run = |app: &mut App, ms: u32| {
+        for _ in 0..ms / 50 {
+            t += 50;
+            app.tick(t, &Live::new());
+            quiet(app, "APRS mode");
+            assert!(app.packet_due(&mut out).is_none(), "a packet to send");
+        }
+    };
+    run(&mut app, 2000);
+    let a = |t: &str| Address::from_text(t.as_bytes()).unwrap();
+    let mut f = [0u8; FRAME_MAX];
+    let n = Frame::new(a("Q0ABC-9"), a("APRS"), &[], b":Q0TEST-7 :hello{12").unwrap().write(&mut f).unwrap();
+    app.packet(&f[..n]);
+    assert!(matches!(app.screen(), Screen::Msg), "it opens over home");
+    run(&mut app, 60_000);
+    // MENU would reply, # and PTT write a new one
+    for k in [Key::Menu, Key::Ptt, Key::Hash] {
+        app.key(Ev::Down(k));
+        app.key(Ev::Short(k));
+        app.key(Ev::Up(k));
+        assert!(!matches!(app.screen(), Screen::Text), "{k:?} writes a message");
+        run(&mut app, 1000);
     }
 }

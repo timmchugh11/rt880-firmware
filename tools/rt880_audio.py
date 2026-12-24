@@ -32,6 +32,7 @@ def listen(l, seconds):
     st, a = l.ask(AUDIO, b"\x01")
     if st:
         raise SystemExit(f"the radio refused to send audio: status {st}")
+    print("listening", flush=True)  # (for a script that waits for it)
     out, t0, asked = [], time.time(), time.time()
     try:
         while time.time() - t0 < seconds:

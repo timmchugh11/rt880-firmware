@@ -12,6 +12,7 @@ use ferrite_ui_c::gfx::{Align, Gfx, BG, TEXT};
 use ferrite_ui_c::names;
 use rt880_app::digits::{self, DIG_26, DIG_28, DIG_46};
 use rt880_app::fonts::{self, AREA, AREA_END, ASK, ROOM};
+use rt880_app::helptext;
 use rt880_app::link::{Link, Port};
 use rt880_app::store::{owned, Done, Flash, FAULT};
 use rt880_app::{App, Ev, Key, Live};
@@ -95,7 +96,7 @@ fn part_of(build: &str, body: &[u8]) -> Vec<u8> {
 
 /// The file's part, as the packer (rt880-sim fonts) makes it.
 fn part_for(build: &str) -> Vec<u8> {
-    part_of(build, &[names::body(), digits::body().collect()].concat())
+    part_of(build, &[names::body(), digits::body().collect(), helptext::body().collect()].concat())
 }
 
 /// v0.67 to v0.69's: the names alone. The build is the same, so Ferrite's own check finds it good.
@@ -305,6 +306,57 @@ fn outside() -> Vec<u8> {
     [&c.mem[..AREA as usize], &c.mem[AREA_END as usize..]].concat()
 }
 
+/// The help box's words come from the part, in the menus and in every setting's editor; without a part, or with the one of
+/// v0.72 to v0.84 (it ends after the digits), the box is empty, the radio says the part isn't good, and why a row is grey stays.
+#[test]
+fn the_help_texts_are_on_the_part() {
+    let _g = begin();
+    let older = part_of(ferrite_core_c::BUILD, &[names::body(), digits::body().collect()].concat());
+    let help = |r: &mut Radio| {
+        let mut b = r.ask(msg::UI, &[1]).1;
+        let mut ui = b[1..].to_vec();
+        while b[0] != 0 {
+            b = r.ask(msg::MORE, &[]).1;
+            ui.extend(&b[1..]);
+        }
+        String::from_utf8_lossy(&ui).into_owned()
+    };
+    for (v, good) in [(Some(good_part()), true), (Some(older), false), (None, false)] {
+        chip().mem[AREA as usize..AREA_END as usize].fill(0xFF);
+        if let Some(v) = &v {
+            put(v);
+        }
+        let mut r = Radio::start();
+        assert_eq!(r.good(), good);
+        r.tap(Key::Menu);
+        let ui = help(&mut r);
+        assert!(ui.contains(if good { "help \"Squelch\" \"Audio opens above this level.\"" } else { "help \"Squelch\" \"\"" }), "{ui}");
+        // each menu's rows gone through, and each setting opened and closed
+        let mut opened = 0;
+        for g in [&[][..], &[0], &[0, 1], &[0, 2], &[0, 2, 6], &[0, 3], &[0, 3, 1], &[0, 4], &[0, 5], &[0, 5, 5], &[0, 6], &[0, 7], &[0, 7, 1], &[0, 7, 3], &[0, 7, 4], &[0, 7, 5], &[0, 7, 7], &[0, 8], &[0, 8, 3], &[0, 8, 5], &[0, 8, 6], &[0, 8, 8], &[0, 9], &[0, 9, 1]] {
+            // each row on a radio just started: what a row opens has keys of its own
+            for k in 0..10 {
+                let mut r = Radio::start();
+                r.tap(Key::Menu);
+                g.iter().for_each(|&d| r.tap(Key::Digit(d)));
+                let at = r.app.screen();
+                (0..k).for_each(|_| r.tap(Key::Down));
+                let ui = help(&mut r);
+                let line = ui.lines().find(|l| l.starts_with("help ")).unwrap_or_else(|| panic!("{ui}"));
+                let grey = ui.lines().any(|l| l.starts_with("row ") && l.ends_with(" sel grey"));
+                assert!(line.ends_with(" \"\"") == (!good && !grey), "{line}");
+                r.tap(Key::Menu);
+                if matches!(r.app.screen(), rt880_app::Screen::Edit(_)) {
+                    opened += 1;
+                    r.tap(Key::Exit);
+                    assert_eq!(r.app.screen(), at);
+                }
+            }
+        }
+        assert!(opened > 60, "{opened} settings opened");
+    }
+}
+
 #[test]
 fn from_the_part_names_and_digits_are_drawn_as_built_in() {
     let (_g, built) = begin();
@@ -364,7 +416,7 @@ fn a_part_with_the_names_alone_gives_the_names_and_plain_digits() {
     let none = Radio::start().names_on_home();
     assert!(none != home, "with no part the names are plain too");
     // a part whose digits are another firmware's (longer, the right length, one of these changed): the same
-    let body = &good_part()[HEADER..];
+    let body = &[names::body(), digits::body().collect()].concat()[..];
     let mut other = body.to_vec();
     *other.last_mut().unwrap() ^= 1;
     for (what, b) in [("the mark another's", &other[..]), ("no mark", &body[..body.len() - 4]), ("half of it", &body[..body.len() - 1]), ("longer", &[&other[..], &[0; 900]].concat())] {

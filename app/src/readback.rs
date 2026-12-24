@@ -81,6 +81,7 @@ fn screen_id(s: Screen) -> &'static str {
         Screen::Dtmf => "Dtmf",
         Screen::DtmfMems => "DtmfMems",
         Screen::Events | Screen::Event => "Log",
+        Screen::Msgs | Screen::Msg => "Msgs",
         Screen::Scan => "Scan",
         Screen::Status => "Status",
         Screen::About => "About",
@@ -326,7 +327,7 @@ fn body(app: &App, k: usize, l: &mut Line) {
                     l.push(b"help ");
                     q(l, e.name.as_bytes());
                     l.push(b" ");
-                    q(l, menu::greyed(app, e).unwrap_or(e.help).as_bytes());
+                    q(l, menu::words(app, e, &mut [0; crate::helptext::MAX]));
                 }
             }
         }
@@ -371,6 +372,10 @@ fn body(app: &App, k: usize, l: &mut Line) {
         Screen::Events | Screen::Event => {
             l.push(b"value \"Event log\"");
             kq(l, "text", crate::log::at(app).map_or(Buf::new(), |e| e.text).as_bytes());
+        }
+        Screen::Msgs | Screen::Msg => {
+            l.push(b"value \"Messages\"");
+            kq(l, "text", crate::msgs::shown(app).as_bytes());
         }
         Screen::Emergency => {
             l.push(b"value \"Emergency frequency\"");

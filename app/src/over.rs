@@ -56,6 +56,11 @@ pub(crate) fn heat(app: &mut App, dt: u32, keyed: bool) {
     app.over.warned = soon;
 }
 
+/// A packet of ours, `ms` on the air at Low.
+pub(crate) fn sent(app: &mut App, ms: u32) {
+    app.over.duty = app.over.duty.saturating_add(ms * DUTY_WEIGHT[0] as u32);
+}
+
 /// The longest end tone (Quindar), the two leads and the tail.
 const ROUND_MS: u32 = 250 + 2 * TONE_LEAD_MS as u32 + TAIL_MS as u32;
 

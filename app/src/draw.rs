@@ -3,7 +3,7 @@ use crate::model::*;
 use crate::store::Store;
 use crate::App;
 use ferrite_ui::canvas;
-use ferrite_ui::fonts::{BODY, BODY_B, SBAR_H};
+use ferrite_ui::fonts::{BODY, BODY_B, SBAR_H, TITLE};
 use ferrite_ui::gfx::*;
 use ferrite_ui::panel::{Panel, W};
 use ferrite_ui::text::Buf;
@@ -27,11 +27,112 @@ pub(crate) const ROWS: usize = ((HELP_Y - LIST_Y) / ROW_H) as usize;
 
 pub(crate) fn header(lcd: &mut AnyPanel<'_>, left: &[u8], right: &[u8]) {
     canvas::banded(lcd, 0, HEAD_Y, W, LIST_Y - HEAD_Y, BG, |b| {
-        b.text4(8, HEAD_Y + 15, left, &BODY, SUB, BG);
+        b.text4(8, HEAD_Y + 14, left, &BODY, SUB, BG);
         if !right.is_empty() {
-            b.text4_aligned(W - 8, HEAD_Y + 15, Align::Right, right, &BODY, SUB, BG);
+            b.text4_aligned(W - 8, HEAD_Y + 14, Align::Right, right, &BODY, SUB, BG);
         }
+        b.fill(0, LIST_Y - 1, W, 1, LINE);
     });
+}
+
+/// A two-line row of a list, as Ferrite draws it (its Row2): what it is, in a box; a title and the time; a line under them,
+/// with a state at its right.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct Row2<'a> {
+    pub tag: &'a [u8],
+    pub title: &'a [u8],
+    /// A callsign: in the title font.
+    pub big: bool,
+    pub right: &'a [u8],
+    pub sub: &'a [u8],
+    /// The line's colour (0: grey).
+    pub sub_c: u16,
+    pub sub_right: &'a [u8],
+    pub dot: bool,
+    pub selected: bool,
+}
+
+/// Its height, and how many a page has.
+pub(crate) const ROW2_H: i32 = 32;
+pub(crate) const ROWS2: usize = 8;
+/// A page of one of them: its row at the top, the details under it, its text.
+const DETAIL_Y: i32 = 58;
+const TEXT_Y: i32 = 100;
+
+pub(crate) fn row2(lcd: &mut AnyPanel<'_>, y: i32, r: &Row2, cue: w::Cue) {
+    let bg = if r.selected { BLUE } else { BG };
+    let (fg, sub, box_c, dot) = if r.selected { (BLUE_FG, BLUE_FG, BLUE_FG, BLUE_FG) } else { (TEXT, SUB, DIM, BLUE) };
+    canvas::banded(lcd, 0, y, W, ROW2_H, bg, |b| {
+        b.fill(0, y + ROW2_H - 1, W, 1, LINE);
+        let tw = text4_width(r.tag, &BODY) + 8;
+        b.text4_rows(12, y + 16, r.tag, &BODY, sub, bg, y + 5, y + 18);
+        b.frame_r(8, y + 4, tw, 15, 1, box_c);
+        let x = 8 + 46.max(tw + 4);
+        let end = W - 8 - text4_width(r.right, &BODY_B);
+        // (the lines' rows meet at y + 18: a tail of the first ends there, as Ferrite's)
+        b.text4_rows(end, y + 17, r.right, &BODY_B, fg, bg, y + 1, y + 21);
+        let mut tx = x;
+        if r.dot {
+            b.fill_r(x, y + 8, 6, 6, 3, dot);
+            tx += 10;
+        }
+        let (f, base) = if r.big { (&TITLE, y + 16) } else { (&BODY_B, y + 17) };
+        b.text4_rows(tx, base, w::fit(r.title, f, end - 6 - tx), f, fg, bg, y + 1, y + 21);
+        let end = W - 8 - text4_width(r.sub_right, &BODY);
+        b.text4_rows(end, y + 29, r.sub_right, &BODY, sub, bg, y + 18, y + ROW2_H - 1);
+        let sc = if r.selected || r.sub_c == 0 { sub } else { r.sub_c };
+        b.text4_rows(x, y + 29, w::fit(r.sub, &BODY, end - 6 - x), &BODY, sc, bg, y + 18, y + ROW2_H - 1);
+        cue.draw(b);
+    });
+}
+
+/// The scroll cue of a list of these.
+pub(crate) fn cue2(top: usize, n: usize) -> w::Cue {
+    if n > ROWS2 { w::Cue::new(LIST_Y, ROWS2 as i32 * ROW2_H, top as u32, ROWS2 as u32, n as u32) } else { w::Cue::default() }
+}
+
+/// Under a list's last row, to the hints; `why` when there is nothing in it.
+pub(crate) fn end2(lcd: &mut AnyPanel<'_>, y: i32, why: &[u8]) {
+    lcd.fill(0, y, W, w::HINT_Y - y, BG);
+    if y == LIST_Y {
+        w::field(lcd, 8, W - 16, 130, 147, 143, why, &w::st(&BODY_B, SUB, BG, Align::Center));
+    }
+}
+
+/// One of them on its own page, as Ferrite's: its row, the details, its text.
+pub(crate) fn page2(lcd: &mut AnyPanel<'_>, r: &Row2, details: &[(&str, &[u8], u16)], text: &[u8]) {
+    row2(lcd, 22, r, w::Cue::default());
+    let mut y = DETAIL_Y;
+    for (l, v, c) in details {
+        let h = w::kv_h(&w::KV_DETAIL, v, 0);
+        w::kv(lcd, y, h, &w::KV_DETAIL, l.as_bytes(), v, *c, false, w::Cue::default());
+        y += h;
+    }
+    y = y.max(TEXT_Y);
+    w::wrap(lcd, 8, W - 16, y, w::HINT_Y, y + 17, 17, text, &BODY, TEXT, BG);
+}
+
+/// "40 s", "12 min", "3 h", "2 d".
+pub(crate) fn age<const N: usize>(b: &mut Buf<N>, s: u32) {
+    let (n, u) = match s {
+        0..=59 => (s, "s"),
+        60..=3599 => (s / 60, "min"),
+        3600..=86_399 => (s / 3600, "h"),
+        _ => (s / 86_400, "d"),
+    };
+    let _ = ufmt::uwrite!(b, "{} {}", n, u);
+}
+
+/// "2 min ago", or that it was before the radio started.
+pub(crate) fn ago_text(s: u32) -> Buf<16> {
+    let mut b = Buf::new();
+    if s == ferrite_app::data::AGO_UNKNOWN {
+        b.push(b"Before restart");
+    } else {
+        age(&mut b, s);
+        b.push(b" ago");
+    }
+    b
 }
 
 /// The active slot's line over its settings: letter, where it is, frequency, mode.
@@ -46,6 +147,7 @@ pub(crate) fn slot_line(app: &App, lcd: &mut AnyPanel<'_>) {
         let x = 28 + b.text4(28, HEAD_Y + 15, head.as_bytes(), &BODY, SUB, BG);
         b.text4(x + 6, HEAD_Y + 15, f3.as_bytes(), &BODY_B, TEXT, BG);
         b.text4_aligned(W - 8, HEAD_Y + 15, Align::Right, mode_name(sl.mode).as_bytes(), &BODY, SUB, BG);
+        b.fill(0, LIST_Y - 1, W, 1, LINE);
     });
 }
 
@@ -135,8 +237,8 @@ pub(crate) fn keep_visible(sel: usize, top: usize) -> usize {
     }
 }
 
-pub(crate) fn help(lcd: &mut AnyPanel<'_>, text: &str, path: &[u8]) {
-    w::help_box(lcd, HELP_Y, HELP_H, text.as_bytes(), path);
+pub(crate) fn help(lcd: &mut AnyPanel<'_>, text: &[u8], path: &[u8]) {
+    w::help_box(lcd, HELP_Y, HELP_H, text, path);
 }
 
 /// The S-meter: 20 segments, green, the top three amber (Ferrite's colours).

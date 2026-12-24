@@ -1,10 +1,19 @@
 # The embedded build (the RT-880's Cortex-M4): Ferrite's own size flags, plus stack sizes for the report.
-# The last two save 2.6 KB (v0.67): addresses close to each other are made from one base (consthoist-gep), and code is
-# put in line only where that is no bigger (inline-threshold). They cost 88 bytes of stack and 0.6 ms of a Home redraw.
+# consthoist-gep and inline-threshold save 2.6 KB (v0.67): addresses close to each other are made from one base, and code
+# is put in line only where that is no bigger. They cost 88 bytes of stack and 0.6 ms of a Home redraw.
+# v0.83, 10.4 KB more, no source changed:
+# - The machine outliner is on (it was off, as Ferrite's was from Oct 13 to Dec 22, 2026: its fragments filled the
+#   RT-950's fast flash; the RT-880 has no slow and fast). 2.6 KB.
+# - No frame pointer: 5.2 KB. The compiler's own target keeps one and no flag can lower that, so radio/ has a copy of
+#   the target with "frame-pointer": "may-omit" as the only change (tools/build.py names it). Nothing here reads the
+#   frame chain.
+# - Ferrite's four of Dec 22 (ferrite#765): no machine LICM, constants in the literal pools, no load PRE, spill code
+#   split for size; and the linker folds identical constants. Nothing here tells two equal constants apart by address.
 [target.thumbv7em-none-eabihf]
 rustflags = ["-C", "link-arg=-Tlink.x", "-C", "target-cpu=cortex-m4", "-Zlocation-detail=none",
              "-Zunstable-options", "-Cpanic=immediate-abort", "-C", "link-arg=--icf=all",
-             "-C", "llvm-args=-enable-machine-outliner=never", "-Zmir-opt-level=1", "-Zemit-stack-sizes",
+             "-C", "link-arg=--ignore-data-address-equality", "-Zmir-opt-level=1", "-Zemit-stack-sizes",
+             "-C", "llvm-args=-disable-machine-licm -arm-promote-constant -enable-load-pre=false -split-spill-mode=size",
              "-C", "llvm-args=-consthoist-gep=true", "-C", "llvm-args=-inline-threshold=0"]
 
 [alias]

@@ -425,7 +425,8 @@ pub(crate) fn state(app: &App, s: u8) -> (&'static str, u16) {
     if app.off & bit != 0 {
         return ("off", DIM);
     }
-    if s != app.active && (s > app.vals[Item::Watch as usize] || app.paused_until.is_some()) {
+    let aprs = s as usize == crate::msgs::C && app.aprs_home();
+    if !aprs && s != app.active && (s > app.vals[Item::Watch as usize] || app.paused_until.is_some()) {
         return ("paused", DIM);
     }
     if app.monitor() & bit != 0 && s == app.active && !app.slots[s as usize].hf() {
@@ -559,13 +560,14 @@ pub(crate) fn line(app: &App, lcd: &mut AnyPanel<'_>, r: usize, y: i32, card: bo
         return;
     }
     let (x, end, bg) = if card { (14, 226, SURFACE) } else { (8, 232, BG) };
+    let lf = if lc == VIOLET { &BODY_B } else { &BODY }; // (who has the APRS slot)
     canvas::banded(lcd, 8, y - 12, 224, 16, bg, |b| {
         let mut x = x;
         if let Some(s) = slot {
             w::badge(b, x, y - 11, s, s == app.active, bg);
             x += 20;
         }
-        b.text4(x, y, w::fit(left, &BODY, end - 6 - x - text4_width(right, font)), &BODY, lc, bg);
+        b.text4(x, y, w::fit(left, lf, end - 6 - x - text4_width(right, font)), lf, lc, bg);
         b.text4_aligned(end, y, Align::Right, right, font, c, bg);
     });
 }
@@ -587,7 +589,91 @@ pub(crate) fn head(app: &App, lcd: &mut AnyPanel<'_>, r: usize, y: i32, card: bo
         st.push(self::level(app, app.live.rssi[s as usize]).as_bytes());
         font = &BODY_B;
     }
-    line(app, lcd, r, y, card, Some(s), (head.as_bytes(), if s == app.active { TEXT } else { SUB }), st.as_bytes(), (font, sc));
+    // APRS-17: who has slot C, in its colour
+    let aprs = aprs_slot(app, s);
+    let left: (&[u8], u16) = if aprs { (b"APRS Mode", VIOLET) } else { (head.as_bytes(), if s == app.active { TEXT } else { SUB }) };
+    line(app, lcd, r, y, card, Some(s), left, st.as_bytes(), (font, sc));
+}
+
+/// Slot `s` is C, and APRS mode has it.
+fn aprs_slot(app: &App, s: u8) -> bool {
+    s as usize == crate::msgs::C && app.aprs_on()
+}
+
+/// Slot C while APRS mode has it: Ferrite's APRS card (APRS-17) under its first line, without the beacon's lines (this radio
+/// sends none). Large: the stations heard and the last hour's, the newest ones, the messages not opened yet.
+fn aprs_card(app: &App, lcd: &mut AnyPanel<'_>, r: usize, y: i32, big: bool) {
+    let (m, f) = (&app.msgs, app.slots[crate::msgs::C].f);
+    let now = m.s;
+    // the newest three and their ages (under a minute in steps: a card isn't drawn every second), as text: what is drawn
+    let mut rows = [Buf::<32>::new(); 3];
+    for (b, (call, at)) in rows.iter_mut().zip(m.stations.list.iter().filter(|s| !s.0.is_empty())) {
+        let s = now.wrapping_sub(*at);
+        b.push(call.as_bytes());
+        b.push(b"\0");
+        age(b, if s < 60 { s / 10 * 10 } else { s });
+    }
+    let mut heard = Buf::<16>::new();
+    let _ = ufmt::uwrite!(heard, "{} heard", m.stations.n);
+    let mut hour = Buf::<16>::new();
+    let _ = ufmt::uwrite!(hour, " \u{b7} {} /hr", m.stations.list.iter().filter(|s| !s.0.is_empty() && now.wrapping_sub(s.1) < 3600).count());
+    let me = app.me();
+    if !dirty(app, r, hash(&[&f.to_le_bytes(), heard.as_bytes(), hour.as_bytes(), rows[0].as_bytes(), rows[1].as_bytes(), rows[2].as_bytes(), &[m.unread], me.as_bytes()])) {
+        return;
+    }
+    let parts = |k: usize| {
+        let b = rows[k].as_bytes();
+        b.split_at(b.iter().position(|&c| c == 0).unwrap_or(0))
+    };
+    if !big {
+        return canvas::banded(lcd, 8, y + 20, 224, 46, SURFACE, |b| {
+            w::freq(b, 14, 130, y + 45, f, &DIG_26, &DIG_17, FREQ, SUB, SURFACE);
+            b.text4_aligned(226, y + 45, Align::Right, heard.as_bytes(), &BODY_B, TEXT, SURFACE);
+            let (call, age) = parts(0);
+            let mut l = Buf::<32>::from(b"Nothing heard yet");
+            if !call.is_empty() {
+                l = Buf::from(b"Last ");
+                l.push(call);
+                l.push(" \u{b7} ".as_bytes());
+                l.push(&age[1..]);
+            }
+            b.text4(14, y + 60, l.as_bytes(), &BODY, SUB, SURFACE);
+            b.text4_aligned(226, y + 60, Align::Right, b"LOW", &BODY, SUB, SURFACE);
+        });
+    }
+    let mut new = Buf::<32>::new();
+    if m.unread > 0 {
+        let _ = ufmt::uwrite!(new, "{} new from ", m.unread);
+        new.push(crate::msgs::new_from(app).as_bytes());
+    }
+    canvas::banded(lcd, 8, y + 24, 224, 96, SURFACE, |b| {
+        b.text4(15, y + 47, w::freq3(f).as_bytes(), &DIG_26, TEXT, SURFACE);
+        let x = 226 - text4_width(hour.as_bytes(), &BODY);
+        b.text4(x, y + 47, hour.as_bytes(), &BODY, SUB, SURFACE);
+        b.text4_aligned(x, y + 47, Align::Right, heard.as_bytes(), &BODY_B, TEXT, SURFACE);
+        let mut k = 0;
+        for i in 0..3 {
+            let y = y + 65 + 17 * i;
+            if i == 1 && m.unread > 0 {
+                w::envelope(b, 15, y - 9, VIOLET);
+                b.text4(33, y, new.as_bytes(), &BODY, VIOLET, SURFACE);
+                continue;
+            }
+            let (call, age) = parts(k);
+            if !call.is_empty() {
+                let (font, c) = if k == 0 { (&BODY_B, TEXT) } else { (&BODY, SUB) };
+                b.text4(15, y, call, font, c, SURFACE);
+                b.text4(100, y, &age[1..], &BODY, SUB, SURFACE);
+            } else if k == 0 {
+                b.text4(15, y, b"Nothing heard yet", &BODY, SUB, SURFACE);
+            }
+            k += 1;
+        }
+        if me.is_empty() {
+            b.text4(15, y + 116, b"No callsign: not answering", &BODY, AMBER, SURFACE);
+        }
+        b.text4_aligned(226, y + 116, Align::Right, b"LOW", &BODY, SUB, SURFACE);
+    });
 }
 
 /// A slot's card from `y`, large when it is the active one's; its height.
@@ -597,11 +683,20 @@ pub(crate) fn card(app: &App, lcd: &mut AnyPanel<'_>, s: u8, y: i32, d: Draw) ->
     let sl = app.slots[s as usize];
     let f = app.shown(&sl);
     let rssi = app.live.rssi[s as usize];
+    // HOME-5: green round a slot that receives
+    let border = if big { BLUE } else if app.live.rx[s as usize] { GREEN } else { LINE };
     if d == Draw::Full {
-        card_frame(lcd, y, h, if big { BLUE } else { LINE }, big);
+        card_frame(lcd, y, h, border, big);
+    }
+    if !big && dirty(app, 6 + s as usize, border as u32 | 1 << 16) {
+        w::card_border(lcd, 6, y, 228, h, border, big, BG);
     }
     let r = 2 * s as usize;
     head(app, lcd, r, y + 15, true, s, false);
+    if aprs_slot(app, s) {
+        aprs_card(app, lcd, r + 1, y, big);
+        return h;
+    }
     let name = if d != Draw::Live { slot_name(app, s) } else { None };
     if big {
         let bcast = sl.mode == 6 && si_receives(sl.f, sl.mode);

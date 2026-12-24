@@ -261,7 +261,7 @@ pub(crate) fn draw(app: &App, lcd: &mut AnyPanel<'_>, d: Draw) {
                 b"Tone"
             }
             Row::Name => {
-                v = app.text;
+                v = Buf::from(app.text.as_bytes());
                 b"Name"
             }
             Row::Number => {

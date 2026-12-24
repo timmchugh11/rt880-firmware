@@ -14,7 +14,7 @@
 #[macro_export]
 macro_rules! build {
     () => {
-        "0.82"
+        "0.87"
     };
 }
 
@@ -68,6 +68,8 @@ impl<T, const N: usize> Nones for [Option<T>; N] {
 pub const DRY: bool = cfg!(feature = "tx-bench");
 #[cfg(feature = "tx-bench")]
 pub mod bench;
+pub mod aprs;
+pub mod packet;
 
 pub mod digits;
 pub mod events;
@@ -78,6 +80,7 @@ pub mod keys;
 pub mod link;
 pub mod model;
 pub mod gate;
+pub mod helptext;
 pub mod listen;
 pub mod naps;
 mod over;
@@ -95,6 +98,9 @@ mod layouts;
 mod lights;
 mod log;
 mod menu;
+mod msgs;
+/// Slot C, which APRS mode takes.
+pub const APRS_SLOT: usize = msgs::C;
 pub(crate) mod readback;
 mod scan;
 mod tones;
@@ -165,6 +171,9 @@ pub enum Screen {
     /// MENU 0 4 1: the event log (Ferrite's C1), and one of its events (C2).
     Events,
     Event,
+    /// MENU 0 5 2: the APRS messages (Ferrite's C5), and one of them (C6).
+    Msgs,
+    Msg,
     Scan,
     Status,
     About,
@@ -368,7 +377,7 @@ pub struct App {
     /// v0.43: the channel editor, text entry (the text, its state, the legend's mode as drawn), the save form, and
     /// a channel frequency being typed.
     pub(crate) ched: chedit::ChEdit,
-    pub(crate) text: Buf<16>,
+    pub(crate) text: Buf<{ aprs::TEXT }>,
     pub(crate) text_st: text::Text,
     pub(crate) text_drawn_mode: core::cell::Cell<u8>,
     pub(crate) save: save::Save,
@@ -390,6 +399,9 @@ pub struct App {
     pub(crate) over: over::Over,
     /// Until when the startup screen shows; 0 not.
     pub(crate) hello: u32,
+    /// APRS: what is owed and tried on the air, and the messages.
+    pub(crate) aprs: aprs::Aprs,
+    pub(crate) msgs: msgs::Msgs,
 }
 
 impl Default for App {
@@ -407,7 +419,7 @@ impl App {
             lights, own_sq, ssb, store.zone, scan.step, scan.up, scan.dwell, scan.prio, live.known, live.rssi, live.tx_why, live.dtmf_why,
             live.battery_pct, live.minutes, drawn_live.known, drawn_live.rssi, drawn_live.tx_why, drawn_live.dtmf_why, drawn_live.battery_pct,
             drawn_live.minutes;
-            none keylog, cmds, down_on, sb, scan.look, zw.of, zw.back, ched.undo, ched.work, ched.zone, live.heard, live.tx_cal,
+            none aprs.acks, aprs.out, aprs.auto, msgs.own, keylog, cmds, down_on, sb, scan.look, zw.of, zw.back, ched.undo, ched.work, ched.zone, live.heard, live.tx_cal,
             drawn_live.heard, drawn_live.tx_cal,
         })
     }
@@ -496,6 +508,8 @@ impl App {
             ssb: ssb::Patch::new(),
             over: over::Over::new(),
             hello: 0,
+            aprs: aprs::Aprs::new(),
+            msgs: msgs::Msgs::new(),
         }
     }
 
@@ -664,6 +678,8 @@ impl App {
             Item::AirFreq => s.air_freq = v == 1,
             Item::MeterDbm => s.smeter_dbm = v == 1,
             Item::ChShows => s.ch_display = v,
+            // (Ferrite's one setting of five: the other modes aren't here)
+            Item::AprsMode => s.aprs_mode = v == 1,
             _ => {}
         }
     }
@@ -706,6 +722,8 @@ impl App {
             let s = if self.scan.on && k == self.active as usize { &self.scan.from } else { s };
             // nor what the zone watch has it on for now
             let s = self.zw.back[k].as_ref().unwrap_or(s);
+            // nor slot C as the APRS slot
+            let s = self.msgs.own.as_ref().filter(|_| k == msgs::C).unwrap_or(s);
             let o = 2 + 18 * k;
             b[o..o + 4].copy_from_slice(&s.f.to_le_bytes());
             // an older version turns the whole record down for a step it doesn't have (the ones below 30 MHz): 12.5 kHz there
@@ -973,7 +991,7 @@ impl App {
 
     /// v0.60: Watch on Zones, and nothing holding it (the watch's pause, a scan).
     pub fn zones_on(&self) -> bool {
-        self.watch() == WATCH_ZONES && !self.scan.on && self.paused_until.is_none() && !self.alone()
+        self.watch() == WATCH_ZONES && !self.aprs_on() && !self.scan.on && self.paused_until.is_none() && !self.alone()
     }
 
     /// The zone watch's next look, for the radio side (`zwatch::next`).
@@ -1200,6 +1218,7 @@ impl App {
             Screen::Dtmf => dtmf::key(self, ev),
             Screen::DtmfMems => dtmf::list_key(self, ev),
             Screen::Events | Screen::Event => log::key(self, ev),
+            Screen::Msgs | Screen::Msg => msgs::key(self, ev),
             Screen::Scan => scan::key(self, ev),
             Screen::Status | Screen::About | Screen::Help => info::key(self, ev),
             Screen::Tones => tones::key(self, ev),
@@ -1274,6 +1293,7 @@ impl App {
             tsearch::tick(self);
             self.live_dirty = true; // the time while searching
         }
+        msgs::tick(self);
         // the hint bar's middle pair follows the watch (KEY-9: # Pause with a watched slot receiving)
         let mid = home::hint_mid(self);
         if mid != self.hint_mid {
@@ -1380,6 +1400,7 @@ impl App {
             Screen::Dtmf => dtmf::draw(self, lcd, d),
             Screen::DtmfMems => dtmf::list_draw(self, lcd, d),
             Screen::Events | Screen::Event => log::draw(self, lcd, d),
+            Screen::Msgs | Screen::Msg => msgs::draw(self, lcd, d),
             Screen::Scan => scan::draw(self, lcd, d),
             Screen::Status | Screen::About | Screen::KeyTest | Screen::Help => info::draw(self, lcd, d),
             Screen::Tones => tones::draw(self, lcd, d),
@@ -1398,12 +1419,13 @@ impl App {
         let mut sb = StatusBar::default();
         sb.name = Buf::from(self.name().as_bytes());
         (sb.locked, sb.lock_ptt) = (self.locked(), self.lock == 3);
-        // the zone watch: SCN and TW
-        let zones = self.vals[Item::Watch as usize] == WATCH_ZONES;
-        sb.scan = self.scan.on || zones;
-        sb.watch = match self.vals[Item::Watch as usize] {
-            2 | WATCH_ZONES => 3,
-            1 => 2,
+        // SBAR-16: TW and DW, and the zone watch's SCN, only where the watch matters (home, Status, Watch and scan's
+        // settings): elsewhere they took the screen's name its room. No SCN while APRS mode has the zones waiting
+        let here = matches!(self.cur().s, Screen::Home | Screen::Status | Screen::Group(1));
+        sb.scan = self.scan.on || here && self.watch() == WATCH_ZONES && !self.aprs_on();
+        sb.watch = match self.watch() {
+            2 | WATCH_ZONES if here => 3,
+            1 if here => 2,
             _ => 0,
         };
         // SBAR-2: the time once Console has set it, the callsign until then
@@ -1418,6 +1440,7 @@ impl App {
         sb.battery_tier = ferrite_core::battery::tier(p, self.live.battery_low);
         sb.battery_low = self.live.battery_low;
         sb.battery_cutoff = self.live.battery_cutoff;
+        sb.inbox = self.msgs.unread;
         sb.battery_settling = self.live.battery_settling;
         if DRY {
             sb.dry = true;
@@ -1439,6 +1462,8 @@ impl App {
             Screen::Confirm => "Delete",
             Screen::Dtmf => "DTMF",
             Screen::DtmfMems => "DTMF mem",
+            Screen::Msgs => "Messages",
+            Screen::Msg => "Message",
             Screen::Events => "Events",
             Screen::Event => "Event",
             Screen::Scan => "Scan",
@@ -1492,6 +1517,11 @@ impl App {
             Screen::Entry => &[("*", "Point"), ("MENU", "Go"), ("EXIT", "Delete")],
             Screen::Dtmf => &[("0-9*#", "Type"), ("MENU", "Send"), ("EXIT", "Delete")],
             Screen::DtmfMems => &[("MENU", "Open"), ("#", "Name"), ("*", "Clear")],
+            Screen::Msgs if !TRANSMITS => &[("MENU", "Open"), ("EXIT", "Back")],
+            Screen::Msg if !TRANSMITS => &[("\x18\x19", "Next"), ("EXIT", "Close")],
+            Screen::Msgs => &[("MENU", "Open"), ("#", "New"), ("EXIT", "Back")],
+            Screen::Msg if self.depth == 2 => &[("MENU", "Reply"), ("Hold MENU", "Inbox")],
+            Screen::Msg => &[("MENU", "Reply"), ("\x18\x19", "Next"), ("EXIT", "List")],
             Screen::Events => &[("MENU", "Open"), ("#", "Go"), ("*", "Clear")],
             Screen::Event => &[("\x18\x19", "Next"), ("#", "Go"), ("EXIT", "List")],
             Screen::Scan => &[("\x18\x19", "Direction"), ("*", "Skip"), ("SIDE2", "Stop")],
@@ -1504,6 +1534,7 @@ impl App {
                 _ if self.ched.undo.is_some() => &[("\x18\x19", "Pick"), ("*", "Undo"), ("EXIT", "Done")],
                 _ => &[("\x18\x19", "Pick"), ("MENU", "Next"), ("EXIT", "Done")],
             },
+            Screen::Text if self.text_st.to == text::TextFor::MsgText => &[("#", "Case"), ("MENU", "Send"), ("EXIT", "Delete")],
             Screen::Text => match (self.text_st.next(), self.text.is_empty()) {
                 (1, false) => &[("#", "abc"), ("MENU", "Keep"), ("EXIT", "Delete")],
                 (2, false) => &[("#", "123"), ("MENU", "Keep"), ("EXIT", "Delete")],
@@ -1656,6 +1687,7 @@ impl App {
             Item::AirFreq => self.set.air_freq as u8,
             Item::MeterDbm => self.set.smeter_dbm as u8,
             Item::ChShows => self.set.ch_display,
+            Item::AprsMode => self.set.aprs_mode as u8,
             Item::CwId if self.set.cw_id < 3 => self.set.cw_id,
             Item::CwId => 0,
             Item::TxHpf => self.set.tx_hpf as u8,

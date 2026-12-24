@@ -1,7 +1,7 @@
 //! The Console link: Ferrite's link protocol v1, the part this prototype answers so far.
 //!
 //! - **Answered:** `HELLO`, `INFO`, `READ` (settings, radio), `USED`, `READ_MANY` and `STREAM` of it (channels,
-//!   zones, DTMF memories, positions), `LOG_READ` and `STREAM` of it (the event log), `UI` and `STREAM` of it (the screen readback),
+//!   zones, DTMF memories, positions), `MSGS` and what Console's Messages page does with one (APRS), `LOG_READ` and `STREAM` of it (the event log), `UI` and `STREAM` of it (the screen readback),
 //!   `KEY` (Console's keypad and knob on the RT-880's keys), `BAUD` (115200 and 230400), `AUDIO` (what the radio
 //!   receives, at 230400: listen.rs), `END`.
 //! - **Writes:** `BEGIN`/`END`, `WRITE` (the settings and radio records, in parts), `WRITE_MANY` (channels, DTMF
@@ -18,11 +18,12 @@
 use crate::keys::{Ev, Key};
 use crate::model::*;
 use crate::store::{channel_save, zone_save, Bytes as Rd, Store, Win as Window};
-use crate::{fonts, App, Screen};
+use crate::{fonts, msgs, App, Screen};
 use ferrite_app::chan::{Channel, MAX_CHANNELS};
 use ferrite_app::data::{ZoneCfg, DTMF_MEMS};
 use ferrite_app::persist::{Persist, Sink as PSink};
 use ferrite_app::settings::Settings;
+use ferrite_ui::text::Buf;
 use ferrite_core::link::{self as wire, msg, what, Status, MAX_PAYLOAD, MAX_WIRE, PROTOCOL};
 
 /// The model byte `HELLO` sends after the lists hash. Ferrite's are 1 (RT-950 Pro) and 2 (RM-08); this independent
@@ -54,12 +55,13 @@ pub trait Port {
 }
 
 /// A `STREAM` (LINK-50): its seq, and for `READ_MANY` what, first and count, moved on frame by frame; for `LOG_READ`
-/// before and the most a frame; for `UI` the next readback line.
+/// before and the most a frame; for `UI` the next readback line; for `HEARD` and `MSGS` the next index.
 #[derive(Clone, Copy)]
 struct Stream {
     seq: u8,
     p: [u8; 5],
-    log: bool,
+    /// What is streamed.
+    ty: u8,
     ui: Option<usize>,
 }
 
@@ -224,8 +226,7 @@ impl Link {
                     let refused = match inner {
                         _ if pl > 6 || pl < 2 => Some(Status::BadArg),
                         msg::LOG_READ if pl < 5 => Some(Status::BadArg),
-                        msg::READ_MANY | msg::UI | msg::LOG_READ => None,
-                        // the heard list and messages: this firmware has none (Console says so)
+                        msg::READ_MANY | msg::UI | msg::LOG_READ | msg::HEARD | msg::MSGS => None,
                         _ => Some(Status::UnknownType),
                     };
                     if let Some(r) = refused {
@@ -235,7 +236,7 @@ impl Link {
                     }
                     let mut sp = [0u8; 5];
                     sp[..pl - 1].copy_from_slice(&p[1..pl]);
-                    self.stream = Some(Stream { seq, p: sp, log: inner == msg::LOG_READ, ui: (inner == msg::UI).then_some(0) });
+                    self.stream = Some(Stream { seq, p: sp, ty: inner, ui: (inner == msg::UI).then_some(0) });
                     self.stream_frame(app, port);
                     return;
                 }
@@ -275,6 +276,13 @@ impl Link {
             msg::USED => used(&app.store, p, &mut o),
             msg::READ_MANY => read_many(&app.store, p, &mut o),
             msg::LOG_READ => log_read(app, p, &mut o).0,
+            // LINK-44: the APRS messages; the heard list (nothing is kept of it)
+            msg::HEARD | msg::MSGS => {
+                lists(app, ty, p.get(..2).map_or(0, le16), &mut o);
+                Status::Ok
+            }
+            msg::MSG_SEND | msg::MSG_STOP | msg::MSG_DELETE | msg::MSG_READ if app.keyed() => Status::Busy,
+            msg::MSG_SEND | msg::MSG_STOP | msg::MSG_DELETE | msg::MSG_READ => message(app, ty, p, &mut o),
             msg::BAUD => match p.get(..4) {
                 Some(b) => match u32::from_le_bytes([b[0], b[1], b[2], b[3]]) {
                     r @ (REST_BAUD | FAST_BAUD) => {
@@ -426,7 +434,18 @@ impl Link {
             self.stream = next.is_some().then_some(s);
             return;
         }
-        if s.log {
+        if matches!(s.ty, msg::HEARD | msg::MSGS) {
+            let next = lists(app, s.ty, le16(&s.p), &mut o);
+            let len = o.n;
+            send(if next.is_some() { msg::STREAM_MORE } else { msg::STREAM }, s.seq, &ans[..len], port);
+            if let Some(i) = next {
+                s.seq = s.seq.wrapping_add(1);
+                s.p[..2].copy_from_slice(&i.to_le_bytes());
+                self.stream = Some(s);
+            }
+            return;
+        }
+        if s.ty == msg::LOG_READ {
             let (_, older) = log_read(app, &s.p, &mut o);
             let len = o.n;
             send(if older.is_some() { msg::STREAM_MORE } else { msg::STREAM }, s.seq, &ans[..len], port);
@@ -759,6 +778,80 @@ fn log_read(app: &App, p: &[u8], o: &mut Out) -> (Status, Option<u32>) {
     }
     o.a[count] = n;
     (Status::Ok, None)
+}
+
+/// `MSGS` (LINK-44): how many (u16), then as many as fit from the `from`th, newest first; the next one's index when some are
+/// left. Each: to us (1), the state, the tries, its age (u32 s), the station and the text (length, text). `HEARD`: none.
+fn lists(app: &App, ty: u8, from: u16, o: &mut Out) -> Option<u16> {
+    if ty == msg::HEARD {
+        o.put(&[0]);
+        return None;
+    }
+    o.put(&msgs::held(app).to_le_bytes());
+    let (mut back, mut i) = (0, 0);
+    while let Some(m) = msgs::next(app, &mut back) {
+        if i >= from {
+            if o.n + 9 + m.peer.len() + m.text.len() > MAX_PAYLOAD {
+                return Some(i);
+            }
+            let (st, tries) = msgs::state(app, &m);
+            o.put(&[m.flags & msgs::IN, st, tries]);
+            o.put(&msgs::ago(app, &m).to_le_bytes());
+            o.text(m.peer.as_bytes());
+            o.text(m.text.as_bytes());
+        }
+        i += 1;
+    }
+    None
+}
+
+/// A length and its bytes, and what follows.
+fn cut(p: &[u8]) -> Option<(&[u8], &[u8])> {
+    let (&n, rest) = p.split_first()?;
+    rest.split_at_checked(n as usize)
+}
+
+/// Console's Messages (LINK-45, LINK-49, LINK-52): one sent, by the rules the radio's own are (it transmits, with APRS mode
+/// on); one of ours stopped; one deleted; those from a station (or all) read. Named as `MSGS` gives them: the newest that
+/// fits.
+fn message(app: &mut App, ty: u8, p: &[u8], o: &mut Out) -> Status {
+    let (inbound, p) = if ty == msg::MSG_DELETE { (p.first().copied().unwrap_or(0) & msgs::IN, p.get(1..).unwrap_or(&[])) } else { (0, p) };
+    let Some((call, rest)) = cut(p) else { return Status::BadArg };
+    if ty == msg::MSG_READ {
+        o.put(&[msgs::read_all(app, call)]);
+        return Status::Ok;
+    }
+    let Some((text, [])) = cut(rest) else { return Status::BadArg };
+    let why: &[u8] = match ty {
+        msg::MSG_SEND => {
+            let mut to = Buf::new();
+            call.iter().for_each(|c| to.push(&[c.to_ascii_uppercase()]));
+            if call.len() > 9 || !msgs::call_ok(to.as_bytes()) {
+                b"to: a callsign, -0 to -15"
+            } else if text.len() > crate::aprs::TEXT {
+                b"message: up to 67 characters"
+            } else if let Err((head, body)) = msgs::queue(app, &to, text) {
+                o.put(head.as_bytes());
+                o.put(b": ");
+                o.put(body.as_bytes());
+                b""
+            } else {
+                o.put(&[1]);
+                return Status::Ok;
+            }
+        }
+        msg::MSG_STOP if msgs::stop(app, call, text) => return Status::Ok,
+        msg::MSG_STOP => b"not being sent",
+        _ => {
+            if let Some(m) = msgs::find(app, &mut |m| m.flags & msgs::IN == inbound && m.peer.as_bytes().eq_ignore_ascii_case(call) && m.text.as_bytes() == text) {
+                msgs::delete(app, &m);
+                return Status::Ok;
+            }
+            b"no such message"
+        }
+    };
+    o.put(why);
+    Status::Invalid
 }
 
 /// `CLOCK` (LINK-65): UTC seconds set the time, empty reads it; answered with it and its source (0 none, 2 set).
@@ -1115,10 +1208,10 @@ fn le16(b: &[u8]) -> u16 {
     u16::from_le_bytes([b[0], b[1]])
 }
 
-/// LINK-35: a build that transmits, and never official.
+/// LINK-35: whether this build transmits, and never official.
 fn build_byte() -> u8 {
     use ferrite_core::link::build;
-    build::sent(build::of(true, crate::DRY, crate::DRY), false)
+    build::sent(build::of(crate::TRANSMITS, crate::DRY, crate::DRY), false)
 }
 
 fn layouts(o: &mut Out) {

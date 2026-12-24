@@ -1,5 +1,18 @@
 # Changelog
 
+## v0.87 (public beta, 2026-12-24)
+
+- **APRS messages** ([APRS.md](docs/APRS.md)): with APRS mode on (MENU 0 5 3, off by default) messages sent to your callsign are shown and kept. This build receives only,
+  so it doesn't acknowledge them. Built with `--transmit` it acknowledges by itself and sends messages, as Ferrite does.
+- **10 KB smaller** through compiler settings alone. Menus draw about 4 % slower.
+- RT880 Console showed this receive-only build as "tx" beside its version. It now says "receive".
+- **The message pages, the event log and home's APRS card look as Ferrite's.** A message that comes in while home shows opens as a card over it.
+- **A slot that receives has a green border on home,** as Ferrite's has. It had none before.
+- **A channel stored as WFM outside 64-108 MHz is received in FM.** It was silent, and as the active slot it stopped Watch on the others. It stays receive only until its mode is set.
+- **Watch goes on with the active slot at 660 to 840 MHz,** where the radio has no receiver.
+- **The menus' help texts moved to the flash memory beside the fonts,** which an install writes by itself. Without them the help box shows the menu's path alone.
+- Channels and settings stay. The messages use a part of the flash memory nothing used before.
+
 ## v0.82 (public beta, 2026-12-23)
 
 The first version made for others. It comes from a private firmware (v0 to v0.81, begun 2026-12-21, one radio); its history isn't published.
