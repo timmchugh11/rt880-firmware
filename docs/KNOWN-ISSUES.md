@@ -1,6 +1,9 @@
 # Known issues
 
-v0.88, worst first. What was never tried is in [VALIDATION.md](VALIDATION.md).
+v0.92, worst first. What was never tried is in [VALIDATION.md](VALIDATION.md).
+
+**In every version before this one:** the radio can start deaf, with only FM broadcast working, and stay so when it is switched off and on. The radio chips weren't reset at the start.
+Install v0.92 over it. Built with `--transmit`, an earlier version may also have transmitted wrongly in that state: don't use one.
 
 **In the build that transmits**
 

@@ -1,6 +1,20 @@
 # Changelog
 
-## v0.88 (the source alone so far, 2026-12-24; the newest download is v0.87)
+## v0.92 (public beta, 2026-12-25)
+
+**Install this one over any earlier version.** v0.89 to v0.91 weren't published.
+
+- **A radio could start deaf.** No version before this one resets the two radio chips (BK4819) at the start, as the stock firmware does: they took it
+  that switching on clears the chips. On 2026-12-25 it didn't, twice: one chip came up with 37 wrong values, and the radio heard nothing but FM broadcast,
+  which another chip receives. Now both are reset at every start and read back, and reset again if they aren't right. With the same wrong values put in
+  on purpose, the first start of the fixed firmware put them right.
+- **Nothing is transmitted while a radio chip isn't right** (only for `--transmit`: the download can't transmit). The chip is looked at again before each key-up. If no reset
+  helps, the radio says "Radio chip fault".
+- **Watch off watches nothing,** as in Ferrite. The setting was called "A", and slot A was still watched while B or C was active. Home says "off" on a slot that isn't
+  watched, "paused" only while the watch is paused, and "Off" on a slot turned off.
+- Two of the cable's DEBUG commands, 23 and 24, say how the chips started ([TOOLS.md](docs/TOOLS.md)).
+
+## v0.88 (the source alone, 2026-12-24; its changes are in the v0.92 download)
 
 - **The APRS stations heard** ([APRS.md](docs/APRS.md)): MENU 0 5 1 lists the last 24, with position, course, altitude, path and comment, as Ferrite's two pages do.
   They are forgotten when the radio is switched off. RT880 Console 0.3.0 shows them too.

@@ -81,8 +81,14 @@ At start-up, before anything else: the transmit gates (PC15, PB11) low, the rela
   [fagci] [radio]
 - **Bus timing:** a half clock of 150 ns, 1 µs after the address, and reads sampled 2.5 µs after each falling clock
   edge. [fagci]
-- **At power-on**, BK-A is already receiving with its audio off and BK-B is asleep. What sets them so isn't known: the stock
-  bootloader's code touches none of their pins (below). [radio]
+- **The chips' reset** (v0.92): at every start, whatever is in them, each chip gets REG_00 0x8000, 10 ms, REG_00 0, 10 ms more,
+  its bits sent slowly (a half clock of 2 µs); then REG_00 must read 0x4819 and 13 registers that this firmware never writes
+  their defaults from the maker's list (`app/src/bkchip.rs`), the crystal (3B, 3C, 1A) and the GPIOs' functions (34, 35)
+  first. If not, again, up to four times, each twice as long. The stock firmware resets both the same way before it sets
+  them up; fagci's doesn't, because a reset sent fast sometimes left a chip without its ID. [decompiled code] [fagci]
+- **A power-on doesn't always clear them.** On 2026-12-25 BK-A came up with 37 of its 52 registers that this firmware never
+  writes wrong, twice, and the radio was deaf. Why isn't known. BK-B came up right each time. DEBUG 23 and 24
+  ([TOOLS.md](TOOLS.md)) say what the last start found. [radio]
 - **Ferrite's own driver is for the BK4829** (the RT-950 Pro's chip), whose registers differ in places. This
   firmware has a small BK4819 driver of its own in `radio/src/main.rs`. [Ferrite]
 
@@ -183,7 +189,8 @@ At start-up, before anything else: the transmit gates (PC15, PB11) low, the rela
   - REG_36 other than 0;
   - REG_51 bit 15.
 
-  REG_7D takes the microphone's gain alone (0xE940-0xE95F). REG_00 (reset) is always refused.
+  REG_7D takes the microphone's gain alone (0xE940-0xE95F). REG_00 (reset) is always refused: `Bk::reset` alone writes it, never while
+  `TX_ARMED` is set. Since v0.92 `TX_ARMED` counts only while both chips have read right (`CHIPS_OK`).
 - **`TX_ARMED`** is set inside `tx_on`, and cleared first in `tx_off` and `tx_kill`. (DEBUG 1B sets it too, for 4 s at most with
   nothing keyed, to time SysTick.) While armed, REG_36
   is capped at the chosen power level's code.

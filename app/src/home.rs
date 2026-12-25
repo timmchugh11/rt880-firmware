@@ -423,11 +423,14 @@ pub(crate) fn state(app: &App, s: u8) -> (&'static str, u16) {
     let bit = 1 << s;
     // HOME-15: off and muted; SQL-9: MON; WATCH-6: the watch paused
     if app.off & bit != 0 {
-        return ("off", DIM);
+        return ("Off", SUB);
     }
     let aprs = s as usize == crate::msgs::C && app.aprs_home();
-    if !aprs && s != app.active && (s > app.vals[Item::Watch as usize] || app.paused_until.is_some()) {
-        return ("paused", DIM);
+    if !aprs && s != app.active && !app.watches(s) {
+        return ("off", DIM); // not watched
+    }
+    if !aprs && s != app.active && app.paused_until.is_some() {
+        return ("paused", SUB);
     }
     if app.monitor() & bit != 0 && s == app.active && !app.slots[s as usize].hf() {
         return ("MON", AMBER);

@@ -31,7 +31,7 @@ take `tcp:127.0.0.1:7300`, the simulator's cable (`cargo sim serve`).
 
 ## The DEBUG message
 
-Message type 0x7E, this firmware's own. **A normal build answers only 18, 19 and 1A,** which read. The rest needs `build.py --diag`, or `--bench`.
+Message type 0x7E, this firmware's own. **A normal build answers only 18, 19, 1A, 23 and 24,** which read. The rest needs `build.py --diag`, or `--bench`.
 
 **The DEBUG message's ops** (`fn debug` in `radio/src/main.rs`):
 - 01 on/off: pause the receiver loop.
@@ -53,6 +53,9 @@ Message type 0x7E, this firmware's own. **A normal build answers only 18, 19 and
 - 20 s c: DTMF code c for the event log, as if slot s had heard it.
 - 21: the event log emptied (not while transmitting).
 - 22: the last key-up's registers as the chip had them (v0.80): REG_36, REG_33, REG_43, REG_40. Zeros: none, or it was refused.
+- 23: how the radio chips started (v0.92): for BK-A, then BK-B, how many of the registers looked at were wrong before the first reset (255: no ID) and
+  the resets it took; how often they were started again before a transmission; whether they are right now.
+- 24: 16 of BK-A's registers as the power-on left them (`SEEN` in `app/src/bkchip.rs`).
 
 10 to 12 (the SI4732's I2C by hand), 15 (the side-key ladder) and 1C (how the squelch opens) were for measurements finished long ago. They went
 in v0.88, for their space.

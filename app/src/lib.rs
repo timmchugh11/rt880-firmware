@@ -14,7 +14,7 @@
 #[macro_export]
 macro_rules! build {
     () => {
-        "0.88"
+        "0.92"
     };
 }
 
@@ -116,6 +116,7 @@ mod chedit;
 mod zones;
 mod save;
 mod tx;
+pub mod bkchip;
 pub mod zwatch;
 
 use draw::Draw;
@@ -404,6 +405,8 @@ pub struct App {
     pub(crate) over: over::Over,
     /// Until when the startup screen shows; 0 not.
     pub(crate) hello: u32,
+    /// The radio side: a radio chip isn't as a reset leaves it, whatever was tried (bkchip.rs). Nothing is transmitted.
+    pub(crate) rf_bad: bool,
     /// APRS: what is owed and tried on the air, and the messages.
     pub(crate) aprs: aprs::Aprs,
     pub(crate) msgs: msgs::Msgs,
@@ -513,6 +516,7 @@ impl App {
             ssb: ssb::Patch::new(),
             over: over::Over::new(),
             hello: 0,
+            rf_bad: false,
             aprs: aprs::Aprs::new(),
             msgs: msgs::Msgs::new(),
         }
@@ -872,6 +876,16 @@ impl App {
         self.full = true;
     }
 
+    /// The radio side: its chips are right, or aren't (bkchip.rs): said once, over whatever shows.
+    pub fn chips(&mut self, ok: bool) {
+        if self.rf_bad == ok {
+            self.rf_bad = !ok;
+            let (a, b) = if ok { ("Radio chip", "right again") } else { tx::RF_BAD };
+            self.popup = Some(Note { head: Buf::from(a.as_bytes()), body: Buf::from(b.as_bytes()), until: self.now.wrapping_add(15_000) });
+            self.full = true;
+        }
+    }
+
     /// The startup screen: called once, last of the start.
     pub fn hello(&mut self, now: u32) {
         hello::start(self, now);
@@ -978,8 +992,7 @@ impl App {
         if self.scan.on || self.paused_until.is_some() {
             return 0;
         }
-        let w = self.watch() as usize;
-        (0..SLOTS).filter(|&k| k != self.active as usize && k <= w).fold(0u8, |m, k| m | 1 << k) & !self.off
+        (0..SLOTS as u8).filter(|&k| k != self.active && self.watches(k)).fold(0u8, |m, k| m | 1 << k) & !self.off
     }
 
     /// VFO-18.2: a slot takes airband channels by their names (118.010 for 118.00833): on the 8.33 kHz step, unless 0 7 3 4
@@ -1104,9 +1117,14 @@ impl App {
         self.active as usize
     }
 
-    /// Watch (0 A, 1 A+B, 2 A+B+C): besides the active slot, the slots up to this one are watched. 3: their zones.
+    /// Watch (0 off, 1 A+B, 2 A+B+C): besides the active slot, the slots up to this one are watched. 3: their zones.
     pub fn watch(&self) -> u8 {
         self.vals[Item::Watch as usize]
+    }
+
+    /// WATCH-2.1: Watch has slot `k` in its round. Off, it has none, slot A neither when B or C is active.
+    pub(crate) fn watches(&self, k: u8) -> bool {
+        self.watch() != 0 && k <= self.watch()
     }
 
     /// The channels and zones.

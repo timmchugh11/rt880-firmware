@@ -8533,6 +8533,76 @@ fn the_startup_screen() {
     assert_eq!(shows(&mut start(&empty)), ["RT-880", version.as_str()]);
 }
 
+/// A radio chip that no reset puts right (app/src/bkchip.rs, v0.91): said once, and at each PTT; nothing is keyed until it is right
+/// again.
+#[test]
+fn a_radio_chip_that_isnt_right() {
+    use rt880_app::Cmd;
+    let _t = theme_lock();
+    let mut r = Rt880::new();
+    let keyed = |r: &mut Rt880| cmds(r).iter().any(|c| matches!(c, Cmd::Tx(_) | Cmd::TxEmergency | Cmd::Dtmf(_)));
+    r.app.chips(true);
+    r.app.tick(1_000, &quiet());
+    assert!(!drawn(&mut r).iter().any(|w| w == "Radio chip"), "right from the start: nothing said");
+    r.app.chips(false);
+    r.app.tick(1_100, &quiet());
+    let w = drawn(&mut r);
+    assert!(w.iter().any(|w| w == "Radio chip fault") && w.iter().any(|w| w == "switch off, then on"), "{w:?}");
+    r.app.chips(false);
+    tap(&mut r, Key::Exit);
+    for slot in 0..3 {
+        tap(&mut r, Key::Exit);
+        r.app.tick(20_000 + 200 * slot, &quiet());
+        r.app.key(Ev::Down(Key::Ptt));
+        r.app.tick(20_050 + 200 * slot, &quiet());
+        let w = drawn(&mut r);
+        assert!(w.iter().any(|w| w == "Radio chip fault") && r.app.screen() != Screen::Tx, "{slot} {:?} {w:?}", r.app.screen());
+        r.app.key(Ev::Up(Key::Ptt));
+        r.app.tick(20_100 + 200 * slot, &quiet());
+        assert!(!keyed(&mut r));
+    }
+    assert_eq!(rt880_app::tx_refusal(&r.app).map(|w| w.0), Some("Radio chip fault"));
+    r.app.chips(true);
+    r.app.tick(21_000, &quiet());
+    assert!(drawn(&mut r).iter().any(|w| w == "right again"));
+    assert_ne!(rt880_app::tx_refusal(&r.app).map(|w| w.0), Some("Radio chip fault"));
+}
+
+/// WATCH-2.1 (v0.92): Watch off watches nothing, slot A neither when B or C is active, as Ferrite's; it did until v0.91, where the
+/// setting was called "A". The menu says Off, and home's cards say "off" on the slots not looked at.
+#[test]
+fn watch_off_watches_nothing() {
+    use rt880_app::model::Item;
+    let _t = theme_lock();
+    let mut r = Rt880::new();
+    r.app.tick(1_000, &quiet());
+    let mut t = 1_000;
+    for (w, name, want) in [(0u8, "Off", [0u8, 0, 0]), (1, "A+B", [0b010, 0b001, 0b011]), (2, "A+B+C", [0b110, 0b101, 0b011])] {
+        r.app.set_value(Item::Watch, w);
+        let mut seen = [false; 3];
+        for _ in 0..3 {
+            let a = r.app.active();
+            seen[a] = true;
+            assert_eq!(r.app.watch_mask(), want[a], "{name}, slot {a} active");
+            let mut c = Console::open(&mut r);
+            let ui = readback_what(&mut c, &mut r, 3);
+            let off = ui.cards.iter().filter(|c| c["state"] == "off").count() as u32;
+            assert_eq!(off, 2 - want[a].count_ones(), "{name}, slot {a} active: {:?}", ui.cards);
+            tap(&mut r, Key::Slot);
+            t += 100;
+            r.app.tick(t, &quiet());
+        }
+        assert_eq!(seen, [true; 3]);
+    }
+    r.app.set_value(Item::Watch, 0);
+    tap(&mut r, Key::Menu);
+    for k in [0, 1, 1] {
+        tap(&mut r, Key::Digit(k));
+    }
+    let mut c = Console::open(&mut r);
+    assert!(format!("{:?}", readback_what(&mut c, &mut r, 3)).contains("\"Off\""));
+}
+
 /// Its settings: kept with MENU, the text typed (0 7 3 2 on Text), Console's at once and back; what an older record says
 /// beside Ferrite's defaults was never seen, and doesn't count.
 #[test]

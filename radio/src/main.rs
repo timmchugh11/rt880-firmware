@@ -1965,6 +1965,7 @@ fn main() -> ! {
         live.tx_cal = tx_dry;
         live.tone_found = rx.search.found;
         (live.tx_state, live.tx_why) = tx_state;
+        app.chips(CHIPS_OK.load(Relaxed));
         rx.beep_due(now());
         // DISP-16: the brightness, live as it is edited
         if drawn && app.backlight_duty() != bl_duty {
@@ -2055,8 +2056,8 @@ const MIC_7D: u16 = 0xE940;
 /// What may be written to a BK4819 here. BK-B: its sleep values alone (REG_30 0, REG_37 0x1D00). BK-A, receive:
 /// not REG_30's PA gain, mic ADC or TX DSP (bits 3, 2, 1); not REG_33's transmit path switches (VHF TX 0x08, UHF TX
 /// 0x04) or anything beyond its receive GPIOs (HF 0x01, 800 0x02, VHF 0x10, UHF 0x20, DCS 0x40); REG_36 (PA drive)
-/// only off (0, or stock's 0x007F); not REG_51's transmit sub-tone (bit 15); never REG_00 (a soft reset).
-/// Transmitting (v0.37, TX_ARMED): REG_30's transmit bits; REG_33 one PA switch alone (0x04 or 0x08); REG_36 on, at
+/// only off (0, or stock's 0x007F); not REG_51's transmit sub-tone (bit 15); never REG_00 (`Bk::reset` alone writes it).
+/// Transmitting (v0.37, TX_ARMED; v0.91: and both chips right, CHIPS_OK): REG_30's transmit bits; REG_33 one PA switch alone (0x04 or 0x08); REG_36 on, at
 /// most TX_CODE_MAX (the calibration's code for the power chosen); REG_51's transmit sub-tone (v0.38).
 /// REG_7D: the microphone's gain alone (bits 4-0), the rest as fagci has it.
 ///
@@ -2075,6 +2076,7 @@ fn bk_write_ok(c: usize, reg: u8, v: u16) -> bool {
     // a transmit value: only while keyed, and never in a receive-only build
     rt880_app::TRANSMITS
         && TX_ARMED.load(Relaxed)
+        && CHIPS_OK.load(Relaxed)
         && match reg {
             0x30 | 0x51 => true,
             0x33 => v == 0x0004 || v == 0x0008,
@@ -2172,16 +2174,48 @@ fn bk_write(c: usize, reg: u8, v: u16) -> bool {
     core::sync::atomic::compiler_fence(Acquire);
     let ok = c <= 1 && reg <= 0x7F && bk_write_ok(c, reg, v);
     if ok {
-        bk_send(c, reg, v);
+        bk_send(c, reg, v, 150);
     }
     core::sync::atomic::compiler_fence(Release);
     BK_BUSY.store(false, Relaxed);
     ok
 }
 
-/// The write itself, for `bk_write` alone.
-fn bk_send(c: usize, reg: u8, v: u16) {
-    let (p, half) = (&BK[c], cycles_ns(150));
+/// v0.91: the chips read right after their last start (`Rx::chips_start`). No transmit value is written without it: `bk_write_ok`.
+static CHIPS_OK: AtomicBool = AtomicBool::new(false);
+/// How they started (DEBUG 23): for each, what was wrong before its first reset (255: no ID) and the resets it took; then
+/// how often they had to be started again before a transmission.
+static CHIPS: [AtomicU32; 3] = [const { AtomicU32::new(0) }; 3];
+/// BK-A's registers `bkchip::SEEN` before its first reset (DEBUG 24), two to a word.
+static CHIP_SEEN: [AtomicU32; 8] = [const { AtomicU32::new(0) }; 8];
+
+/// A BK4819 for `bkchip`. Its reset is the one write of REG_00 there is, never while a transmitter is armed; its bits go out
+/// slowly (a half clock of 2 us): fagci's notes have a chip lose its ID after one sent fast.
+struct Bk(usize);
+
+impl rt880_app::bkchip::Chip for Bk {
+    fn get(&mut self, reg: u8) -> u16 {
+        bk_read(self.0, reg)
+    }
+
+    fn reset(&mut self, ms: u32) {
+        if TX_ARMED.load(Relaxed) {
+            return;
+        }
+        for v in [0x8000, 0x0000] {
+            BK_BUSY.store(true, Relaxed);
+            core::sync::atomic::compiler_fence(Acquire);
+            bk_send(self.0, 0x00, v, 2_000);
+            core::sync::atomic::compiler_fence(Release);
+            BK_BUSY.store(false, Relaxed);
+            delay_ms(ms);
+        }
+    }
+}
+
+/// The write itself, for `bk_write` and the reset alone; `ns`: half a clock.
+fn bk_send(c: usize, reg: u8, v: u16, ns: u32) {
+    let (p, half) = (&BK[c], cycles_ns(ns));
     p.scn.set(true);
     p.sck.set(true);
     wait_cycles(half);
@@ -3028,12 +3062,38 @@ impl Rx {
         si_bus_init();
         bk_idle(0);
         bk_idle(1);
+        for (w, r) in CHIP_SEEN.iter().zip(rt880_app::bkchip::SEEN.chunks_exact(2)) {
+            w.store(bk_read(0, r[0]) as u32 | (bk_read(0, r[1]) as u32) << 16, Relaxed);
+        }
+        let s = self.chips_start();
+        for (w, s) in CHIPS.iter().zip(s) {
+            w.store(s.before as u32 | (s.tries as u32) << 8, Relaxed);
+        }
+    }
+
+    /// v0.91: both chips reset, whatever is in them, and read back (bkchip.rs); then BK-B to sleep, BK-A set up.
+    fn chips_start(&mut self) -> [rt880_app::bkchip::Start; 2] {
+        CHIPS_OK.store(false, Relaxed);
+        let s = [0, 1].map(|c| rt880_app::bkchip::start(&mut Bk(c)));
         bk_write(1, 0x30, 0x0000);
         bk_write(1, 0x37, 0x1D00);
         self.bk_a_init();
+        CHIPS_OK.store(s.iter().all(|s| s.ok), Relaxed);
+        s
     }
 
-    /// BK-A set up for receive from the start (at power-on, and after a transmission).
+    /// Before each key-up: BK-A still as a reset leaves it, where this firmware doesn't write. If it isn't, or wasn't at the
+    /// start, both are started again; false when that doesn't help: then nothing is keyed.
+    fn chips_ready(&mut self) -> bool {
+        if !CHIPS_OK.load(Relaxed) || rt880_app::bkchip::wrong(&mut Bk(0)) != 0 {
+            CHIPS[2].fetch_add(1, Relaxed);
+            self.chips_start();
+            (self.want, self.sq, self.tone) = (None, None, None);
+        }
+        CHIPS_OK.load(Relaxed)
+    }
+
+    /// BK-A set up for receive (after its reset, and after a transmission).
     fn bk_a_init(&mut self) {
         self.down = false; // BK_RX_INIT's REG_37 wakes it
         for (r, v) in BK_RX_INIT {
@@ -3630,6 +3690,9 @@ impl Rx {
         if !matches!(cal.route, 1 | 3 | 4 | 5) || cal.a2 != a2 {
             return Err("no transmit path here");
         }
+        if !self.chips_ready() {
+            return Err("radio chip fault");
+        }
         // receive off
         self.wake();
         if self.counting {
@@ -4109,6 +4172,8 @@ fn debug(p: &[u8], out: &mut [u8]) -> (ferrite_core::link::Status, usize) {
         [0x18] => debug_stack(out),
         [0x19] => debug_start(out),
         [0x1A, a0, a1, a2, a3, n0, n1, n2, n3] => debug_crc(u32::from_le_bytes([a0, a1, a2, a3]), u32::from_le_bytes([n0, n1, n2, n3]), out),
+        [0x23] => debug_chips(out),
+        [0x24] => debug_seen(out),
         _ => (Status::Refused, 0),
     }
 }
@@ -4128,6 +4193,23 @@ fn debug_start(out: &mut [u8]) -> (ferrite_core::link::Status, usize) {
     out[5..9].copy_from_slice(&rd(PTT.base() + 0x1C).to_le_bytes());
     out[9..13].copy_from_slice(&KEYS_IGNORED.load(Relaxed).to_le_bytes());
     (ferrite_core::link::Status::Ok, 13)
+}
+
+/// 23 (v0.91): how the chips started: `CHIPS` (u16 each), then whether they are right now
+fn debug_chips(out: &mut [u8]) -> (ferrite_core::link::Status, usize) {
+    for (o, w) in out.chunks_exact_mut(2).zip(&CHIPS) {
+        o.copy_from_slice(&(w.load(Relaxed) as u16).to_le_bytes());
+    }
+    out[6] = CHIPS_OK.load(Relaxed) as u8;
+    (ferrite_core::link::Status::Ok, 7)
+}
+
+/// 24 (v0.91): BK-A's `bkchip::SEEN` as the power-on left them (u16 each)
+fn debug_seen(out: &mut [u8]) -> (ferrite_core::link::Status, usize) {
+    for (o, w) in out.chunks_exact_mut(4).zip(&CHIP_SEEN) {
+        o.copy_from_slice(&w.load(Relaxed).to_le_bytes());
+    }
+    (ferrite_core::link::Status::Ok, 32)
 }
 
 /// 1A addr len (v0.46): the CRC-32 of the MCU's own flash there: an install checked (tools/rt880_flash.py)
@@ -4191,6 +4273,8 @@ fn debug(p: &[u8], out: &mut [u8]) -> (ferrite_core::link::Status, usize) {
             }
             (Status::Ok, 8)
         }
+        [0x23] => debug_chips(out),
+        [0x24] => debug_seen(out),
         // 1F k (v0.54): the firmware stopped on purpose, to see it start again (tools/rt880_crash.py): 1 a fault, 2 the
         // main loop standing still. Never while keyed
         [0x1F, k @ (1 | 2)] if !TX_ARMED.load(Relaxed) => {

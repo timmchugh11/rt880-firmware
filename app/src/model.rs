@@ -155,7 +155,7 @@ pub const STEP_833: u32 = 833;
 pub fn stepped(f: Freq10, step: u32, d: i32) -> Freq10 {
     if step == STEP_833 { ferrite_app::slot::step_833(f, d) } else { (f as i32 + d * step as i32) as u32 }
 }
-pub const WATCH: [&str; 4] = ["A", "A+B", "A+B+C", "Zones"];
+pub const WATCH: [&str; 4] = ["Off", "A+B", "A+B+C", "Zones"];
 /// v0.60: every channel in the zones the slots are on (zwatch.rs).
 pub const WATCH_ZONES: u8 = 3;
 pub const BATT_SAVE: [&str; 4] = ["Off", "Level 1", "Level 2", "Level 3"];

@@ -6,7 +6,7 @@
 
 - The radio, charged, and its USB programming cable. The computer shows it as a serial port: `COM5` or the like on Windows, `/dev/ttyUSB0` on Linux. Below, `PORT`.
 - Python 3 with pyserial: `pip install pyserial`, and this repository, for its `tools` folder (Code, Download ZIP).
-- The file: `rt880-ui-v0.87-receive-only-slot.bin` from the [releases](https://github.com/timmchugh11/rt880-firmware/releases), and its line in `SHA256SUMS.txt` to compare (`certutil -hashfile FILE SHA256` on Windows, `sha256sum FILE` on Linux).
+- The file: `rt880-ui-v0.92-receive-only-slot.bin` from the [releases](https://github.com/timmchugh11/rt880-firmware/releases), and its line in `SHA256SUMS.txt` to compare (`certutil -hashfile FILE SHA256` on Windows, `sha256sum FILE` on Linux).
 - **Your channels saved first,** with Radtel's own programming software. This firmware doesn't read them. It leaves them in the radio, but keep a copy.
 - Radtel's firmware file for the RT-880, from Radtel, so you can go back.
 
@@ -15,7 +15,7 @@ Close any other program that uses the cable.
 ## The first time
 
 1. Switch the radio **off**.
-2. `python tools/rt880_flash.py PORT rt880-ui-v0.87-receive-only-slot.bin --recover`
+2. `python tools/rt880_flash.py PORT rt880-ui-v0.92-receive-only-slot.bin --recover`
 3. It asks whether this is an RT-880 without GPS. Look at the radio's label, and type `yes` only if it is.
 4. Hold **PTT** and switch the radio on. The screen stays dark: that is right. Let go when the program says `erasing`.
 5. Leave it alone for about a minute. It writes the firmware, starts it, reads it back and then writes the fonts.

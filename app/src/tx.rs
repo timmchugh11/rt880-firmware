@@ -44,6 +44,9 @@ pub(crate) fn refusal_with(app: &App, emergency_ok: bool) -> Option<(&'static st
     refusal_for(app, app.active as usize, emergency_ok, false)
 }
 
+/// A chip that no reset has put right (bkchip.rs): the radio side keys nothing then either.
+pub(crate) const RF_BAD: (&str, &str) = ("Radio chip fault", "switch off, then on");
+
 /// The checks for slot `a`; `packet`: an APRS frame, all that goes out on the APRS slot.
 pub(crate) fn refusal_for(app: &App, a: usize, emergency_ok: bool, packet: bool) -> Option<(&'static str, Buf<28>)> {
     if a == crate::msgs::C && app.aprs_on() && !packet {
@@ -59,6 +62,10 @@ pub(crate) fn refusal_for(app: &App, a: usize, emergency_ok: bool, packet: bool)
     if !app.live.known {
         b.push(b"untried bootloader (0 9 8)");
         return Some(("Receive only", b));
+    }
+    if app.rf_bad {
+        b.push(RF_BAD.1.as_bytes());
+        return Some((RF_BAD.0, b));
     }
     // TX-20: AM and broadcast FM are receive only; HF-24: so are USB, LSB and CW, the SI4732's
     match sl.mode {
@@ -153,6 +160,9 @@ pub(crate) fn ptt(app: &mut App, down: bool) {
         return;
     }
     if down {
+        if crate::TRANSMITS && app.rf_bad {
+            return app.note(RF_BAD.0, RF_BAD.1);
+        }
         if app.cur().s == Screen::Tx {
             return;
         }
