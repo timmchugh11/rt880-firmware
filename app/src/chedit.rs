@@ -1,5 +1,5 @@
 //! The channel editor (Ferrite's, EDIT-1 to EDIT-7, CHAN-5; MENU 8 on a channel, or Console's hold SLOT): zone,
-//! name and frequency at the top, fourteen settings in a grid of three. The slot follows each change at once; it is saved
+//! name and frequency at the top, fifteen settings in a grid of three. The slot follows each change at once; it is saved
 //! (EDIT-4) as the cell is left, or a moment after the last step (a save rewrites 4 KB of the flash: stepping through
 //! forty tones is one save, not forty); a new number moves the channel (EDIT-5). The RT-880 has no knob or ◀▶: ▲▼ move through the
 //! cells, SIDE2 + ▲▼ change a value (the knob); MENU types the name or frequency, opens the tone picker on a
@@ -10,8 +10,8 @@ use crate::forms::{field_box, grid_cell};
 use crate::keys::{Ev, Key};
 use crate::model::*;
 use crate::store::CH_CAP;
-use crate::{App, Screen};
-use ferrite_app::chan::{Channel, END_TONES, FLAG_RX_ONLY, NO_ZONE, TAILS};
+use crate::{labels, App, Screen};
+use ferrite_app::chan::{Channel, END_TONES, FLAG_APRS, FLAG_RX_ONLY, NO_ZONE, TAILS};
 use ferrite_app::slot::{tone_at, tone_index, DEFAULT_CFG, SQ_GLOBAL};
 use ferrite_ui::assets::UI_12;
 use ferrite_ui::gfx::*;
@@ -29,6 +29,7 @@ enum Cell {
     Squelch,
     Busy,
     Scan,
+    Aprs,
     RxOnly,
     EndTone,
     Tail,
@@ -37,9 +38,9 @@ enum Cell {
     Home,
 }
 
-/// The settings (EDIT-2, the RT-880's: Ferrite's twelve without APRS, the end tone and tail, and Reverse, which Ferrite's
-/// editor doesn't show).
-const CELLS: [Cell; 14] = [
+/// The settings (EDIT-2, the RT-880's: Ferrite's twelve, the end tone and tail, and Reverse, which Ferrite's editor doesn't
+/// show).
+const CELLS: [Cell; 15] = [
     Cell::Mode,
     Cell::RxTone,
     Cell::TxTone,
@@ -48,6 +49,7 @@ const CELLS: [Cell; 14] = [
     Cell::Squelch,
     Cell::Busy,
     Cell::Scan,
+    Cell::Aprs,
     Cell::RxOnly,
     Cell::EndTone,
     Cell::Tail,
@@ -75,6 +77,8 @@ pub(crate) struct ChEdit {
     pub at: u32,
     /// The same of a zone's settings (zones.rs).
     pub zone: Option<(u8, ferrite_app::data::ZoneCfg)>,
+    /// And of a range preset (ranges.rs).
+    pub preset: Option<(u8, ferrite_app::data::RangePreset)>,
 }
 
 /// An unsaved change is saved this long after the last step.
@@ -82,7 +86,7 @@ const SAVE_MS: u32 = 1500;
 
 impl ChEdit {
     pub(crate) const fn new() -> Self {
-        ChEdit { cell: 0, undo: None, work: None, at: 0, zone: None }
+        ChEdit { cell: 0, undo: None, work: None, at: 0, zone: None, preset: None }
     }
 }
 
@@ -96,6 +100,7 @@ fn label(c: Cell) -> &'static str {
         Cell::Squelch => "Squelch",
         Cell::Busy => "Busy lock",
         Cell::Scan => "Scan",
+        Cell::Aprs => "APRS",
         Cell::RxOnly => "RX only",
         Cell::EndTone => "End tone",
         Cell::Tail => "Tail",
@@ -186,8 +191,13 @@ fn hold_for(app: &mut App, num: u16) {
 
 /// Saves once the value has settled.
 pub(crate) fn tick(app: &mut App) {
-    if (app.ched.work.is_some() || app.ched.zone.is_some()) && app.now.wrapping_sub(app.ched.at) >= SAVE_MS {
-        flush(app);
+    if app.now.wrapping_sub(app.ched.at) >= SAVE_MS {
+        if app.ched.work.is_some() || app.ched.zone.is_some() {
+            flush(app);
+        }
+        if app.ched.preset.is_some() {
+            let _ = app.serve(crate::Screen::Lists, crate::ranges::Job::Save);
+        }
     }
 }
 
@@ -315,6 +325,7 @@ fn step(app: &mut App, cell: u8, d: i32) {
         Cell::Squelch => edit(app, |c| c.cfg.squelch = wrap(c.cfg.squelch.min(SQ_GLOBAL) as i32 + d, SQ_GLOBAL as i32 + 1) as u8),
         Cell::Busy => edit(app, |c| c.cfg.busy ^= 1),
         Cell::Scan => edit(app, |c| c.set_scan(wrap(c.scan() as i32 + d, 3) as u8)),
+        Cell::Aprs => edit(app, |c| c.flags ^= FLAG_APRS),
         Cell::RxOnly => edit(app, |c| c.flags ^= FLAG_RX_ONLY),
         Cell::Reverse => edit(app, |c| c.cfg.reverse ^= true),
         Cell::EndTone => edit(app, |c| c.tones = c.tones & !7 | wrap((c.tones & 7) as i32 + d, END_TONES.len() as i32) as u8),
@@ -348,6 +359,7 @@ fn reset(app: &mut App, cell: u8) {
         Cell::Squelch => c.cfg.squelch = SQ_GLOBAL,
         Cell::Busy => c.cfg.busy = 0,
         Cell::Scan => c.set_scan(0),
+        Cell::Aprs => c.flags &= !FLAG_APRS,
         Cell::RxOnly => c.flags &= !FLAG_RX_ONLY,
         Cell::Reverse => c.cfg.reverse = false,
         Cell::EndTone => c.tones &= !7,
@@ -356,6 +368,7 @@ fn reset(app: &mut App, cell: u8) {
     });
 }
 
+#[inline(never)]
 pub(crate) fn key(app: &mut App, ev: Ev) {
     if channel(app).is_none() {
         return app.home();
@@ -409,6 +422,20 @@ pub(crate) fn key(app: &mut App, ev: Ev) {
     }
 }
 
+/// A channel's own of a setting's choices: Global, or the choice before `v` (Ferrite's `END_TONES`, and `TAILS`: off and on).
+fn or_global(it: Item, v: u8) -> &'static str {
+    const _: () = {
+        assert!(END_TONES.len() == END_TONE_LIST.len() + 1 && TAILS.len() == OFF_ON.len() + 1);
+        assert!(labels::same(END_TONES[0], "Global") && labels::same(TAILS[0], "Global"));
+        let mut i = 1;
+        while i < END_TONES.len() {
+            assert!(labels::same(END_TONES[i], END_TONE_LIST[i - 1]) && (i > OFF_ON.len() || labels::same(TAILS[i], OFF_ON[i - 1])));
+            i += 1;
+        }
+    };
+    if v == 0 { "Global" } else { labels::choice(it, v - 1) }
+}
+
 fn value(app: &App, c: &Channel, cl: Cell, b: &mut Buf<16>) {
     b.clear();
     match cl {
@@ -429,15 +456,16 @@ fn value(app: &App, c: &Channel, cl: Cell, b: &mut Buf<16>) {
                 o => b.push(o),
             }
         }
-        Cell::Power => b.push(POWER[c.cfg.power.min(2) as usize].as_bytes()),
+        Cell::Power => b.push(crate::labels::choice(Item::Power, c.cfg.power.min(2)).as_bytes()),
         Cell::Squelch if c.cfg.squelch >= SQ_GLOBAL => b.push(b"Slot"),
         Cell::Squelch => b.push(&[b'0' + c.cfg.squelch]),
         Cell::Busy => b.push(if c.cfg.busy != 0 { b"On" as &[u8] } else { b"Off" }),
         Cell::Scan => b.push([b"On" as &[u8], b"Skip", b"Priority"][c.scan() as usize]),
+        Cell::Aprs => b.push(if c.flags & FLAG_APRS != 0 { b"On" as &[u8] } else { b"Off" }),
         Cell::RxOnly => b.push(if c.flags & FLAG_RX_ONLY != 0 { b"On" as &[u8] } else { b"Off" }),
         Cell::Reverse => b.push(if c.cfg.reverse { b"On" as &[u8] } else { b"Off" }),
-        Cell::EndTone => b.push(END_TONES[(c.tones & 7) as usize % END_TONES.len()].as_bytes()),
-        Cell::Tail => b.push(TAILS[(c.tones >> 3 & 3) as usize % TAILS.len()].as_bytes()),
+        Cell::EndTone => b.push(or_global(Item::EndTone, (c.tones & 7) % END_TONES.len() as u8).as_bytes()),
+        Cell::Tail => b.push(or_global(Item::Beep, (c.tones >> 3 & 3) % TAILS.len() as u8).as_bytes()),
         Cell::Number => {
             let _ = uwrite!(b, "{}", c.num as u32 + 1);
         }
@@ -446,6 +474,7 @@ fn value(app: &App, c: &Channel, cl: Cell, b: &mut Buf<16>) {
 }
 
 /// Ferrite's drawing (ui/rt950/chedit.rs render).
+#[inline(never)]
 pub(crate) fn draw(app: &App, lcd: &mut AnyPanel<'_>, d: Draw) {
     if d == Draw::Live {
         return;
@@ -465,8 +494,9 @@ pub(crate) fn draw(app: &App, lcd: &mut AnyPanel<'_>, d: Draw) {
     lcd.fill(190, 23, 2, 20, BG);
     w::tag(lcd, 232, 25, b"EDIT", BLUE, BG);
     field_box(lcd, 7, 46, 226, 20, b"Name", crate::store::trim(&ch.name), cell == NAME, false);
-    w::freq(lcd, 7, 232, 102, ch.rx, &DIG_46, &DIG_28, TEXT, SUB, BG);
-    lcd.fill(7, 104, 225, 2, if cell == FREQ { BLUE } else { BG });
+    let f = app.shown(&Slot { f: ch.rx, marks: ch.cfg.step.min(15), ..app.slots[a as usize] });
+    w::freq(lcd, 7, 232, 103, f, &DIG_46, &DIG_28, TEXT, SUB, BG);
+    lcd.fill(7, 105, 225, 2, if cell == FREQ { BLUE } else { BG });
     for (i, c) in CELLS.into_iter().enumerate() {
         let mut v = Buf::<16>::new();
         value(app, &ch, c, &mut v);

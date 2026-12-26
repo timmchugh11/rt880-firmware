@@ -9,6 +9,19 @@ use ferrite_core::audio::uafsk::hdlc::Deframer;
 
 /// The longest frame, without its check bytes.
 pub const FRAME_MAX: usize = 328;
+/// The one receiver shared with Watch (linktest/tests/aprswatch.rs has what these cost, docs/APRS.md the table): on APRS, quiet, this
+/// long before a look at another watched slot. An open packet keeps the receiver until it ends.
+pub const APRS_DWELL_MS: u32 = 400;
+/// v0.28: a look listens this long after its retune (the chip's squelch needs it to measure and open: one read
+/// at the settle missed most carriers), and a toned slot with a carrier longer for its tone.
+pub const WATCH_LISTEN_MS: u32 = 120;
+/// v0.52, a scan's step with REG_4E's open delay short (bits 13-11 at 0): a carrier opens the squelch 36-45 ms after
+/// the retune (63-105 with the delay as the chip starts). Measured on the radio: at squelch 4 and 5 none of 20 quiet
+/// channels opened in 300 ms like that; at 2, 19 did, so below 4 a scan listens as Watch does. A look from APRS listens
+/// as a scan's step: a third less time away.
+pub const SCAN_LISTEN_MS: u32 = 70;
+pub const SCAN_FAST_SQ: u8 = 4;
+
 /// Slicers: three guesses at how much weaker the high tone arrives.
 const S: usize = 3;
 /// One packet's copies from the slicers end within this many samples.
@@ -39,6 +52,8 @@ impl Modem {
     }
 
     /// [`CHUNK`] raw counts (2 ms). `found` gets each packet once: an AX.25 frame whose check was right.
+    /// Built for speed (v0.90): the loop is most of what APRS mode costs the core, 11 % less of it and no larger.
+    #[optimize(speed)]
     pub fn chunk(&mut self, raw: &[u16; CHUNK], found: &mut dyn FnMut(&[u8])) {
         for p in raw.chunks_exact(2) {
             let x = ((p[0] as i32 + p[1] as i32 - 4096) * 8).clamp(-32768, 32767) as i16;

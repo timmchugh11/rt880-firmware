@@ -12,6 +12,7 @@
 use ferrite_app_c::persist::{Persist, Sink};
 use ferrite_core_c::link::{msg, what, Status, MAX_PAYLOAD};
 use ferrite_console_core::session::{Session, CTRL_C};
+use rt880_app::decoders::Kind;
 use rt880_app::link::{Link, Port};
 use rt880_app::model::{Cmd, Item, DEMO};
 use rt880_app::store::{channel_save, Done, Flash, Mounted, FAULT, SECTOR};
@@ -68,8 +69,10 @@ struct Chip {
 #[derive(Clone, Default)]
 struct Spi(Rc<RefCell<Chip>>);
 
+/// The channels' positions and the lists, the store, the APRS messages, the satellites, the logs, the name fonts and what the decoders
+/// heard.
 fn ours(a: u32) -> bool {
-    (0x0D_8000..0x0E_A000).contains(&a) || (0x0F_0000..0x0F_C000).contains(&a)
+    (0x0D_2000..0x0D_5000).contains(&a) || (0x0D_8000..0x0F_C000).contains(&a) || (0x0F_E000..0x10_0000).contains(&a)
 }
 
 impl Spi {
@@ -275,6 +278,24 @@ impl Radio {
                 _ => {}
             }
         }
+        // what the decoder that is on reads: as the radio's main loop, none of it to the app while keyed
+        // (with none on nothing is drawn: the other tests' random walks stay as they are)
+        let k = self.app.decoder();
+        let on = matches!(k, Kind::Cw | Kind::Pages | Kind::Acars);
+        if on && self.tx.is_none() && !self.app.on_air() && r.one_in(12) {
+            let any = |r: &mut Rnd, n: u32| (0..r.n(n)).map(|_| if r.one_in(9) { r.n(256) as u8 } else { r.n(95) as u8 + 32 }).collect::<Vec<u8>>();
+            match k {
+                Kind::Cw => self.app.decoded(k, &[r.of(b" EISH50TMO?ABCDEGQ1")]),
+                Kind::Pages => {
+                    let mut b = (r.n(4) * 100).to_le_bytes().to_vec();
+                    b.extend([r.n(4) as u8, r.n(3) as u8]);
+                    b.extend(any(r, 241));
+                    self.app.decoded(k, &b);
+                }
+                Kind::Acars => self.app.decoded(k, &any(r, 230)),
+                _ => {}
+            }
+        }
         if !self.app.dark() || r.one_in(8) {
             self.app.render(&mut self.fb);
         }
@@ -419,6 +440,12 @@ fn hours_of_random_keys_and_calls() {
             c.flags &= !ferrite_app_c::chan::FLAG_RX_ONLY;
             o.app.store_mut().put(c).unwrap();
         }
+        // a decoder on, in turn: none, CW, the pager
+        match seed % 3 {
+            1 => o.app.set_value(Item::CwRx, 1),
+            2 => o.app.set_value(Item::Pocsag, 1),
+            _ => {}
+        }
         let calib = o.spi.0.borrow().sectors[&0].clone();
         for step in 0..6000 {
             let k = r.n(KEYS.len() as u32) as usize;
@@ -454,6 +481,10 @@ fn hours_of_random_keys_and_calls() {
                 o.app.unmount();
                 o = Radio { overs: o.overs, ..Radio::on(spi, t) };
                 assert!(o.stored() == was, "seed {seed}, step {step}: the channels and zones after a restart");
+                // (slot C is the owner's own as stored; APRS mode or the pager takes it on the first pass)
+                if o.app.value(Item::Pocsag) == 1 || o.app.value(Item::AprsMode) == 1 {
+                    o.pass(10, &mut r);
+                }
                 let now = [0, 1, 2].map(|s| (o.app.slot(s).f, o.app.slot(s).mode, o.app.slot(s).chan));
                 // (with Watch on Zones a slot may be on a channel it heard: what is kept is its own)
                 assert!(zones || now == slots, "seed {seed}, step {step}: the slots after a restart: {now:?}, not {slots:?}");
@@ -594,6 +625,108 @@ fn anything_at_all_over_the_cable() {
         assert!(!rt880_app::link::reboot_asked(), "never asked for");
         o.home(&mut r);
     }
+}
+
+/// Console's keys, messages and settings on a radio that may transmit (its region set, a callsign): never a key-up by PTT, an
+/// emergency frequency's or the dialler's. All it can have sent is an APRS packet, and only from slot C as APRS mode holds it.
+#[test]
+fn the_cable_keys_nothing() {
+    let _one = alone();
+    let (mut packets, mut pages) = (0, std::collections::BTreeSet::new());
+    for seed in 0..3 * times() as u64 {
+        let mut r = Rnd(seed + 301);
+        let mut o = Radio::on(Spi::new(), 5_000);
+        o.app.set_value(Item::Region, 3);
+        o.pass(10, &mut r);
+        let (mut s, mut at) = (session(&mut o), 0.0);
+        let mut set = ferrite_app_c::settings::Settings::DEFAULT;
+        set.set_callsign(b"Q0AAA");
+        for _ in 0..2500 {
+            match r.n(12) {
+                0 => {
+                    set.aprs_mode = r.one_in(2);
+                    (set.permit_on, set.dtmf_sidetone, set.tone_level) = (r.one_in(2), r.one_in(2), r.n(3) as u8);
+                    let mut rec = Bytes(Vec::new());
+                    set.save(&mut rec);
+                    for (k, part) in rec.0.chunks(200).enumerate() {
+                        let mut p = vec![what::SETTINGS, 0, 0];
+                        p.extend(((k * 200) as u16).to_le_bytes());
+                        p.extend((rec.0.len() as u16).to_le_bytes());
+                        p.extend_from_slice(part);
+                        ask(&mut o, &mut s, &mut at, msg::WRITE, &p);
+                    }
+                }
+                1 => {
+                    let p = [&[7u8][..], b"Q0BBB-7", &[2], b"hi"].concat();
+                    ask(&mut o, &mut s, &mut at, msg::MSG_SEND, &p);
+                }
+                2 => {
+                    // (half of them a channel onto slot C, which APRS mode may have)
+                    let p = if r.one_in(2) { [2, 1, r.n(28) as u8, 0] } else { [r.n(3) as u8, 1 + r.n(6) as u8, r.n(30) as u8, 0] };
+                    ask(&mut o, &mut s, &mut at, msg::TUNE, &p[..if p[1] == 1 { 4 } else { 3 }]);
+                }
+                3 => {
+                    let f = r.of(&[14_550_000u32, 14_552_500, 43_350_000, 12_150_000, 15_680_000]);
+                    let p = [&[r.n(3) as u8, 1][..], &f.to_le_bytes()].concat();
+                    ask(&mut o, &mut s, &mut at, msg::SLOT, &p);
+                }
+                // remote PTT, and the other PTT's codes
+                4 => {
+                    let p = [r.of(&[0x80, 24, 25, 26, 0x81]), r.n(5) as u8, r.n(256) as u8, 0];
+                    ask(&mut o, &mut s, &mut at, msg::KEY, &p[..2 + r.n(3) as usize]);
+                }
+                // the dialler (MENU 0 8 5 1): 1 2 3 and MENU, which is what sends them; and a message's callsign (MENU 0 5 2, #)
+                5 if r.one_in(4) => {
+                    let dial = [9, 9, 6, 17, 19, 15, 10, 10, 11, 12, 6];
+                    let text = [9, 9, 6, 17, 15, 11, 21, 10, 11, 12, 6];
+                    for code in r.of(&[dial, text]) {
+                        ask(&mut o, &mut s, &mut at, msg::KEY, &[code, 2]);
+                        pages.insert(format!("{:?}", o.app.screen()));
+                    }
+                    ask(&mut o, &mut s, &mut at, msg::KEY, &[9, 3]);
+                }
+                _ => {
+                    let p = [r.n(24) as u8, r.n(5) as u8];
+                    ask(&mut o, &mut s, &mut at, msg::KEY, &p);
+                }
+            }
+            pages.insert(format!("{:?}", o.app.screen()).chars().take_while(|c| c.is_alphanumeric()).collect::<String>());
+            let ms = r.of(&[10, 10, 60, 1000]);
+            // (as the main loop: the cable, then what is due on the air if the channel is clear, before the app's next pass)
+            for between in [true, false] {
+                if !between {
+                    o.pass(ms, &mut r);
+                }
+                if r.one_in(4) && o.app.packet_due(&mut [0; rt880_app::aprs::FRAME_MAX]).is_some() {
+                    let c = o.app.slot(rt880_app::APRS_SLOT);
+                    assert_eq!((c.f, c.mode, c.power, c.tone, c.offset, c.split), (14_480_000, 0, 0, 0, 0, false), "a packet, but slot C elsewhere");
+                    assert!(o.app.aprs_on() && o.app.value(Item::Region) == 3 && o.tx.is_none());
+                    packets += 1;
+                }
+            }
+        }
+        assert_eq!(o.overs, 0, "keyed with nobody at the radio");
+        // and the radio could have: by its own PTT it does
+        o.home(&mut r);
+        (set.aprs_mode, o.live) = (false, Live::new());
+        o.app.set_all(&set);
+        o.app.set_value(Item::Region, 3);
+        o.pass(10, &mut r);
+        // (145.500 FM, no tones, no shift, on the VFO)
+        let p = [&[o.app.active() as u8, 0xBB][..], &14_550_000u32.to_le_bytes(), &[0; 10]].concat();
+        assert_eq!(ask(&mut o, &mut s, &mut at, msg::SLOT, &p).map(|a| a.0), Some(0));
+        for _ in 0..20 {
+            // (a page or a prompt closed first; one key-up in twelve is refused by this side)
+            o.down(PTT);
+            o.pass(30, &mut r);
+            o.up(PTT);
+            o.pass(30, &mut r);
+            o.live.tx_state = 0;
+        }
+        assert!(o.overs > 0, "seed {seed}: {:?}, {:?}", o.app.screen(), o.app.slot(o.app.active()));
+    }
+    assert!(packets > 20, "{packets} packets");
+    assert!(["Home", "Dtmf", "Text", "Edit", "Scan"].iter().all(|p| pages.contains(*p)), "{pages:?}");
 }
 
 /// Power cut in the middle of any erase or program, again and again on the same flash: everything but the channel being

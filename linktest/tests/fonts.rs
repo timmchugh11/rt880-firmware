@@ -45,7 +45,7 @@ fn chip() -> MutexGuard<'static, Chip> {
 }
 
 fn may(a: u32) -> bool {
-    (0x0D_8000..0x0E_A000).contains(&a) || (0x0F_0000..0x0F_C000).contains(&a)
+    (0x0D_2000..0x0D_5000).contains(&a) || (0x0D_8000..0x0E_A000).contains(&a) || (0x0F_0000..0x0F_C000).contains(&a)
 }
 
 struct Spi;
@@ -383,9 +383,9 @@ fn a_row_of_digits_fits_ferrites_window() {
         assert!(f.rle);
         for g in f.glyphs {
             let (mut pos, mut row) = (g.off as usize, [0u8; 64]);
-            for _ in 0..g.h {
+            for _ in 0..g.h() {
                 let from = pos;
-                rle_row(f.bits, &mut pos, g.w as usize, &mut row);
+                rle_row(f.bits, &mut pos, g.w() as usize, &mut row);
                 assert!(pos - from <= Win::ROW_MAX, "a row of {} bytes", pos - from);
             }
         }
@@ -444,7 +444,7 @@ fn console_writes_it_over_an_older_part() {
     r.names_on_home();
     assert!(!r.good(), "so Console doesn't stop at \"there already\", and its page offers to write them");
     let before = outside();
-    for w in ferrite_console_core::rt880boot::font_writes(&good_part(), AREA, ROOM).expect("a place for them") {
+    for w in ferrite_console_core::rt880boot::font_writes(&good_part(), AREA, ROOM, true).expect("a place for them") {
         assert_eq!(r.ask(msg::DATA_WRITE, &w).0, 0);
     }
     assert!(r.good());
@@ -506,8 +506,11 @@ fn an_install_cut_short_leaves_plain_fonts() {
 #[test]
 fn no_screen_uses_ferrites_own_digits() {
     let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../app/src");
+    let files = |d: &std::path::Path| std::fs::read_dir(d).unwrap().map(|f| f.unwrap().path()).collect::<Vec<_>>();
     let mut seen = 0;
-    for f in std::fs::read_dir(dir).unwrap().map(|f| f.unwrap().path()).filter(|p| !p.ends_with("digits.rs")) {
+    let files = |d: &std::path::Path| files(&d).into_iter().flat_map(|p| if p.is_dir() { files(&p) } else { vec![p] }).collect::<Vec<_>>();
+    let all = files(&dir).into_iter().flat_map(|p| if p.is_dir() { files(&p) } else { vec![p] });
+    for f in all.filter(|p| !p.ends_with("digits.rs")) {
         let t = std::fs::read_to_string(&f).unwrap();
         for u in t.split(';').filter(|u| u.trim_start().starts_with("use ferrite_ui") || u.contains("ferrite_ui::assets::DIG")) {
             assert!(!["DIG_46", "DIG_28", "DIG_26"].iter().any(|d| u.contains(d)), "{}: {}", f.display(), u.trim());
@@ -636,7 +639,7 @@ fn every_other_address_is_refused() {
     let (refused, bad) = (Status::Refused as u8, Status::BadArg as u8);
     for a in [
         0, 0x1000, 0x2000, // the calibration, both copies; stock's settings
-        0x05_0000, 0x0C_6000, 0x0D_6000, 0x0D_7000, // nicFW's, free, stock's
+        0x05_0000, 0x0C_5000, 0x0D_2000, 0x0D_6000, 0x0D_7000, // nicFW's, free, stock's
         0x0D_8000, 0x0E_9000, 0x0F_0000, 0x0F_2000, 0x0F_3000, // the store, the logs, the sector before the area
         0x0F_C000, 0x10_0000, 0x12_6000, 0x28_0000, 0x3F_F000, // the sector after it, stock's, the patch, Ferrite's own place
         0x40_0000, 0x4F_4000, 0x10F_4000, 0x80F_4000, // the area again for a chip that takes only 22 or 24 bits

@@ -255,6 +255,7 @@ fn next_setting(app: &mut App, bars: bool) {
     app.note_buf(if bars { "Bars" } else { "Step" }, b.as_bytes());
 }
 
+#[inline(never)]
 pub(crate) fn key(app: &mut App, ev: Ev) {
     let s = app.scope;
     let (n, step, centre) = (bars_n(app), step_of(app), app.scope_centre);
@@ -354,6 +355,7 @@ pub(crate) fn ptt(app: &mut App) -> bool {
 
 /// The trigger (SCOPE-10): three sweeps in a row with the strongest over the line listen to it (until its
 /// squelch closes) or log it.
+#[inline(never)]
 pub(crate) fn tick(app: &mut App) {
     let l = app.live.scope;
     let n = bars_n(app);
@@ -491,6 +493,7 @@ pub(crate) fn graph(app: &App, lcd: &mut AnyPanel<'_>, g: &Graph) {
 }
 
 /// Ferrite's drawing (ui/rt950/scope.rs render).
+#[inline(never)]
 pub(crate) fn draw(app: &App, lcd: &mut AnyPanel<'_>, d: Draw) {
     if d == Draw::Full {
         all_dirty(app);

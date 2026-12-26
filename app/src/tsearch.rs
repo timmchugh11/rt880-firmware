@@ -19,6 +19,40 @@ use ufmt::uwrite;
 
 const HITS: usize = 4;
 
+/// The sub-tone detectors' set-up for the search, on the radio side.
+///
+/// Ferrite's since 0.9.19 (TSRCH-3, its issue 812) is used first: CTCSS mode and a wide lock threshold, measured there on a
+/// BK4829 from 67 to 250 Hz. The one before it, of the BK4819's drivers, was proven on this radio, but from 203.5 Hz up it
+/// finds nothing or half the tone: it has its turn when a carrier has been there [`TURN_MS`] and the first found nothing.
+#[derive(Clone, Copy, PartialEq, Eq, Default)]
+pub struct Detect {
+    old: bool,
+    /// Since when a carrier has been there.
+    from: u32,
+}
+
+const TURN_MS: u32 = 2_000;
+
+impl Detect {
+    pub const NEW: Detect = Detect { old: false, from: 0 };
+
+    /// A reading's time; whether the detectors are to be set up anew.
+    pub fn step(&mut self, now: u32, carrier: bool, found: bool) -> bool {
+        if !carrier {
+            self.from = now;
+        }
+        let was = self.old;
+        self.old = carrier && (was || !found && now.wrapping_sub(self.from) >= TURN_MS);
+        self.old != was
+    }
+
+    /// REG_51, REG_52 (when to lock and let go) and REG_07 (the DCS bit rate, 134.4 Hz).
+    pub const fn regs(self) -> [(u8, u16); 3] {
+        let (mode, lock) = if self.old { (0x0300, 0x0292) } else { (1 << 12 | 51, 1 << 12 | 18 << 6 | 26) };
+        [(0x51, mode), (0x52, lock), (0x07, 0x0AD7)]
+    }
+}
+
 #[derive(Clone, Copy)]
 pub(crate) struct Hit {
     pub tone: u16,
@@ -61,6 +95,7 @@ pub(crate) fn searching(app: &App) -> bool {
 }
 
 /// The radio side's newest finding into the hits (a new tone first; the same one renewed).
+#[inline(never)]
 pub(crate) fn tick(app: &mut App) {
     let t = app.live.tone_found;
     if t == 0 || app.tsearch.ask_tx {
@@ -100,6 +135,7 @@ fn applied(app: &mut App, what: &str) {
     app.note(what, if ch { "loaded, not saved" } else { "" });
 }
 
+#[inline(never)]
 pub(crate) fn key(app: &mut App, ev: Ev) {
     let t = found(app);
     let ask = app.tsearch.ask_tx;
@@ -158,6 +194,7 @@ fn or_none(t: u16) -> Buf<8> {
 }
 
 /// Ferrite's drawing (ui/rt950/probe.rs render_tone_search).
+#[inline(never)]
 pub(crate) fn draw(app: &App, lcd: &mut AnyPanel<'_>, d: Draw) {
     let a = app.active;
     let sl = app.slots[a as usize];
@@ -176,7 +213,7 @@ pub(crate) fn draw(app: &App, lcd: &mut AnyPanel<'_>, d: Draw) {
     let st = w::s_text(rssi);
     canvas::banded(lcd, 8, y + 4, W - 16, 22, SURFACE, |b| {
         w::badge(b, 14, y + 8, a, true, SURFACE);
-        w::field(b, 34, W - 100, y + 7, y + 24, y + 20, w::fit(head.as_bytes(), &BODY, W - 100), &w::st(&BODY, SUB, SURFACE, Align::Left));
+        w::field(b, 34, W - 100, y + 7, y + 24, y + 20, w::fit_name(head.as_bytes(), &BODY, W - 100), &w::st(&BODY, SUB, SURFACE, Align::Left));
         w::field(b, W - 66, 52, y + 7, y + 24, y + 20, st.as_bytes(), &w::st(&BODY_B, if open { GREEN } else { DIM }, SURFACE, Align::Right));
     });
     // the result, or "Searching" and the time (TSRCH-2)

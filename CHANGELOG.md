@@ -1,5 +1,24 @@
 # Changelog
 
+## v0.96 (public beta, 2026-12-26)
+
+v0.89 to v0.91 and v0.93 to v0.95 weren't published.
+
+**Much of this has only been opened on the radio, and tested on a PC:** [VALIDATION.md](docs/VALIDATION.md) says what was tried. It still receives only, unless built with `--transmit`.
+
+- **To install it, use this version's tools or RT880 Console 0.4.0:** older ones refuse the file. Nearly every screen's code is now on the flash memory and copied into RAM when it is opened, so an install
+  writes that too, and takes longer. Channels and settings stay. If the radio already has some data in that place, the installer says so, and asks before it replaces it ([RECOVERY.md](docs/RECOVERY.md)).
+- **Pagers, Morse IDs, ACARS** ([DECODERS.md](docs/DECODERS.md)): MENU 0 4 2, 0 4 6, 0 3 8. Pager mode uses more battery than the rest: the processor can't rest while pages are listened for.
+- **APRS** ([APRS.md](docs/APRS.md)): conversations, contacts, distances from a fixed position, 48 stations kept over a power-off, the list of everything heard, KISS for the PC's programs. With `--transmit` also beacons, answers to
+  questions, quick messages, an automatic reply and a fill-in digipeater, all off until switched on.
+- **Receiving** ([RECEIVE.md](docs/RECEIVE.md)): scans of a range with 16 presets, a scan's hits, the Local zone, bands and recent channels as lists, HF mode, fox hunt, stations saved on FM broadcast.
+- **Satellites** ([SAT.md](docs/SAT.md)): passes, Doppler, pointing, an alarm. Receiving only.
+- **Sounds, LEDs, key light, Low Power Mode, auto power off, the PIN, the clock by hand** ([SYSTEM.md](docs/SYSTEM.md)).
+- **RT880 Console** reads and writes all of it, and is told what happens as it happens.
+- **Built and switched off in every build:** the crossband repeater ([CROSSBAND.md](docs/CROSSBAND.md)) and the satellites' uplinks. **Built and never tried:** the RT-880G's GPS ([GPS.md](docs/GPS.md)).
+- **An image cut short never transmits** and says "Install again".
+- Built from a newer Ferrite: its main branch, 312 commits after v0.9.18.
+
 ## v0.92 (public beta, 2026-12-25)
 
 **Install this one over any earlier version.** v0.89 to v0.91 weren't published.

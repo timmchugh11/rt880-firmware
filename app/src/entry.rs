@@ -27,9 +27,18 @@ pub(crate) enum For {
     Split,
     /// The band scope's centre (SCOPE-3).
     Scope,
+    /// A range preset's edge (MENU-31): its end (true) or its start.
+    Edge(u8, bool),
     /// The active slot's offset (hold 8, VFO-26): an amount, below its receive frequency (true) or above.
     Offset(bool),
+    /// Pager mode's frequency, and the capcode its filter leaves (0 4 2 3, 0 4 2 4).
+    Pager,
+    Capcode,
 }
+
+/// The pager channels that can be typed (Ferrite's).
+pub(crate) const PAGER: core::ops::RangeInclusive<Freq10> = 13_600_000..=52_000_000;
+const PAGER_TEXT: &str = "136 to 520 MHz";
 
 /// The offsets that can be typed (Ferrite's): 10 kHz to 100 MHz.
 const OFFSETS: core::ops::RangeInclusive<Freq10> = 1_000..=10_000_000;
@@ -58,8 +67,14 @@ pub(crate) fn open(app: &mut App, what: For, first: Option<u8>) {
 /// 1 2 9 6 \*.
 fn star(app: &mut App) {
     if app.entry_for == For::Number {
+        if app.chan_only() {
+            return;
+        }
         app.entry_for = For::Vfo;
         app.full = true;
+    }
+    if app.entry_for == For::Capcode {
+        return;
     }
     let s = app.entry.as_bytes();
     if !s.is_empty() && !s.contains(&b'.') {
@@ -77,18 +92,22 @@ pub(crate) fn type_digit(app: &mut App, d: u8) {
             app.entry.push(&[b'0' + d]);
             return;
         }
+        if app.chan_only() {
+            return;
+        }
         // more digits than any channel's number has: a frequency, its point after the third
         t.copy_from_slice(app.entry.as_bytes());
         app.entry_for = For::Vfo;
         app.entry.set(&[t[0], t[1], t[2], b'.', t[3]]);
         app.full = true;
     }
-    if app.entry.len() >= 10 {
+    let cap = app.entry_for == For::Capcode;
+    if app.entry.len() >= if cap { 7 } else { 10 } {
         return;
     }
     app.entry.push(&[b'0' + d]);
     let s = app.entry.as_bytes();
-    let point = !s.contains(&b'.') && s.len() == 3;
+    let point = !cap && !s.contains(&b'.') && s.len() == 3;
     if point {
         app.entry.push(b".");
     }
@@ -121,6 +140,7 @@ pub(crate) fn parse(s: &[u8]) -> Option<Freq10> {
     Some(int.saturating_mul(100_000).saturating_add(frac))
 }
 
+#[inline(never)]
 pub(crate) fn key(app: &mut App, ev: Ev) {
     match ev {
         Ev::Short(Key::Digit(d)) => {
@@ -191,7 +211,26 @@ fn go(app: &mut App) {
     if app.entry_for == For::Number {
         return go_number(app);
     }
+    if app.entry_for == For::Capcode {
+        // 21 bits; with nothing typed, every one
+        let n = app.entry.as_bytes().iter().fold(0u32, |n, c| n * 10 + (c - b'0') as u32);
+        if n >= 1 << 21 {
+            return app.note("Capcode", "0 to 2097151");
+        }
+        (app.set.pocsag_cap, app.dirty) = (n, true);
+        return app.back();
+    }
     let f = typed(app);
+    if let (For::Pager, Some(f)) = (app.entry_for, f) {
+        if !PAGER.contains(&f) {
+            return app.note("Out of range", PAGER_TEXT);
+        }
+        (app.set.pocsag_freq, app.dirty) = (f - f % 125, true);
+        return app.back();
+    }
+    if let (For::Edge(i, end), Some(f)) = (app.entry_for, f) {
+        return if crate::ranges::set_edge(app, i, end, f) { app.back() } else { app.note("Out of range", "30-1300 MHz, end after start") };
+    }
     let shift = match (app.entry_for, f) {
         (For::Offset(_), Some(f)) if !OFFSETS.contains(&f) => return app.note("Offset", "10 kHz to 100 MHz"),
         (For::Offset(down), Some(f)) => Some((if down { -(f as i32) } else { f as i32 }, false)),
@@ -215,7 +254,8 @@ fn go(app: &mut App) {
                 For::Channel => crate::chedit::set_freq(app, f),
                 For::Repeater => crate::save::set_freq(app, f),
                 For::Scope => crate::scope::recentre(app, f),
-                For::Vfo | For::Number | For::Offset(_) | For::Split => {
+                For::Edge(..) => {}
+                For::Vfo | For::Number | For::Offset(_) | For::Split | For::Pager | For::Capcode => {
                     crate::chans::to_vfo(app, a, f);
                     let mode = app.slots[a as usize].mode;
                     app.push(Cmd::Tune { slot: a, f, mode });
@@ -227,21 +267,37 @@ fn go(app: &mut App) {
     }
 }
 
+/// One of its rows.
+#[inline(never)]
+fn line(lcd: &mut AnyPanel<'_>, y: i32, k: &[u8], v: &[u8]) {
+    w::kv(lcd, y, 22, &w::KV_STATUS, k, v, TEXT, false, w::Cue::default());
+}
+
+#[inline(never)]
 pub(crate) fn draw(app: &App, lcd: &mut AnyPanel<'_>, d: Draw) {
     if d == Draw::Live {
         return;
     }
     let a = app.active;
     let number = app.entry_for == For::Number;
-    let offset = matches!(app.entry_for, For::Offset(_));
     let split = app.entry_for == For::Split;
+    let pager = matches!(app.entry_for, For::Pager | For::Capcode);
     if d == Draw::Full {
+        // what is typed, and its help
+        let (what, t): (&[u8], _) = match app.entry_for {
+            For::Number => (b"Channel number", 0),
+            For::Offset(_) => (b"Offset, MHz", 1),
+            For::Split => (b"Split: TX frequency, MHz", 2),
+            For::Edge(_, true) => (b"Range end, MHz", 3),
+            For::Edge(_, false) => (b"Range start, MHz", 3),
+            For::Capcode => (b"Capcode filter", 4),
+            _ => (b"Frequency, MHz", 3),
+        };
         canvas::banded(lcd, 0, HEAD_Y, W, 22, BG, |b| {
-            w::badge(b, 8, HEAD_Y + 4, a, true, BG);
-            b.text4(28, HEAD_Y + 15, if number { b"Channel number" } else if offset { b"Offset, MHz" } else if split { b"Split: TX frequency, MHz" } else { b"Frequency, MHz" }, &BODY, TEXT, BG);
+            w::badge(b, 8, HEAD_Y + 4, if pager { crate::msgs::C as u8 } else { a }, true, BG);
+            b.text4(28, HEAD_Y + 15, what, &BODY, TEXT, BG);
         });
-        let t = helptext::words::ENTRY[if number { 0 } else if offset { 1 } else if split { 2 } else { 3 }];
-        w::wrap(lcd, 8, 224, 222, 296, 236, 15, helptext::read(t, &mut [0; helptext::MAX]), &BODY, SUB, BG);
+        w::wrap(lcd, 8, 224, 222, 296, 236, 15, helptext::read(helptext::words::ENTRY[t], &mut [0; helptext::MAX]), &BODY, SUB, BG);
     }
     let e = app.entry;
     canvas::banded(lcd, 0, 44, W, 64, BG, |b| {
@@ -259,9 +315,13 @@ pub(crate) fn draw(app: &App, lcd: &mut AnyPanel<'_>, d: Draw) {
         let zone = c.map(|c| if c.zone < app.store.zones() { crate::chans::zone_name(app, c.zone) } else { Buf::from(b"None" as &[u8]) });
         let f = c.map(|c| w::freq3(c.rx));
         for (y, k, v) in [(112, "Name", name), (134, "Zone", zone.as_ref().map_or(b"-" as &[u8], |z| z.as_bytes())), (156, "Frequency", f.as_ref().map_or(b"-" as &[u8], |f| f.as_bytes()))] {
-            w::kv(lcd, y, 22, &w::KV_STATUS, k.as_bytes(), v, TEXT, false, w::Cue::default());
+            line(lcd, y, k.as_bytes(), v);
         }
         return;
+    }
+    if pager {
+        let now = crate::menu::row_value(app, &crate::menu::G42.get()[if app.entry_for == For::Pager { 2 } else { 3 }]);
+        return line(lcd, 112, b"Now", now.as_bytes());
     }
     let f = parse(e.as_bytes());
     if let For::Offset(down) = app.entry_for {
@@ -271,7 +331,7 @@ pub(crate) fn draw(app: &App, lcd: &mut AnyPanel<'_>, d: Draw) {
         let tx = f.filter(|f| OFFSETS.contains(f)).map(|f| w::freq3(if down { sl.f.saturating_sub(f) } else { sl.f + f }));
         let tx = tx.as_ref().map_or(b"-" as &[u8], |t| t.as_bytes());
         for (y, k, v) in [(112, "Now", if now.is_empty() { b"Off" } else { now.as_bytes() }), (134, "Shift", if down { b"-" } else { b"+" }), (156, "TX", tx)] {
-            w::kv(lcd, y, 22, &w::KV_STATUS, k.as_bytes(), v, TEXT, false, w::Cue::default());
+            line(lcd, y, k.as_bytes(), v);
         }
         return;
     }
@@ -279,15 +339,15 @@ pub(crate) fn draw(app: &App, lcd: &mut AnyPanel<'_>, d: Draw) {
         Some(f) => band(f),
         None => "-",
     };
-    w::kv(lcd, 112, 22, &w::KV_STATUS, b"Band", band_t.as_bytes(), TEXT, false, w::Cue::default());
+    line(lcd, 112, b"Band", band_t.as_bytes());
     let (k, v): (&[u8], _) = if split {
-        (b"Now", crate::menu::row_value(app, &crate::menu::QUICK[4])) // MENU 5's
+        (b"Now", crate::menu::row_value(app, &crate::menu::QUICK.get()[4])) // MENU 5's
     } else {
         let step = crate::menu::here(app, Item::Step);
         (b"Step", value_text(step, app.get(step)))
     };
-    w::kv(lcd, 134, 22, &w::KV_STATUS, k, v.as_bytes(), TEXT, false, w::Cue::default());
-    w::kv(lcd, 156, 22, &w::KV_STATUS, b"This slot", range_text(a).as_bytes(), TEXT, false, w::Cue::default());
+    line(lcd, 134, k, v.as_bytes());
+    line(lcd, 156, b"This slot", range_text(a).as_bytes());
     let bad = matches!(f, Some(x) if !in_range(a, x));
     canvas::banded(lcd, 0, 184, W, 22, BG, |b| {
         if bad {

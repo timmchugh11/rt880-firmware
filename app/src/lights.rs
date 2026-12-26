@@ -4,6 +4,7 @@
 //!   acts at once, and so does a key from Console.
 //! - Dim on (0 7 4 6): dimmed instead, dark after its longer time (0 7 4 7) if one is set.
 //! - A transmission holds a lit screen, or darkens it with On transmit off (0 7 4 3, DISP-26).
+//! - The LEDs (0 7 6) and the key light (0 7 4 5): the radio side drives the pins from [`App::lamps`].
 //! - KEY-20: the keys lock after 0 9 1 1's time with no key. MENU-28: an idle menu goes home after 0 7 9's.
 use crate::keys::{Ev, Key};
 use crate::{App, Screen};
@@ -20,7 +21,7 @@ pub(crate) enum Lit {
 #[derive(Clone, Copy)]
 pub(crate) struct Lights {
     /// The last of what keeps the screen lit, and the last key.
-    seen: u32,
+    pub(crate) seen: u32,
     pub input: u32,
     pub lit: Lit,
     tx_dark: bool,
@@ -86,13 +87,55 @@ impl App {
             return 0;
         }
         let d = BRIGHTNESS[self.set.brightness.clamp(1, 10) as usize - 1];
-        if self.lights.lit == Lit::Dim { d.min(DIM_DUTY) } else { d }
+        d.min(if self.lights.lit == Lit::Dim { DIM_DUTY } else if self.low_power() { LOW_DUTY } else { 1000 })
+    }
+}
+
+/// The LEDs' flash and how often (Ferrite's lights.rs): a heartbeat, or something unread's red, green, red.
+const FLASH_MS: u32 = 120;
+/// The screen's light at most in Low Power Mode (PWR-24.5).
+const LOW_DUTY: u16 = 250;
+const BEAT_MS: u32 = 5000;
+const UNREAD_MS: u32 = 2000;
+/// "On key press": the keys stay lit this long after one.
+const KEY_LIGHT_MS: u32 = 5000;
+
+impl App {
+    /// The lights now but the screen's: bit 0 the green LED, bit 1 the red one (0 7 6): red while keyed, green while a slot
+    /// receives; with the heartbeat, while the screen is dark or dimmed, a flash in the battery's colour (green above 80 %,
+    /// both, red low) every 5 s, or red, green and red every 2 s while a message is unread. Bit 2 the key light (0 7 4 5,
+    /// DISP-22): never while keyed, a dimmed screen as a dark one.
+    #[inline(never)]
+    pub fn lamps(&self, open: bool, keyed: bool) -> u8 {
+        // (as the menu has them: a damaged value is the default)
+        let (mode, l) = (self.get(crate::Item::Leds), &self.live);
+        if keyed {
+            return if mode != 0 { 2 } else { 0 };
+        }
+        let lit = self.lights.lit == Lit::On && !self.lights.tx_dark;
+        let keys = match self.get(crate::Item::KeyLight) {
+            _ if self.low_power() => false,
+            0 => false,
+            1 => lit,
+            2 => lit && self.now.wrapping_sub(self.lights.input) < KEY_LIGHT_MS,
+            _ => true,
+        };
+        (keys as u8) << 2
+            | match mode {
+                0 => 0,
+                _ if open => 1,
+                1 => 0,
+                _ if lit => 0,
+                _ if self.msgs.unread > 0 => 0x20102 >> (4 * (self.now % UNREAD_MS / FLASH_MS)).min(28) & 3,
+                _ if self.now % BEAT_MS >= FLASH_MS => 0,
+                _ => [1, 3, 2][ferrite_core::battery::tier(if l.battery_settling { 100 } else { l.battery_pct }, l.battery_low || l.battery_cutoff) as usize % 3],
+            } as u8
     }
 }
 
 /// A menu, a list or an editor whose value is already in use: nothing typed is lost by leaving it.
 fn times_out(s: Screen) -> bool {
-    matches!(s, Screen::Quick | Screen::More | Screen::Group(_) | Screen::Edit(_) | Screen::Zones | Screen::Channels(_) | Screen::Zone(_) | Screen::Confirm | Screen::Help)
+    matches!(s, Screen::Quick | Screen::More | Screen::Group(_) | Screen::Edit(_) | Screen::Zones | Screen::Channels(_) | Screen::Zone(_) | Screen::Confirm | Screen::Help | Screen::PosEntry | Screen::Smart | Screen::Ranges | Screen::Range(_) | Screen::Skips | Screen::HfRecent)
 }
 
 pub(crate) fn tick(app: &mut App) {
@@ -125,5 +168,9 @@ pub(crate) fn tick(app: &mut App) {
     }
     if menu != 0 && still >= menu && times_out(app.cur().s) {
         app.home();
+        // HF-4: HF mode stays on
+        if app.hf.on {
+            app.go(Screen::Hf);
+        }
     }
 }

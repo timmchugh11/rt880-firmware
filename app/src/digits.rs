@@ -69,15 +69,40 @@ pub fn body() -> impl Iterator<Item = u8> {
 // ---- DIG_26 packed: Ferrite's is two pixels a byte, and from the part it draws run-length rows alone (font4.rs) ----
 
 const N: usize = a::DIG_26.glyphs.len();
+/// Ferrite's glyph record as it is in memory: three u16, where its pixels start, its size and x, its advance and y. Its
+/// fields are Ferrite's own, and what reads them isn't for constants; so each is found with a record made for it.
+const fn raw(g: &Glyph4) -> [u16; 3] {
+    // SAFETY: six bytes of three u16, whatever their order (transmute_copy's own check: no bigger than the record)
+    unsafe { core::mem::transmute_copy(g) }
+}
+const fn field(g: Glyph4) -> usize {
+    let (r, mut k) = (raw(&g), 0);
+    while r[k] == 0 {
+        k += 1;
+    }
+    k
+}
+const OFF: usize = field(Glyph4::new(1, 0, 0, 0, 0, 0));
+const SIZE: usize = field(Glyph4::new(0, 1, 0, 0, 0, 0));
+/// Its width and height.
+const fn size(g: &Glyph4) -> (usize, usize) {
+    let s = raw(g)[SIZE] as usize;
+    (s & 63, s >> 6 & 63)
+}
+const _: () = {
+    let g = Glyph4::new(12_345, 41, 52, -3, 5, 6);
+    assert!(size_of::<Glyph4>() == 6 && raw(&g)[OFF] == 12_345 && size(&g).0 == 41 && size(&g).1 == 52);
+};
 /// The packed bytes (the rest of the array unused), how many, and where each glyph's start.
 const PACK: ([u8; a::DIG_26.bits.len()], usize, [u16; N]) = {
     let (mut out, mut n, mut at, mut k) = ([0; a::DIG_26.bits.len()], 0, [0; N], 0);
     while k < N {
         let g = &a::DIG_26.glyphs[k];
+        let (w, h) = size(g);
         at[k] = n as u16;
         let mut y = 0;
-        while y < g.h as usize {
-            n = pack_row(g.off as usize * 2 + y * g.w as usize, g.w as usize, &mut out, n);
+        while y < h {
+            n = pack_row(g.off as usize * 2 + y * w, w, &mut out, n);
             y += 1;
         }
         k += 1;
@@ -93,10 +118,12 @@ static PACKED: [u8; PACK.1] = {
     b
 };
 static PACKED_GLYPHS: [Glyph4; N] = {
-    let (mut t, mut k) = ([const { Glyph4 { off: 0, w: 0, h: 0, x: 0, y: 0, adv: 0 } }; N], 0);
+    let (mut t, mut k) = ([const { Glyph4::new(0, 0, 0, 0, 0, 0) }; N], 0);
     while k < N {
-        let g = &a::DIG_26.glyphs[k];
-        t[k] = Glyph4 { off: PACK.2[k], w: g.w, h: g.h, x: g.x, y: g.y, adv: g.adv };
+        let mut g = raw(&a::DIG_26.glyphs[k]);
+        g[OFF] = PACK.2[k];
+        // SAFETY: a record of Ferrite's with another place in it ([`raw`]); any three u16 are one
+        t[k] = unsafe { core::mem::transmute::<[u16; 3], Glyph4>(g) };
         k += 1;
     }
     t

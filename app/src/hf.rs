@@ -18,8 +18,8 @@ pub fn is_ssb(mode: u8) -> bool {
 }
 
 /// Ferrite's HF bands (screens/hf.rs, whose table is its own): kHz from, to and where the band key lands, and whether
-/// amateur (CB with them); their names in `BAND_NAMES`. Its 6 m is BK-A's.
-const BANDS: [(u16, u16, u16, bool); 18] = [
+/// amateur (CB with them); their names in `BAND_NAMES`. The last, 6 m, is BK-A's: HF mode's only.
+const BANDS: [(u16, u16, u16, bool); BANDS_N] = [
     (153, 279, 198, false),
     (530, 1710, 909, false),
     (1800, 2000, 1840, true),
@@ -38,16 +38,36 @@ const BANDS: [(u16, u16, u16, bool); 18] = [
     (24890, 24990, 24915, true),
     (26965, 27405, 27185, true),
     (28000, 29700, 29600, true),
+    (50000, 54000, 50125, true),
 ];
-const BAND_NAMES: &str = "LW\0MW\x00160 m\x0080 m\x0049 m\x0040 m\x0041 m\x0031 m\x0030 m\x0025 m\x0020 m\x0019 m\x0017 m\x0015 m\x0013 m\x0012 m\0CB\x0010 m\0";
+pub(crate) const BANDS_N: usize = 19;
+const BAND_NAMES: &str = "LW\0MW\x00160 m\x0080 m\x0049 m\x0040 m\x0041 m\x0031 m\x0030 m\x0025 m\x0020 m\x0019 m\x0017 m\x0015 m\x0013 m\x0012 m\0CB\x0010 m\x006 m\0";
 
-fn band(f: Freq10) -> Option<usize> {
+pub(crate) fn band(f: Freq10) -> Option<usize> {
     BANDS.iter().position(|b| (b.0 as Freq10 * 100..=b.1 as Freq10 * 100).contains(&f))
+}
+
+pub(crate) fn band_named(b: usize) -> &'static str {
+    ferrite_core::strtab::nth(BAND_NAMES, b).unwrap_or("")
+}
+
+/// Its edges and start (10 Hz), and whether it is an amateur one.
+pub(crate) fn band_edges(b: usize) -> (Freq10, Freq10, Freq10, bool) {
+    let (lo, hi, at, ham) = BANDS[b % BANDS_N];
+    (lo as Freq10 * 100, hi as Freq10 * 100, at as Freq10 * 100, ham)
 }
 
 /// The band's name below 30 MHz ("40 m"), else "HF".
 pub(crate) fn band_name(f: Freq10) -> &'static str {
-    band(f).and_then(|b| ferrite_core::strtab::nth(BAND_NAMES, b)).unwrap_or("HF")
+    band(f).map_or("HF", band_named)
+}
+
+/// The next of the first `n` bands, amateur or broadcast, up or down from `f`, round the ends (HF-32).
+pub(crate) fn next(f: Freq10, ham: bool, n: usize, up: bool) -> usize {
+    let mut list = (0..n).filter(|&b| BANDS[b].3 == ham);
+    let past = |&b: &usize| if up { BANDS[b].0 as Freq10 * 100 > f } else { (BANDS[b].1 as Freq10) * 100 < f };
+    let (first, last) = (list.clone().next(), list.clone().next_back());
+    if up { list.find(past).or(first) } else { list.rfind(past).or(last) }.unwrap_or(0)
 }
 
 /// The next band up or down from `f` in `mode`, round the ends (HF-32), and the mode there: from USB, LSB or CW, or AM
@@ -55,11 +75,7 @@ pub(crate) fn band_name(f: Freq10) -> &'static str {
 /// patch); else the broadcast ones, in AM.
 pub(crate) fn next_band(f: Freq10, mode: u8, up: bool, patch: bool) -> (Freq10, u8) {
     let ham = is_ssb(mode) || band(f).is_some_and(|b| BANDS[b].3);
-    let mut list = BANDS.iter().filter(|b| b.3 == ham);
-    let past = |b: &&(u16, u16, u16, bool)| if up { b.0 as Freq10 * 100 > f } else { (b.1 as Freq10) * 100 < f };
-    let (first, last) = (list.clone().next(), list.clone().next_back());
-    let b = if up { list.find(past).or(first) } else { list.rfind(past).or(last) };
-    let to = b.map_or(f, |b| b.2 as Freq10 * 100);
+    let to = band_edges(next(f, ham, BANDS_N - 1, up)).2;
     let mode = match mode {
         _ if !ham || !patch => 2,
         5 => 5,
@@ -78,10 +94,13 @@ pub struct Hf {
     bfo: i16,
     /// The patch's bytes sent so far; 0 when it isn't being loaded.
     sent: u16,
+    /// HF mode's filter and AGC (HF-14; `App::hf_opts`), None for a mode's own; and what the chip has.
+    pub want: Option<(u8, u8)>,
+    has: (u8, u8),
 }
 
 impl Hf {
-    pub const NEW: Hf = Hf { id: NO_MODE, at: None, bfo: 0, sent: 0 };
+    pub const NEW: Hf = Hf { id: NO_MODE, at: None, bfo: 0, sent: 0, want: None, has: (0, 0) };
 
     /// The next piece of the SSB patch, as `read` has it from the SPI flash, to a chip powered up for it. Once whole:
     /// whether the chip has it, its patch ID (GET_REV) being the last record's last two bytes, as stock checks.
@@ -107,23 +126,34 @@ impl Hf {
         (self.sent as usize * 10 / LEN) as u8 * 10
     }
 
+    /// The filter (its place in Ferrite's lists) and the AGC for mode `id`: the sidebands' 3 kHz audio filter, CW's 0.5 kHz,
+    /// AM's 6 kHz one, narrow AM's 3 kHz, automatic, unless HF mode has others.
+    fn opts(&self, id: u8) -> (u8, u8) {
+        self.want.unwrap_or((match id { 5 => 3, 7 => 2, _ => 0 }, 0))
+    }
+
+    /// The chip isn't set for mode `id` as it should be.
+    pub fn stale(&self, id: u8) -> bool {
+        self.id != id || self.has != self.opts(id)
+    }
+
     /// To `f` in mode `id`: its settings where the mode is new, then the tune. True when that has to be waited for (the
     /// driver polls it, then [`Hf::landed`]); an SSB step on the same grid point only moves the BFO.
     pub fn go<B: I2c>(&mut self, chip: &mut Si4732<B>, f: Freq10, id: u8, d: &mut impl Delay) -> Result<bool, Error> {
         let (khz, usb, bfo) = if is_ssb(id) { ssb::tune(f, id == 3, id == 5) } else { ((f / 100) as u16, true, 0) };
-        if self.id != id {
+        if self.stale(id) {
+            let (bw, agc) = self.opts(id);
             if is_ssb(id) {
-                // the 3 kHz audio filter, CW 0.5 kHz: Ferrite's to start with
-                let audio_bw = ssb::audio_bw(if id == 5 { 3 } else { 0 });
+                let audio_bw = ssb::audio_bw(bw);
                 chip.ssb(SsbConfig { audio_bw, sideband_cutoff: 1, avc_divider: 0, avc: true, soft_mute_snr: false, afc_off: true }, bfo, d)?;
             } else {
-                // AM through the 6 kHz filter, narrow AM 3 kHz (the chip starts at 2)
-                chip.set_property(prop::AM_CHANNEL_FILTER, if id == 7 { 2 } else { 0 }, d)?;
+                // 6, 4, 3 or 2 kHz, in the chip's own order
+                chip.set_property(prop::AM_CHANNEL_FILTER, bw as u16, d)?;
             }
             chip.set_property(prop::AM_AVC_MAX_GAIN, 0x7800, d)?;
             chip.set_property(prop::AM_SOFT_MUTE_MAX_ATTENUATION, 0, d)?;
-            chip.agc(None, d)?;
-            self.id = id;
+            chip.agc(gain(agc), d)?;
+            (self.id, self.has) = (id, (bw, agc));
         }
         self.bfo = bfo;
         if is_ssb(id) && self.at == Some((khz, usb)) {
@@ -138,9 +168,23 @@ impl Hf {
     /// The tune done: in SSB the gain again, then the BFO.
     pub fn landed<B: I2c>(&mut self, chip: &mut Si4732<B>, d: &mut impl Delay) -> Result<(), Error> {
         if is_ssb(self.id) {
-            chip.agc(None, d)?;
+            chip.agc(gain(self.has.1), d)?;
             chip.bfo(self.bfo, d)?;
         }
         Ok(())
+    }
+}
+
+/// HF-35: the AGC, automatic (0) or a fixed gain from 1, the most, to 10, as the chip has it below 30 MHz.
+fn gain(v: u8) -> Option<u8> {
+    ferrite_core::msg::SiOpts::agc_index(v, 37)
+}
+
+/// HF mode on channel `c`: its frequency and mode (HF-37).
+pub(crate) fn recall(sl: &mut crate::model::Slot, c: &ferrite_app::chan::Channel) {
+    let ssb = is_ssb(sl.mode);
+    (sl.f, sl.mode) = (c.rx, c.cfg.mode);
+    if is_ssb(sl.mode) != ssb {
+        sl.step = sl.first_step();
     }
 }

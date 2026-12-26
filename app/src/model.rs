@@ -2,6 +2,8 @@
 //! asked to do, and the demo channels the store starts with. Every slot is alike: one receiver (BK4819 A) is shared
 //! between them, with the SI4732 for broadcast and HF. A slot holds Ferrite's own values (mode id, tone word, offset in 10 Hz), so a channel
 //! Console writes shows as it is; the editors step through lists of common choices.
+use crate::acfg;
+use ferrite_app::aprs as up;
 use ferrite_ui::text::Buf;
 
 pub const SLOTS: usize = 3;
@@ -30,7 +32,14 @@ pub struct Slot {
     pub step: u8,
     /// On a channel: its number (0-3999, shown from 1).
     pub chan: Option<u16>,
+    /// And that one is walked in Local (0 2 5), not in its own zone. Not stored.
+    pub local: bool,
+    /// Of its record: its own step, by its place in Ferrite's `STEPS` (the low half), and [`APRS_MARK`]. Not stored.
+    pub marks: u8,
 }
+
+/// [`Slot::marks`]: the channel's APRS mark (APRS-22).
+pub const APRS_MARK: u8 = 0x80;
 
 impl Slot {
     /// The frequency PTT transmits on: the split's own, else the receive frequency and shift. The one place it is
@@ -75,6 +84,19 @@ impl Slot {
     /// The step it takes now: the one set, where its receiver has that.
     pub fn step_now(&self) -> u8 {
         if self.steps().contains(&self.step) { self.step } else { self.first_step() }
+    }
+
+    /// VFO-23: off its channel with a copy of it, the channel's own step too, where its receiver has that.
+    pub(crate) fn take_step(&mut self) {
+        let s = STEP_OF[(self.marks & 15) as usize];
+        if self.steps().contains(&s) {
+            self.step = s;
+        }
+    }
+
+    /// That step's place among its receiver's.
+    pub(crate) fn step_place(&self) -> u8 {
+        self.steps().iter().position(|&s| s == self.step_now()).unwrap_or(1) as u8
     }
 
     /// The modes to choose from where it is, as places in `MODES`: Ferrite's rules for HF (HF-10: FM from 18 MHz; USB,
@@ -142,6 +164,34 @@ pub(crate) fn next_offset(o: i32, d: i32) -> i32 {
 /// and FM broadcast, and AM and SSB on the SI4732 (Ferrite's HF-12.4).
 pub const STEPS: [&str; 14] = ["2.5 kHz", "5 kHz", "6.25 kHz", "8.33 kHz", "12.5 kHz", "25 kHz", "100 kHz", "1 kHz", "9 kHz", "10 kHz", "50 kHz", "10 Hz", "100 Hz", "500 Hz"];
 pub const STEP_F: [u32; 14] = [250, 500, 625, 833, 1250, 2500, 10_000, 100, 900, 1_000, 5_000, 1, 10, 50];
+/// Ferrite's steps (a channel's record has the place there) as places in these; 0xFF for one these haven't (50 Hz).
+const STEP_OF: [u8; 16] = {
+    let (mut of, mut i) = ([0xFF; 16], 0);
+    while i < ferrite_app::slot::STEPS.len() {
+        of[i] = place(&STEP_F, ferrite_app::slot::STEPS[i].0);
+        i += 1;
+    }
+    of
+};
+/// And the other way, for a VFO saved as a channel (9 kHz, which Ferrite hasn't, as its 10 kHz).
+pub(crate) const FERRITE_STEP: [u8; STEP_F.len()] = {
+    let (mut of, mut i) = ([0; STEP_F.len()], 0);
+    while i < STEP_F.len() {
+        let (mut k, f) = (0, if STEP_F[i] == 900 { 1_000 } else { STEP_F[i] });
+        while ferrite_app::slot::STEPS[k].0 != f {
+            k += 1;
+        }
+        (of[i], i) = (k as u8, i + 1);
+    }
+    of
+};
+const fn place(l: &[u32], f: u32) -> u8 {
+    let mut k = 0;
+    while k < l.len() && l[k] != f {
+        k += 1;
+    }
+    if k < l.len() { k as u8 } else { 0xFF }
+}
 const STEPS_BK: [u8; 7] = [0, 1, 2, 3, 4, 5, 6];
 /// How many of them there were up to v0.67.
 pub(crate) const STEPS_BEFORE: u8 = 7;
@@ -174,6 +224,8 @@ pub const LIGHT: [&str; 9] = ["Always on", "5 s", "10 s", "15 s", "30 s", "1 min
 pub const DIM_OFF: [&str; 6] = ["Never", "1 min", "5 min", "15 min", "30 min", "1 h"];
 pub const WAKE: [&str; 3] = ["Keys", "Keys, RX", "Keys, RX, TX"];
 pub const MENU_TIME: [&str; 6] = ["Off", "10 s", "20 s", "30 s", "45 s", "1 min"];
+/// Ferrite's (settings.rs UNITS).
+pub const UNITS: [&str; 3] = ["Metric", "Imperial", "Nautical"];
 /// Time-out as Ferrite stores it (its 30 s steps).
 pub const TOT_30S: [u8; 4] = [1, 2, 4, 6];
 pub const TOT: [&str; 4] = ["30 s", "1 min", "2 min", "3 min"];
@@ -182,7 +234,18 @@ pub const DTMF_ID: [&str; 4] = ["Off", "Start", "End", "Both"];
 
 /// A mode's name (Ferrite's list).
 pub fn mode_name(m: u8) -> &'static str {
-    ferrite_app::slot::MODES.get(m as usize).copied().unwrap_or("?")
+    /// Each id's place in `MODES`.
+    static PLACE: [u8; 8] = {
+        let (mut p, mut i) = ([0; 8], 0);
+        while i < 8 {
+            let m = MODE_IDS[i] as usize;
+            assert!(crate::labels::same(MODES[i], ferrite_app::slot::MODES[m]));
+            p[m] = i as u8;
+            i += 1;
+        }
+        p
+    };
+    PLACE.get(m as usize).map_or("?", |&i| crate::labels::choice(Item::Mode, i))
 }
 
 /// "T 88.5", "D 023N", or empty for none.
@@ -312,8 +375,10 @@ pub enum Item {
     FmSleep,
     /// (appended) Ferrite's Layout (0 7 2, HOME-3).
     Layout,
-    /// (appended) The SSID after the callsign in APRS (0 5 5 1, APRS-30); Ferrite keeps it in another record.
+    /// (appended) The SSID after the callsign in APRS (0 5 5 1, APRS-30), and a message's sound (0 7 5 5, APRS-6.1);
+    /// Ferrite keeps them in another record.
     Ssid,
+    MsgSound,
     /// From here on in Ferrite's settings record alone, with no place among the prototype's own values (`ITEMS`; so their
     /// order is free): its Colour (0 7 1 2, DISP-18.2).
     Color,
@@ -342,8 +407,127 @@ pub enum Item {
     BootScreen,
     /// APRS mode (0 5 3, APRS-15): slot C for it.
     AprsMode,
+    /// The GPS receiver (0 6 1), when it is off (0 6 8), and the beep at a waypoint (0 7 5 4), of Ferrite's settings.
+    Gps,
+    GpsRxTx,
+    ArrivalTone,
+    /// The decoders' (0 4 4 Popups, DEC-7; 0 4 6 CW decode, DEC-25).
+    Popups,
+    CwRx,
+    /// Pager mode (0 4 2 2, DEC-20), and Named only (0 4 2 6, DEC-24.2).
+    Pocsag,
+    Named,
+    /// Ferrite's Advanced of the scan (0 1 6): how long # pauses watch (WATCH-6), the scan's direction (SCAN-26), its inputs
+    /// (SCAN-22) and where a stopped one returns (SCAN-6); and the Local zone's range (0 2 5, CHAN-34).
+    PauseTime,
+    ScanDown,
+    ScanTx,
+    ReturnTo,
+    LocalRange,
+    /// How positions, distances and heights are written (0 6 3, 0 6 4; GPS-15.5, GPS-16).
+    CoordFmt,
+    Units,
+    /// APRS's own record (acfg.rs) from here on, but for PosSource and MutePackets, which are Ferrite's settings: MENU 0 5 5
+    /// (APRS-31, APRS-47, APRS-51, APRS-52), 0 5 6 (APRS-10, APRS-27, APRS-50.1), 0 5 9 (APRS-26, APRS-48, APRS-49, APRS-2,
+    /// APRS-57), and the messages' options (APRS-13.6).
+    Symbol,
+    PosSource,
+    Ambiguity,
+    MicE,
+    Beacon,
+    AfterVoice,
+    Telemetry,
+    TextEvery,
+    AprsPath,
+    TxDelay,
+    Deviation,
+    MutePackets,
+    AutoReply,
+    ReplyDelay,
+    Retries,
+    /// The digipeater (0 5 7; APRS-12, APRS-26).
+    Digi,
+    DigiAlias,
+    DigiWait,
+    /// The clock's offset from UTC (0 6 5).
+    Tz,
+    /// The key light (0 7 4 5), and what the LEDs show (0 7 6).
+    KeyLight,
+    Leds,
+    /// The sounds (0 7 5): the beeps' volume, alert tones, a message's volume, talk permit's against the beeps'.
+    BeepVol,
+    AlertTones,
+    MsgVol,
+    PermitVol,
+    /// How strong the sub-tone sent is (0 8 8 1), and the digits sent heard on the speaker (0 8 5 4).
+    ToneLevel,
+    Sidetone,
+    /// When the PIN is asked for (0 9 3 1), and channel-only mode (0 9 3 2).
+    PinMode,
+    ChanOnly,
+    /// Low Power Mode and the battery Auto turns it on below (0 7 7 2, 3), auto power off (0 7 8).
+    Lpm,
+    LpmBelow,
+    AutoOff,
 }
-pub const ITEMS: usize = 39;
+pub const ITEMS: usize = 40;
+/// How many settings there are, those past `ITEMS` too.
+pub(crate) const COUNT: usize = Item::AutoOff as usize + 1;
+
+/// Ferrite's lists for them (settings.rs's KEYPAD_LIGHTS, LED_MODES, TIME_ZONES; permit.rs's volumes).
+pub const KEY_LIGHTS: [&str; 4] = ["Off", "With screen", "On key press", "Always"];
+pub const LEDS: [&str; 3] = ["Off", "RX and TX", "RX, TX, heartbeat"];
+pub const PERMIT_VOLS: [&str; 11] = ["-5", "-4", "-3", "-2", "-1", "+0", "+1", "+2", "+3", "+4", "+5"];
+use ferrite_app::settings::{Settings, TIME_ZONES};
+
+/// Where Ferrite's settings record has a setting kept there as this radio's choices have it (a byte or a bool): the field's
+/// place in it, and in the top bit that it counts from 1. 0: not so (the slots' own, or in other units: `App::to_set`).
+pub(crate) static FIELD: [u16; COUNT] = {
+    use core::mem::offset_of;
+    let mut t = [0; COUNT];
+    macro_rules! at {
+        ($($it:ident $f:ident $($one:literal)?),* $(,)?) => {
+            $(t[Item::$it as usize] = offset_of!(Settings, $f) as u16 $(| $one << 15)?;
+            assert!(offset_of!(Settings, $f) != 0 && offset_of!(Settings, $f) < 1 << 15);)*
+        };
+    }
+    at! {
+        Theme theme, ExtendTx extend_tx, ScopeBars scope_bars, ScopeTrig scope_trig, ScopeWf scope_wf, ScopeLine scope_line,
+        EndTone end_tone, TailMode tail_mode, TailPhase tail_phase, Bright brightness, Beep key_beep, BusyLock busy_default,
+        Priority scan_prio, AutoLock auto_lock, Light backlight, Wake wake_on, MenuTime menu_timeout, MicGain mic_gain,
+        FmStep fm_step, FmSleep fm_sleep, Layout layout, Color theme_color, TxLight tx_light, Dim dim, DimOff dim_off,
+        GpsRxTx gps_rxtx, ArrivalTone arrival_tone, FmAgc fm_agc, FmMonitor fm_monitor, AirFreq air_freq, MeterDbm smeter_dbm, ChShows ch_display, CwId cw_id,
+        TxHpf tx_hpf, Preemph preemph, RxHpf rx_hpf, PowerOn pon, BootScreen boot_card, CoordFmt coord_fmt, Units units, PosSource aprs_fixed, MutePackets aprs_mute,
+        Popups popups, CwRx cw_rx, Named pocsag_named, Tz tz,
+        KeyLight keypad_light, Leds leds, BeepVol beep_vol 1, AlertTones alert_tones, MsgVol msg_vol, PermitVol permit_vol,
+        ToneLevel tone_level, Sidetone dtmf_sidetone, PinMode pin_mode, ChanOnly chan_only, Lpm lpm, AutoOff auto_off,
+        PauseTime pause_time, ScanDown scan_down, ScanTx scan_tx, ReturnTo scan_return_hit, LocalRange local,
+    }
+    t
+};
+
+/// What this radio starts with, and has for what an older firmware of ours left in Ferrite's record unused, where that isn't
+/// Ferrite's own: the beeps as loud as they always were, nothing on that was not tried on it, but the red LED (HARDWARE.md).
+pub const fn ours(mut s: Settings) -> Settings {
+    s.beep_vol = 4;
+    s.keypad_light = 0;
+    s.leds = 1;
+    s.dtmf_sidetone = false;
+    s.lpm = 0;
+    s
+}
+/// The fields this radio ignored before v0.90, as it starts with them.
+pub(crate) fn unused(s: &mut Settings) {
+    let f = &FRESH;
+    (s.beep_vol, s.alert_tones, s.msg_vol, s.permit_on, s.permit_hz, s.permit_ms, s.permit_vol) = (f.beep_vol, f.alert_tones, f.msg_vol, f.permit_on, f.permit_hz, f.permit_ms, f.permit_vol);
+    (s.keypad_light, s.leds, s.tone_level, s.dtmf_sidetone, s.pin_mode, s.chan_only) = (f.keypad_light, f.leds, f.tone_level, f.dtmf_sidetone, 0, false);
+    (s.lpm, s.lpm_below, s.auto_off) = (f.lpm, f.lpm_below, f.auto_off);
+    (s.gps, s.gps_rxtx, s.arrival, s.arrival_tone, s.clock_gps) = (f.gps, f.gps_rxtx, f.arrival, f.arrival_tone, f.clock_gps);
+    (s.popups, s.cw_rx, s.pocsag_on, s.pocsag_named, s.pocsag_freq, s.pocsag_cap) = (f.popups, f.cw_rx, false, false, f.pocsag_freq, f.pocsag_cap);
+    (s.pause_time, s.scan_down, s.scan_tx, s.scan_return_hit, s.local) = (f.pause_time, f.scan_down, f.scan_tx, f.scan_return_hit, f.local);
+}
+/// The settings of a radio that has none.
+pub const FRESH: Settings = ours(Settings::DEFAULT);
 
 /// Ferrite's CTCSS tones (0.1 Hz) and DCS codes, for the radio side's tone search.
 pub use ferrite_app::slot::{CTCSS, DCS};
@@ -417,7 +601,7 @@ pub const FM_SLEEP_LIST: [&str; 7] = ["Off", "15 min", "30 min", "45 min", "60 m
 /// What a key-up's extras are (v0.39), for the radio side: the end tone (`tonegen::END_TONES` index; 0 none), tail
 /// elimination sent and heard, its phase (0 55 Hz, 1-3 the CTCSS shifts), the DTMF timing, the microphone's gain (one of
 /// [`MIC_REG`]), and the audio filters: REG_2B's transmit bits ([`TX_AF`]), the receive high-pass out where it may be.
-#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct TxExtras {
     pub end_tone: u8,
     pub tail_tx: bool,
@@ -428,13 +612,38 @@ pub struct TxExtras {
     pub mic: u8,
     pub tx_af: u16,
     pub rx_bass: bool,
+    /// The sub-tone's strength (0 8 8 1): 0 low, 1 normal, 2 high ([`SUB_GAIN`]).
+    pub sub: u8,
+    /// The digits sent are heard (0 8 5 4), talk permit plays first (0 7 5 7), the red LED shows it (0 7 6).
+    pub sidetone: bool,
+    pub permit: bool,
+    pub led: bool,
 }
+
+impl Default for TxExtras {
+    /// Nothing added, and a sub-tone as strong as it always was (a derived one would be the weak one).
+    fn default() -> TxExtras {
+        TxExtras { end_tone: 0, tail_tx: false, tail_rx: false, tail_phase: 0, dtmf_ms: 0, dtmf_delay_ms: 0, mic: 0, tx_af: 0, rx_bass: false, sub: 1, sidetone: false, permit: false, led: false }
+    }
+}
+
+/// REG_51's gain for a CTCSS tone and for a DCS code sent, for Subtone level's Low, Normal and High. Normal is what this
+/// radio always sent; measured there (NFM): CTCSS 398 Hz of deviation, DCS 226 (docs/VALIDATION.md). The deviation follows the gain,
+/// so High is worked out as about 500 and 340 Hz, Low as 280 and 160.
+pub const SUB_GAIN: [(u16, u16); 3] = [(52, 36), (74, 51), (93, 76)];
 
 /// BK-A's REG_2B, its audio filters, a bit set for each that is out (docs/HARDWARE.md): on transmit 2 the 300 Hz high-pass
 /// and 0 the pre-emphasis; on receive 10 the 300 Hz high-pass and 8 the de-emphasis, which is always out for FM and NFM
 /// (it clips voices).
 pub const TX_AF: u16 = 1 << 2 | 1 << 0;
 pub const FM_AF: u16 = 1 << 8;
+/// AM's.
+pub const AM_AF: u16 = 1 << 10;
+/// The pagers', while the decoder has the audio and no longer: the high-pass and the de-emphasis out (Ferrite's AM). The 3 kHz
+/// low-pass, bit 9, makes no difference to them (docs/DECODERS.md).
+pub const FLAT_AF: u16 = AM_AF | FM_AF;
+/// ACARS's, the same way: only the de-emphasis out (docs/DECODERS.md: with it in, as AM has it, hardly a frame is read).
+pub const ACARS_AF: u16 = FM_AF;
 
 /// SND-15, 0 8 8 8: REG_2B for a slot heard. `bass` takes the high-pass out, on FM and NFM, unless it is what keeps a tone or
 /// a 55 Hz tail out of the speaker (Ferrite's rx_af). None for AM, which keeps its own.
@@ -449,8 +658,18 @@ pub const REGIONS: [&str; 12] = ["Not set", "US", "Canada", "UK", "Europe", "Aus
 /// and OFF: there is no antenna on A2, and a key-up into nothing there risks the PA. Turning it on is this line and
 /// a rebuild; its first key-ups are then Low for at most 10 s (TX_A2_FIRST), as 2 m's were (v0.37).
 pub const TX_A2_ENABLED: bool = false;
+/// A satellite's uplink by PTT, on its corrected frequency: off until it has been tried on the radio.
+pub const SAT_TX_ENABLED: bool = false;
 /// While A2's transmit is new: Low power only, and the radio side's limit 10 s.
 pub const TX_A2_FIRST: bool = true;
+
+/// The crossband repeater (MENU 0 3 4): BK-B transmitting on one band while BK-A receives on the other. Built and OFF: stock
+/// does it and the schematic agrees, but nothing of it has been measured on this radio, and BK-B has never been keyed by this
+/// firmware (docs/CROSSBAND.md, with the bench test that comes first). False, nothing that writes to BK-B but its sleep is
+/// in the radio's image.
+pub const XB_TX_ENABLED: bool = false;
+/// While it is new: Low power only, and the radio side's limit 10 s a pass.
+pub const XB_TX_FIRST: bool = true;
 
 /// Whether `f` (10 Hz) goes out through A2: HF below 32 MHz, or 840-1300 MHz.
 pub fn tx_a2(f: Freq10) -> bool {
@@ -538,6 +757,53 @@ impl Item {
             Item::BootScreen => "Boot screen",
             Item::Ssid => "SSID",
             Item::AprsMode => "APRS mode",
+            Item::Gps => "GPS",
+            Item::GpsRxTx => "GPS off during",
+            Item::ArrivalTone => "Arrival tone",
+            Item::Popups => "Popups",
+            Item::CwRx => "CW decode",
+            Item::Pocsag => "Decode",
+            Item::Named => "Named only",
+            Item::PauseTime => "Pause time",
+            Item::ScanDown => "Direction",
+            Item::ScanTx => "Scan inputs",
+            Item::ReturnTo => "Return to",
+            Item::LocalRange => "Local zone",
+            Item::CoordFmt => "Coordinates",
+            Item::Units => "Units",
+            Item::Symbol => "Symbol",
+            Item::PosSource => "Position source",
+            Item::Ambiguity => "Ambiguity",
+            Item::MicE => "Mic-E",
+            Item::Beacon => "Mode",
+            Item::AfterVoice => "After voice TX",
+            Item::Telemetry => "Telemetry",
+            Item::TextEvery => "Text rate",
+            Item::AprsPath => "Path",
+            Item::TxDelay => "TX delay",
+            Item::Deviation => "Deviation",
+            Item::MutePackets => "Mute speaker",
+            Item::AutoReply => "Auto reply",
+            Item::Digi => "Digipeat",
+            Item::DigiAlias => "Aliases",
+            Item::DigiWait => "Wait",
+            Item::ReplyDelay => "Delay",
+            Item::Retries => "Message retries",
+            Item::Tz => "Time zone",
+            Item::KeyLight => "Key light",
+            Item::Leds => "LEDs",
+            Item::BeepVol => "Beep volume",
+            Item::AlertTones => "Alert tones",
+            Item::MsgSound => "Message sound",
+            Item::MsgVol => "Message volume",
+            Item::PermitVol => "Permit volume",
+            Item::ToneLevel => "Subtone level",
+            Item::Sidetone => "Sidetone",
+            Item::PinMode => "PIN lock",
+            Item::ChanOnly => "Channel-only mode",
+            Item::Lpm => "Low Power Mode",
+            Item::LpmBelow => "Auto below",
+            Item::AutoOff => "Auto power off",
         }
     }
 
@@ -553,7 +819,12 @@ impl Item {
             Item::BattSave => Opts::List(&BATT_SAVE),
             Item::Resume => Opts::List(&RESUME),
             Item::Priority => Opts::List(&PRIORITY),
-            Item::Beep | Item::Spare | Item::BusyLock | Item::TxLight | Item::Dim | Item::FmMonitor | Item::AprsMode => Opts::List(&OFF_ON),
+            Item::Beep | Item::Spare | Item::BusyLock | Item::TxLight | Item::Dim | Item::FmMonitor | Item::Popups | Item::CwRx | Item::Pocsag | Item::Named | Item::ScanTx | Item::AlertTones | Item::Sidetone | Item::ChanOnly => Opts::List(&OFF_ON),
+            Item::PauseTime => Opts::List(&["30 s", "1 min", "5 min"]),
+            Item::ScanDown => Opts::List(&["Up", "Down"]),
+            Item::ReturnTo => Opts::List(&["Start", "Last hit"]),
+            Item::LocalRange => Opts::List(&["Off", "10 km", "20 km", "30 km", "50 km", "80 km"]),
+            Item::AprsMode => Opts::List(&["Off", "On", "KISS"]),
             Item::Ssid => Opts::Range(0, 15),
             Item::Theme => Opts::List(&THEMES),
             Item::Bright => Opts::Range(1, 10),
@@ -586,11 +857,41 @@ impl Item {
             Item::AirFreq => Opts::List(&ferrite_app::settings::AIR_833),
             Item::MeterDbm => Opts::List(&["Bars", "dBm"]),
             Item::ChShows => Opts::List(&["Name", "Number", "Frequency"]),
-            Item::Clock => Opts::List(&ferrite_app::settings::CLOCKS),
+            Item::Clock => Opts::List(&["24 h", "12 h", "24 h, GPS", "12 h, GPS"]),
             Item::CwId => Opts::List(&CW_ID_LIST),
             Item::TxHpf | Item::Preemph | Item::RxHpf => Opts::List(&OFF_ON),
             Item::PowerOn => Opts::List(&["Off", "Callsign", "Text"]),
             Item::BootScreen => Opts::List(&ferrite_app::settings::BOOT_SCREENS),
+            Item::Gps => Opts::List(&["Off", "Auto", "On"]),
+            Item::GpsRxTx => Opts::List(&["Never", "Receive", "Transmit", "Both"]),
+            Item::ArrivalTone => Opts::List(&OFF_ON),
+            Item::CoordFmt => Opts::List(&ferrite_app::settings::COORD_FORMATS),
+            Item::Units => Opts::List(&UNITS),
+            Item::Symbol => Opts::List(&acfg::SYMBOLS),
+            Item::PosSource => Opts::List(&acfg::SOURCES),
+            Item::Ambiguity => Opts::List(&up::AMBIGUITY_NAMES),
+            Item::MicE => Opts::List(&up::MIC_E_NAMES),
+            Item::Beacon => Opts::List(&acfg::BEACONS),
+            Item::TextEvery => Opts::List(&up::TEXT_EVERY),
+            Item::AprsPath => Opts::List(&acfg::PATHS),
+            Item::TxDelay => Opts::List(&acfg::TX_DELAYS),
+            Item::Deviation => Opts::List(&up::TX_LEVELS),
+            Item::AfterVoice | Item::Telemetry | Item::MutePackets | Item::AutoReply | Item::Digi => Opts::List(&OFF_ON),
+            Item::DigiAlias => Opts::List(&up::DIGI_ALIASES),
+            Item::DigiWait => Opts::List(&acfg::DIGI_WAITS),
+            Item::ReplyDelay => Opts::List(&up::REPLY_DELAY_NAMES),
+            Item::Retries => Opts::Range(0, up::RETRIES_DEFAULT),
+            Item::Tz => Opts::Range(0, TIME_ZONES.len() as u8 - 1),
+            Item::KeyLight => Opts::List(&KEY_LIGHTS),
+            Item::Leds => Opts::List(&LEDS),
+            Item::BeepVol | Item::MsgVol => Opts::List(&["Low", "Mid", "High", "Max"]),
+            Item::MsgSound => Opts::List(&ferrite_core::tonegen::CHIME_NAMES),
+            Item::PermitVol => Opts::List(&PERMIT_VOLS),
+            Item::ToneLevel => Opts::List(&["Low", "Normal", "High"]),
+            Item::PinMode => Opts::List(&["Off", "At power on", "Power on + unlock"]),
+            Item::Lpm => Opts::List(&ferrite_app::settings::LPM_MODES),
+            Item::LpmBelow => Opts::List(&["10 %", "20 %", "30 %", "40 %"]),
+            Item::AutoOff => Opts::List(&["Off", "30 min", "1 h", "2 h", "4 h"]),
         }
     }
 
@@ -638,7 +939,7 @@ impl Item {
             Item::TxLight => "Light up while transmitting.",
             Item::Dim => "At the timeout the screen dims instead of going dark.",
             Item::DimOff => "How long dimmed before the screen goes dark.",
-            Item::Clock => "12 or 24 h. Console sets the time.",
+            Item::Clock => "12 or 24 h. # sets date and time; so does Console.",
             Item::FmAgc => "0 automatic, or a fixed gain: 1 the most, 10 the least.",
             Item::FmMonitor => "A slot opening interrupts the broadcast.",
             Item::AirFreq => "8.33 kHz channels as 118.010, or as 118.00833.",
@@ -651,7 +952,54 @@ impl Item {
             Item::PowerOn => "Off, callsign or text.",
             Item::BootScreen => "Logo, or the owner card.",
             Item::Ssid => "0-15 after your callsign.",
-            Item::AprsMode => "Slot C takes APRS messages, and sends yours.",
+            Item::Gps => "Off, Auto (when something needs it) or On.",
+            Item::GpsRxTx => "Turn the GPS off while receiving, transmitting or both.",
+            Item::ArrivalTone => "Beep on reaching the waypoint you go to.",
+            Item::PauseTime => "# on home pauses watch this long.",
+            Item::ScanDown => "Scan up or down.",
+            Item::ScanTx => "Also a channel's TX frequency.",
+            Item::ReturnTo => "Where a stopped scan returns.",
+            Item::LocalRange => "The channels within this range, nearest first. Needs a position (0 6 9).",
+            Item::AprsMode => "Slot C on APRS. KISS: an app on the cable.",
+            Item::CoordFmt => "Decimal, DDM, DMS or grid square.",
+            Item::Units => "Distance, altitude and speed units.",
+            Item::Symbol => "Your map symbol.",
+            Item::PosSource => "GPS, or always the fixed position.",
+            Item::Ambiguity => "Digits dropped from your position.",
+            Item::MicE => "Short beacons with a status.",
+            Item::Beacon => "By itself, or Manual: only by Beacon now.",
+            Item::AfterVoice => "Beacon after you talk.",
+            Item::Telemetry => "The battery's voltage after the comment.",
+            Item::TextEvery => "How often timed beacons carry your comment.",
+            Item::AprsPath => "The digipeater path; most use WIDE1-1,WIDE2-1.",
+            Item::TxDelay => "Carrier before data.",
+            Item::Deviation => "How wide your packets swing.",
+            Item::MutePackets => "Mute packets on the speaker.",
+            Item::AutoReply => "One each, then none for 30 min.",
+            Item::Digi => "Relay others' packets.",
+            Item::DigiAlias => "WIDE1-1, and your call if chosen.",
+            Item::DigiWait => "Delay before relaying, 0-5 s.",
+            Item::ReplyDelay => "How long before the reply is sent.",
+            Item::Retries => "Tries after the first while no ack comes.",
+            Item::Popups => "A 3 s toast for each decode.",
+            Item::CwRx => "A repeater's Morse ID, on the slot's card. Uses more battery.",
+            Item::Pocsag => "Pager mode: takes slot C from APRS.",
+            Item::Named => "Only pages from capcodes with a name.",
+            Item::Tz => "The clock's offset from UTC.",
+            Item::KeyLight => "Not tried on this radio yet. Off while transmitting.",
+            Item::Leds => "Green receives, red transmits. Heartbeat: a flash while the screen is dark.",
+            Item::BeepVol => "Low, mid, high or max: as it always was.",
+            Item::AlertTones => "Tones for alerts.",
+            Item::MsgSound => "Sound for a message to you.",
+            Item::MsgVol => "How loud the message sound is.",
+            Item::PermitVol => "Talk permit louder or quieter than Beep volume.",
+            Item::ToneLevel => "CTCSS/DCS strength: raise for a deaf repeater.",
+            Item::Sidetone => "Hear the digits you send. Not tried on this radio yet.",
+            Item::PinMode => "Ask for the PIN at power on, or unlock too.",
+            Item::ChanOnly => "Hide VFO and editing. Hold # leaves it.",
+            Item::Lpm => "One VFO, everything else off. SIDE1+SIDE2 hold: leave.",
+            Item::LpmBelow => "Auto turns it on below this battery.",
+            Item::AutoOff => "Nothing heard or pressed this long: off until a key.",
         }
     }
 
@@ -681,8 +1029,16 @@ impl Item {
             Item::MenuTime => 3,
             Item::MicGain => 8,
             Item::FmStep => 1,
-            Item::TxLight | Item::FmMonitor => 1,
+            Item::TxLight | Item::FmMonitor | Item::Popups | Item::AlertTones | Item::Leds | Item::ToneLevel | Item::LpmBelow => 1,
             Item::Ssid => 7,
+            Item::Gps | Item::ArrivalTone | Item::PauseTime | Item::ReturnTo => 1,
+            Item::LocalRange => 4,
+            Item::AprsPath | Item::TxDelay => 2,
+            Item::Deviation | Item::MutePackets => 1,
+            Item::Retries => up::RETRIES_DEFAULT,
+            Item::Tz => ferrite_app::settings::TZ_DEFAULT,
+            Item::BeepVol | Item::MsgVol | Item::MsgSound => 3,
+            Item::PermitVol => 5,
             _ => 0,
         }
     }
@@ -739,6 +1095,7 @@ pub(crate) const ALL: [Item; ITEMS] = [
     Item::FmSleep,
     Item::Layout,
     Item::Ssid,
+    Item::MsgSound,
 ];
 
 /// What the radio side reports each tick.
@@ -823,6 +1180,12 @@ pub enum Cmd {
     Scan(bool),
     /// SND-3: the key beep (Ferrite's 1000 Hz for 30 ms).
     Beep,
+    /// Another of the sounds ([`crate::sounds`]).
+    Sound(u8),
+    /// The radio started again (after the reset, 0 9 7 2).
+    Restart,
+    /// Everything off until a key (auto power off, 0 7 8), then started again.
+    Off,
     /// v0.39, TX-3: a key-up a person confirmed with a second PTT on an emergency frequency.
     TxEmergency,
     /// v0.39, DTMF-7, DTMF-11, TONE-13: while keyed, a key held sends its DTMF symbol (the byte), or 1 the 1750 Hz
@@ -920,9 +1283,17 @@ pub fn in_range(_s: u8, f: Freq10) -> bool {
     (15_300..=130_000_000).contains(&f)
 }
 
+/// What no receiver takes above 18 MHz: past it, to its other end.
+const GAP: (Freq10, Freq10) = (66_000_000, 84_000_000);
+
+/// `f` reached by a step up or down: out of 660-840 MHz, where nothing is heard, to its far end (VFO-21, ferrite's over_gap).
+pub(crate) fn over_gap(f: Freq10, up: bool) -> Freq10 {
+    if f > GAP.0 && f < GAP.1 { if up { GAP.1 } else { GAP.0 } } else { f }
+}
+
 /// Whether BK-A receives (f, mode): FM, NFM, AM and NAM in its range.
 pub fn bk_receives(f: Freq10, mode: u8) -> bool {
-    ((1_800_000..=66_000_000).contains(&f) || (84_000_000..=130_000_000).contains(&f)) && matches!(mode, 0 | 1 | 2 | 7)
+    ((1_800_000..=GAP.0).contains(&f) || (GAP.1..=130_000_000).contains(&f)) && matches!(mode, 0 | 1 | 2 | 7)
 }
 
 /// The SI4732's FM band.
@@ -942,4 +1313,17 @@ pub fn any_range(f: Freq10) -> bool {
 
 pub fn range_text(_s: u8) -> &'static str {
     "0.153 to 1300 MHz"
+}
+
+/// SIDE1 (bit 0), SIDE2 (bit 1) and ALARM (bit 2) by the reading of their resistor ladder (12 bits; docs/HARDWARE.md): each key puts
+/// its own resistor to ground under one 10 k pull-up, 15 k, 4.7 k and 27 k, so SIDE1 and SIDE2 together (Low Power Mode's way out)
+/// read 1079, clear of all else: SIDE2 with ALARM is 1171, all three 983, each taken for SIDE2 alone.
+pub const fn side_keys(adc: u16) -> u32 {
+    match adc {
+        1030..=1124 => 0b011,
+        700..=1999 => 0b010,  // SIDE2 (1307 on the radio tried)
+        2000..=2700 => 0b001, // SIDE1 (2453)
+        2701..=3500 => 0b100, // ALARM (2988); at rest about 4087
+        _ => 0,
+    }
 }

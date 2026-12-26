@@ -16,6 +16,7 @@ the rest follow Ferrite's RM-08 rules where it has them.
 | # | Watch pause while a watched slot receives, else the keys screen; hold: lock the keypad (then \* locks everything, 0 all but PTT), or unlock |
 | ALARM | The antenna connector: A1 (VHF/UHF) or A2 (HF and 800 MHz); hold: Reverse |
 | Digits held, on home | 0 the home channel, 1 the band scope, 2 power, 3 squelch, 4 the watch off and back on, 5 tones, 6 step, 7 shift, 8 the offset typed, 9 channel to VFO or VFO saved |
+| SIDE2 + EXIT, SIDE1 + EXIT | On a channel: the next zone, the one before (v0.96) |
 | In the zones list | Hold MENU sets a zone up, # makes one, \* deletes one (it asks) |
 | In a zone's channels | Hold MENU edits one, # skips it in scans, \* deletes it (it asks) |
 | Hold 1 | The band scope |

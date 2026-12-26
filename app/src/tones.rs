@@ -112,6 +112,7 @@ fn save_channel(app: &mut App) {
     crate::chans::put(app, c);
 }
 
+#[inline(never)]
 pub(crate) fn key(app: &mut App, ev: Ev) {
     let mut s = app.tones;
     let rx = s.row == 0;
@@ -191,6 +192,7 @@ fn picker(lcd: &mut impl Panel, x: i32, y: i32, w_: i32, rows: i32, rh: i32, cur
 }
 
 /// Ferrite's drawing (ui/rt950/tones.rs): the two tone rows, the modes, the values in this one, the typing note.
+#[inline(never)]
 pub(crate) fn draw(app: &App, lcd: &mut AnyPanel<'_>, d: Draw) {
     if d == Draw::Live {
         return;

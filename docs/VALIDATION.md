@@ -1,17 +1,18 @@
 # What was checked
 
-One radio, a Radtel RT-880 without GPS, 2026-12-21 to 2026-12-24. **Measured:** with an instrument (an uncalibrated SDR) or read back from the radio. **By ear:** used and
+One radio, a Radtel RT-880 without GPS, 2026-12-21 to 2026-12-26. **Measured:** with an instrument (an uncalibrated SDR) or read back from the radio. **By ear:** used and
 heard. **Tests:** automatic, on a PC. This is a hobby project's record, not a certificate: nothing here says the radio meets a standard.
 
-v0.82's receive-only build went on the radio on 2026-12-23, v0.84's and v0.87's on 2026-12-24. v0.88's never was: what is said of v0.88 here is the private v0.88's. v0.92's on 2026-12-25; what is said of the private v0.91 is about the same start of the radio chips. Some of v0.87's results are the private v0.87's, the same code but for the transmit rules ([what differs](PRIVATE-AND-PUBLIC.md)). The other results are v0.78's to v0.81's, which it is made from. What it changes is in the [changelog](../CHANGELOG.md), checked by tests.
+v0.82's receive-only build went on the radio on 2026-12-23, v0.84's and v0.87's on 2026-12-24. v0.88's never was: what is said of v0.88 here is the private v0.88's. v0.92's on 2026-12-25, v0.95's (never published: it lost most pages, see below) and v0.96's on 2026-12-26. v0.96's is v0.95's with one line more: on the radio it was installed and its pages tried; the rest of what is said of v0.95 wasn't tried again with it. What is said of the private v0.91 is about the same start of the radio chips. Some of v0.87's results are the private v0.87's, the same code but for the transmit rules ([what differs](PRIVATE-AND-PUBLIC.md)). The other results are v0.78's to v0.81's, which it is made from. What it changes is in the [changelog](../CHANGELOG.md), checked by tests.
 
 ## The receive-only build
 
 | What | State | How |
 |---|---|---|
 | No way to transmit | Pass | No key-up function in the image (its symbols read); every value of the four transmit registers tried against the rule as it is compiled; PTT in every region and band, and 200,000 random keys: no transmit command. On the radio, PTT says "Receive only" and another radio on the frequency hears nothing |
+| Every other way to send: messages, beacons, Console's beacon, acknowledgements, answers, the digipeater, KISS, the repeater | Pass | Tests (`linktest/tests/sends.rs`, v0.96): each tried in both builds with everything set for it. The build that transmits sends each; this one none |
 | The same source, the same file | Pass | Built in several folders on one PC: identical. On another PC or system: untested |
-| Installed on the radio over the cable, starts, read back the same; channels and settings unchanged | Pass | v0.82, v0.84, v0.87, v0.92 |
+| Installed on the radio over the cable, starts, read back the same; channels and settings unchanged | Pass | v0.82, v0.84, v0.87, v0.92, v0.95, v0.96 (the last two with RT880 Console 0.4.0) |
 | The calibration unchanged; the bootloader recognised; register writes over the cable refused | Pass | v0.82 |
 | Receives calls as before; About says RX only and that the bootloader is known; a channel renamed on the radio is still there after switching off | Pass | v0.82, by hand |
 
@@ -25,6 +26,21 @@ v0.82's receive-only build went on the radio on 2026-12-23, v0.84's and v0.87's 
 | Normal starts | Pass | The private v0.91, off for about 2, 9, 12 and 76 seconds and 9 minutes: 5 of 5 right after one reset, the usual levels. Switching on had cleared the chips by itself each time, so the fault didn't come back to be cured. After hours off: not done yet |
 | Why switching on didn't clear the chip | Not known | |
 
+## New in v0.96
+
+| What | State | How |
+|---|---|---|
+| The screens' code on the flash memory: written, checked, run | Pass | The private v0.89 to v0.96, over the cable: read back the same, channels and settings unchanged. 126 screens opened. One bit cleared on purpose: "Page missing" there, the others worked, and `--fonts` put it right |
+| An install cut short anywhere, then done again; v0.92 to v0.96 and back | Tests | Against a model of the bootloader and the flash memory, and in an emulator. This build hasn't been written over v0.92 on a radio |
+| Data already where the screens go: said, copied to a file, replaced only when asked to | Tests | Against the same model, the power gone in the middle too; and RT880 Console 0.4.0 with this build in an emulator: the copy the same to the byte |
+| Pages | Pass | This build and the private v0.96, a test signal on 446.09375 MHz, nothing on the cable: 24 of 24 each, 8 at each speed. v0.95 read 7 of 24 like that, and all of them only while the cable was busy ([why](DECODERS.md)) |
+| Morse IDs | Pass | v0.95 and the private v0.93 and v0.96, the same signal: 2 of 2 each |
+| APRS stations heard | Pass, with a doubt | 144.800 MHz. The private v0.95 at 0.013 mW: 15 of 15. v0.95 at 0.003 mW: 20 of 20 in the last two runs; in the runs before, half or more were lost, until the SDR's connection dropped and came back. Probably the SDR's fault; not established |
+| ACARS; other radios' pages and IDs; weak ones | Untested | |
+| Range scans, the Local zone, HF mode, fox hunt, satellites, sounds, the red LED, the key light, Low Power Mode, auto power off, the PIN, KISS with a PC's program | Tests | Opened on the radio, not used in earnest |
+| An RT-880G's GPS receiver | Untested | No RT-880G here |
+| Restarts, faults | None seen | A few hours of tests. A whole day: not done yet |
+
 ## Receiving
 
 | What | State | How |
@@ -33,9 +49,9 @@ v0.82's receive-only build went on the radio on 2026-12-23, v0.84's and v0.87's 
 | DCS | Pass | By ear: opened and rejected |
 | Watch, scan, scope, counter, tone search | Pass | Used on the radio |
 | Watch on Zones with real calls; a channel renamed on the radio | Pass | v0.82, by hand |
-| Watch on Zones finds a call by itself | Pass | v0.87 and v0.92, a test signal on 446.09375 MHz: 3 of 3 each, within 1.5 s |
-| A stored channel receives | Pass | v0.92, the same signal, 0.005 mW beside the radio: 6 of 6, about -57 dBm |
-| Watch off watches nothing | Pass | v0.92, slot B active and the signal on slot A's channel: not opened in 3 sends. With A+B: opened in 3 of 3 |
+| Watch on Zones finds a call by itself | Pass | v0.87, v0.92 and v0.95, a test signal on 446.09375 MHz: 3 of 3 each, within 1.5 s |
+| A stored channel receives | Pass | v0.92 and v0.95, the same signal, 0.005 mW beside the radio: 6 of 6 each, about -58 dBm |
+| Watch off watches nothing | Pass | v0.92 and v0.95, slot B active and the signal on slot A's channel: not opened in 3 sends. With A+B: opened in 3 of 3 |
 | Watch A+B+C with the active slot where the radio has no receiver (700 MHz) | Pass | v0.87, the same signal: 3 of 3 on the next slot. v0.86: 0 of 3 |
 | A channel stored as WFM off the broadcast band | Pass | v0.86, the same signal: heard in FM, 3 of 3 at -51 dBm; v0.87 3 of 3 at -42 dBm. At -59 dBm in a noisy place 0 of 3, and the same on a channel stored as FM; in NFM 3 of 3 |
 | Sensitivity, squelch levels, rejection of the next channel, against stock | Untested | Needs a signal source and attenuators |

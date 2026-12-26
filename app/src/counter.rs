@@ -65,11 +65,26 @@ pub(crate) fn open(app: &mut App) {
     app.go(Screen::Counter);
 }
 
+/// TSRCH-17 (Ferrite 0.9.19's `counttone::channel`): the channel a reading is of: the airband's 25/3 kHz raster, else 2.5 kHz
+/// below 300 MHz; from there the nearer of the 5 and 6.25 kHz ones (446.00625 beside 446.005), 5 kHz when it is as near.
+fn channel(f: Freq10) -> Freq10 {
+    let near = |step: u32| (f + step / 2) / step * step;
+    match f / 100_000 {
+        108..=136 => ((f * 3 + 1_250) / 2_500 * 5_000 + 3) / 6,
+        0..=299 => near(250),
+        _ => {
+            let (a, b) = (near(500), near(625));
+            if b.abs_diff(f) < a.abs_diff(f) { b } else { a }
+        }
+    }
+}
+
 /// A reading from the radio side (`Live::counted`) into the list; the ages redrawn each second.
+#[inline(never)]
 pub(crate) fn tick(app: &mut App) {
     let now = app.now;
     if let Some((f, rssi)) = app.live.counted {
-        let c = &mut app.counter;
+        let (f, c) = (channel(f), &mut app.counter);
         if c.hits[0].f != 0 && c.hits[0].f.abs_diff(f) < SAME {
             c.hits[0] = Hit { f, at: now, rssi };
         } else {
@@ -196,6 +211,7 @@ impl Seek {
     }
 }
 
+#[inline(never)]
 pub(crate) fn key(app: &mut App, ev: Ev) {
     let c = &mut app.counter;
     match ev {
@@ -243,6 +259,7 @@ pub(crate) fn ago(ms: u32, b: &mut Buf<16>) {
 }
 
 /// Ferrite's drawing (ui/rt950/probe.rs render_counter), the band line the RT-880's own.
+#[inline(never)]
 pub(crate) fn draw(app: &App, lcd: &mut AnyPanel<'_>, d: Draw) {
     let c = app.counter;
     let (f, rssi, live) = c.shown(app.now);
@@ -270,7 +287,7 @@ pub(crate) fn draw(app: &App, lcd: &mut AnyPanel<'_>, d: Draw) {
     });
     let lit = if f == 0 { 0 } else { w::meter_level(rssi) };
     let st = if f == 0 { Buf::new() } else { w::s_text(rssi) };
-    meter(lcd, 8, 106, lit, BG);
+    meter(lcd, 8, 106, lit, true, BG);
     w::field(lcd, 196, 36, 98, 116, 112, st.as_bytes(), &w::st(&UI_12B, TEXT, BG, Align::Right));
     for (i, h) in c.hits.iter().enumerate() {
         let ry = 188 + 18 * i as i32;

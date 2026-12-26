@@ -33,9 +33,9 @@ impl Over {
 const FULL: u32 = DUTY_FULL_MS * 4;
 const DRAIN: u32 = 4 / DUTY_DRAIN_DIV;
 
-/// The active slot's power in the heat it makes.
+/// The active slot's power in the heat it makes, or the repeater's.
 fn weight(app: &App) -> u32 {
-    DUTY_WEIGHT[app.slots[app.active as usize].power.min(2) as usize]
+    DUTY_WEIGHT[app.xb.power().unwrap_or(app.slots[app.active as usize].power).min(2) as usize]
 }
 
 /// TX-38: `dt` ms have passed, `keyed` or not. Full, tx.rs ends the transmission and refuses the next until it is half
@@ -67,6 +67,9 @@ const ROUND_MS: u32 = 250 + 2 * TONE_LEAD_MS as u32 + TAIL_MS as u32;
 /// PTT let go, `ms` after it was pressed: whether the callsign goes out before the transmitter goes off. Only an over
 /// that a person held comes here: a time-out, a cut and the dialler end without it.
 pub(crate) fn let_go(app: &mut App, ms: u32) {
+    if app.aprs_on() {
+        app.aprs.after_voice(&app.acfg);
+    }
     let (mode, call) = (app.get(Item::CwId), Buf::<10>::from(app.call()));
     if mode == 0 || call.is_empty() || app.live.battery_low || app.live.battery_cutoff {
         return;
@@ -86,9 +89,25 @@ pub(crate) fn let_go(app: &mut App, ms: u32) {
 }
 
 impl App {
-    /// On the air: PTT held, or the callsign going out after it.
-    pub(crate) fn keyed(&self) -> bool {
+    /// PTT held, or the callsign going out after it.
+    pub(crate) fn by_ptt(&self) -> bool {
         self.tx_since.is_some() || self.over.cw
+    }
+
+    /// On the air: [App::by_ptt], or the crossband repeater passing.
+    pub(crate) fn keyed(&self) -> bool {
+        self.by_ptt() || self.xb.sending().is_some()
+    }
+
+    /// The slot that is sent while [App::keyed].
+    pub(crate) fn sent_slot(&self) -> u8 {
+        self.xb.sending().unwrap_or(self.active)
+    }
+
+    /// [App::keyed], or the transmitter still on when the radio side last said: PTT let go, the over's end being sent. Or on
+    /// by itself, with neither saying so.
+    pub fn on_air(&self) -> bool {
+        self.keyed() || self.live.tx_state == 1 || crate::overlay::TX_ARMED.load(core::sync::atomic::Ordering::Relaxed)
     }
 
     /// The callsign in the settings; empty for none, and for N0CALL, which nobody has.

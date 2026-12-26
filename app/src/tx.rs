@@ -6,6 +6,7 @@ use crate::digits::{DIG_28, DIG_46};
 use crate::draw::*;
 use crate::model::*;
 use crate::keys::{Ev, Key};
+use crate::msgs::Holder;
 use crate::{scan, App, Screen};
 use ferrite_ui::canvas;
 use ferrite_ui::fonts::{BODY, BODY_B};
@@ -32,6 +33,8 @@ fn calibrated(f: Freq10) -> bool {
 }
 
 pub(crate) const COOLING: &str = "Transmitter cooling";
+pub(crate) const BATTERY: &str = "Battery low";
+pub(crate) const NO_REGION: &str = "Region isn't set";
 
 /// Ferrite's checks at PTT (TX-1, TX-20) on the RT-880: why it won't transmit (a popup's head and body), None
 /// when it would. An emergency frequency is refused here (the dialler's); PTT prompts for it instead.
@@ -44,15 +47,32 @@ pub(crate) fn refusal_with(app: &App, emergency_ok: bool) -> Option<(&'static st
     refusal_for(app, app.active as usize, emergency_ok, false)
 }
 
+/// The checks for slot `a`; `packet`: an APRS frame, all that goes out on the APRS slot.
+pub(crate) fn refusal_for(app: &App, a: usize, emergency_ok: bool, packet: bool) -> Option<(&'static str, Buf<28>)> {
+    // (Pager mode has it: nothing at all goes out there, nor before the slot is back on its own frequency)
+    let by = app.holder().or(app.msgs.by.map(|b| b.0).filter(|&b| b == Holder::Pager));
+    if let Some(by) = by.filter(|&by| a == crate::msgs::C && !(packet && by == Holder::Aprs)) {
+        return Some(("Slot C held by", Buf::from(by.name().as_bytes())));
+    }
+    if packet && app.guarded() {
+        return Some(("Keys locked", Buf::from(b"the PIN first"))); // PIN-11: no ack, no beacon, nothing of KISS's app
+    }
+    if app.hf.on {
+        return Some(("Receive only", Buf::from(b"HF mode"))); // (Ferrite's transmits from 18 MHz)
+    }
+    if a == app.active as usize && !packet {
+        if let Some(why) = crate::sats::refusal(app) {
+            return Some(why);
+        }
+    }
+    refusal_at(app, a, app.slots[a], emergency_ok)
+}
+
 /// A chip that no reset has put right (bkchip.rs): the radio side keys nothing then either.
 pub(crate) const RF_BAD: (&str, &str) = ("Radio chip fault", "switch off, then on");
 
-/// The checks for slot `a`; `packet`: an APRS frame, all that goes out on the APRS slot.
-pub(crate) fn refusal_for(app: &App, a: usize, emergency_ok: bool, packet: bool) -> Option<(&'static str, Buf<28>)> {
-    if a == crate::msgs::C && app.aprs_on() && !packet {
-        return Some(("Slot C held by", Buf::from(b"APRS mode")));
-    }
-    let sl = app.slots[a];
+/// The checks for `sl`, slot `a` as it is to be sent (the crossband repeater's is on its receive frequency, XB-18).
+pub(crate) fn refusal_at(app: &App, a: usize, sl: Slot, emergency_ok: bool) -> Option<(&'static str, Buf<28>)> {
     let f = tx_freq(&sl);
     let mut b = Buf::<28>::new();
     if !crate::TRANSMITS {
@@ -62,6 +82,10 @@ pub(crate) fn refusal_for(app: &App, a: usize, emergency_ok: bool, packet: bool)
     if !app.live.known {
         b.push(b"untried bootloader (0 9 8)");
         return Some(("Receive only", b));
+    }
+    if app.cut {
+        b.push(b"this firmware isn't whole");
+        return Some(("Install again", b));
     }
     if app.rf_bad {
         b.push(RF_BAD.1.as_bytes());
@@ -91,13 +115,13 @@ pub(crate) fn refusal_for(app: &App, a: usize, emergency_ok: bool, packet: bool)
     // Ferrite's battery cut-off (TX-20)
     if app.live.battery_cutoff {
         b.push(b"below the transmit cut-off");
-        return Some(("Battery low", b));
+        return Some((BATTERY, b));
     }
     // nothing is sent before a region is chosen (Ferrite allows 144-146 and 430-440 MHz without one): a new radio's PTT does
     // nothing until its owner has said where it is. An emergency frequency, asked for twice, still passes.
     if region(app).is_none() && !txplan::emergency(f) {
         b.push(b"MENU 0 9 4");
-        return Some(("Region isn't set", b));
+        return Some((NO_REGION, b));
     }
     let extend = app.vals[Item::ExtendTx as usize] == 1;
     if extend {
@@ -160,8 +184,13 @@ pub(crate) fn ptt(app: &mut App, down: bool) {
         return;
     }
     if down {
+        if app.cut {
+            crate::hello::say_cut(app);
+            return app.push(Cmd::Sound(crate::sounds::REFUSED));
+        }
         if crate::TRANSMITS && app.rf_bad {
-            return app.note(RF_BAD.0, RF_BAD.1);
+            app.note(RF_BAD.0, RF_BAD.1);
+            return app.push(Cmd::Sound(crate::sounds::REFUSED));
         }
         if app.cur().s == Screen::Tx {
             return;
@@ -173,6 +202,15 @@ pub(crate) fn ptt(app: &mut App, down: bool) {
         if app.aprs_on() && app.active as usize == crate::msgs::C && matches!(app.cur().s, Screen::Home | Screen::Msgs) {
             return if app.locked() { app.say_locked() } else { crate::msgs::compose(app, b"") };
         }
+        // DEC-21: on the pager's slot it opens the pages
+        if app.holder() == Some(Holder::Pager) && app.active as usize == crate::msgs::C && matches!(app.cur().s, Screen::Home | Screen::Events) {
+            if app.locked() {
+                app.say_locked();
+            } else if app.cur().s == Screen::Home {
+                crate::log::pages(app);
+            }
+            return;
+        }
         // SCOPE-12: on the scope, PTT transmits only while listening, on that frequency
         if app.cur().s == Screen::Scope && !crate::scope::ptt(app) {
             return;
@@ -180,7 +218,7 @@ pub(crate) fn ptt(app: &mut App, down: bool) {
         // SCAN-19 (v0.46): PTT ends a scan before anything is checked. Stopped between hits the slot goes back to
         // where the scan started, and that is what gets checked and keyed, not the step the scan was on
         if app.scan.on {
-            scan::stop(app);
+            scan::stop_ptt(app);
         }
         // TX-3: a second PTT on the emergency prompt, within its 5 s, confirms it
         let confirmed = app.cur().s == Screen::Emergency && (app.emergency_until.wrapping_sub(app.now) as i32) > 0;
@@ -190,7 +228,7 @@ pub(crate) fn ptt(app: &mut App, down: bool) {
         if let Some((head, body)) = refusal_with(app, true) {
             app.popup = Some(crate::Note { head: Buf::from(head.as_bytes()), body: Buf::from(body.as_bytes()), until: app.now.wrapping_add(2500) });
             app.full = true;
-            return;
+            return app.push(Cmd::Sound(crate::sounds::REFUSED));
         }
         let f = tx_freq(&app.slots[app.active as usize]);
         if txplan::emergency(f) && !confirmed {
@@ -217,7 +255,7 @@ pub(crate) fn ptt(app: &mut App, down: bool) {
 pub(crate) const TX_PAUSE_MS: u32 = 30_000;
 
 fn pause_watch(app: &mut App) {
-    if (app.vals[Item::Watch as usize] != 0 || app.aprs_on()) && (app.paused_until.is_none() || app.tx_pause) {
+    if (app.vals[Item::Watch as usize] != 0 || app.holder().is_some()) && (app.paused_until.is_none() || app.tx_pause) {
         (app.paused_until, app.tx_pause) = (Some(app.now.wrapping_add(TX_PAUSE_MS)), true);
         app.hints_dirty = true;
     }
@@ -225,6 +263,7 @@ fn pause_watch(app: &mut App) {
 
 /// DTMF-7, DTMF-11, TONE-13, while keyed: a digit, * or # sends its DTMF for as long as it is held, A-D on MENU, UP,
 /// DOWN and EXIT (as nicFW and Ferrite); SIDE2 the 1750 Hz tone burst.
+#[inline(never)]
 pub(crate) fn key(app: &mut App, ev: Ev) {
     let sym = |k: Key| -> Option<u8> {
         Some(match k {
@@ -275,6 +314,7 @@ pub(crate) fn tick(app: &mut App) {
             let why = app.live.dtmf_why;
             app.popup = Some(crate::Note { head: Buf::from(b"DTMF not sent" as &[u8]), body: Buf::from(why.as_bytes()), until: app.now.wrapping_add(3000) });
             app.full = true;
+            app.push(Cmd::Sound(crate::sounds::REFUSED));
         }
     }
     // v0.37: the radio side stopped it (the 10 s limit, PTT let go) or wouldn't key: the screen closes, saying why
@@ -286,6 +326,7 @@ pub(crate) fn tick(app: &mut App) {
         let why = app.live.tx_why;
         app.popup = Some(crate::Note { head: Buf::from(b"Transmit stopped" as &[u8]), body: Buf::from(why.as_bytes()), until: app.now.wrapping_add(3000) });
         app.full = true;
+        app.push(Cmd::Sound(crate::sounds::REFUSED));
         return pause_watch(app);
     }
     if let Some(t0) = app.tx_since {
@@ -298,6 +339,7 @@ pub(crate) fn tick(app: &mut App) {
                 app.back();
             }
             app.note(if el >= tot { "Timeout" } else { "Transmitter hot" }, "transmit stopped");
+            app.push(Cmd::Sound(crate::sounds::ALERT)); // TX-30.2, once the transmitter is off
             pause_watch(app);
         } else if el != app.tx_shown {
             app.tx_shown = el;
@@ -306,6 +348,7 @@ pub(crate) fn tick(app: &mut App) {
     }
 }
 
+#[inline(never)]
 pub(crate) fn draw(app: &App, lcd: &mut AnyPanel<'_>, d: Draw) {
     let a = app.active;
     let sl = app.slots[a as usize];
@@ -353,7 +396,7 @@ pub(crate) fn draw(app: &App, lcd: &mut AnyPanel<'_>, d: Draw) {
             r.push(if c.a2 { " · A2" } else { " · A1" }.as_bytes());
             // v0.40: A2's first key-ups are Low whatever is chosen (the radio side's TX_A2_FIRST)
             let first = tx_a2(tx_freq(&sl)) && TX_A2_FIRST;
-            let mut p = Buf::<24>::from(if first { "Low (A2 first tests)" } else { POWER[sl.power as usize] }.as_bytes());
+            let mut p = Buf::<24>::from(if first { "Low (A2 first tests)" } else { crate::labels::choice(Item::Power, sl.power) }.as_bytes());
             let _ = ufmt::uwrite!(p, " · code {}", c.code);
             let mut dv = Buf::<24>::from(hex4(c.dev).as_bytes());
             dv.push(b" / ");
@@ -391,6 +434,7 @@ fn hex4(v: u16) -> Buf<8> {
 }
 
 /// TX-3's prompt (Ferrite's render_emergency): the frequency kept for distress, "PTT again to transmit", the 5 s.
+#[inline(never)]
 pub(crate) fn draw_emergency(app: &App, lcd: &mut AnyPanel<'_>, d: Draw) {
     let (y, h) = (80, 120);
     if d == Draw::Full {

@@ -8,15 +8,17 @@ FakeBoot follows the bootloader's own code (read out of a radio; its bytes are n
 the count of blocks at 0x20000410) and its main loop at 0x08001088 (a second 0x06 at the 246th block, the count cleared,
 the image started).
 """
+import json
 import os
 import struct
 import sys
+import tempfile
 import unittest
 import zlib
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from rt880_flash import BLOCKS, DATA_READ, DATA_WRITE, Boot, Failed, fonts, fonts_after  # noqa: E402
-from rt880_slot import BASE, SLOT, TRAILER, WANTS, check, split, trailer  # noqa: E402
+from rt880_flash import BLOCKS, DATA_READ, DATA_WRITE, Boot, Failed, fonts, pages, replace, rest  # noqa: E402
+from rt880_slot import BASE, MORE, PLACES, SLOT, TRAILER, V089, WANTS, check, framed, more_at, more_part, pages_of, split, trailer  # noqa: E402
 
 
 class FakeBoot:
@@ -116,53 +118,91 @@ def part(build=BUILD, n=17_211):
     return b"FNMF\x01\0\0\0" + build + struct.pack("<II", n, zlib.crc32(px)) + px
 
 
-class FakeFonts:
-    """The firmware's side of its fonts (app/src/fonts.rs, link.rs): NOR flash, its area alone."""
-    AT, ROOM = 0x0F4000, 0x8000
+class Nor:
+    """The firmware's side of one area of the SPI flash (link.rs, DATA_READ and DATA_WRITE): NOR flash, that area alone."""
 
-    def __init__(self, build=BUILD):
-        self.build, self.mem = build, bytearray(b"\xff" * self.ROOM)
+    def __init__(self):
+        self.mem = bytearray(b"\xff" * self.ROOM)
         self.erased = self.programmed = 0
         self.busy = 0        # so many writes are answered Busy
         self.stuck = None    # a byte that doesn't take what is written
         self.silent = False
         self.built_in = False
-        self.needs = 0       # the least its pixels may be: the digits after the names (firmware after v0.69)
+        self.die = None      # the power goes in write n: what it was doing is left half done
+        self.crcs = True     # DATA_READ's CRC (v0.90); a firmware before it finds the request too long
+        self.reads = 0
+        self.erases = []     # which of its writes were erases
 
-    def good(self):
-        n, crc = struct.unpack_from("<II", self.mem, 24)
-        return self.mem[:6] == b"FNMF\x01\0" and self.mem[8:24] == self.build and self.needs <= n <= self.ROOM - 32 and zlib.crc32(self.mem[32:32 + n]) == crc
+    def says(self):
+        """The answer to its own question."""
+
+    def off(self, a, n):
+        """Where `n` bytes at the flash's address `a` are in `mem`: all in one of its places."""
+        assert self.AT <= a and a + n <= self.AT + self.ROOM, f"{n} bytes at {a:#x}"
+        return a - self.AT
 
     def ask(self, ty, p):
         if self.silent:
             return None
-        if ty == DATA_READ and p == b"\x80":
-            return (3, b"") if self.built_in else (0, struct.pack("<BII16s", self.good(), self.AT, self.ROOM, self.build))
+        if ty == DATA_READ and len(p) == 1:
+            return (3, b"") if self.built_in or p != self.ASK else self.says()
         if ty == DATA_READ:
+            self.reads += 1
+            if p[0] == 1:
+                _, a, n = struct.unpack("<BII", p)
+                k = self.off(a, n)
+                return (0, struct.pack("<I", zlib.crc32(self.mem[k:k + n]))) if self.crcs else (3, b"")
             op, a, n = struct.unpack("<BIB", p)
-            assert op == 0
-            return 0, bytes(self.mem[a - self.AT:a - self.AT + n])
+            assert op == 0 and 1 <= n <= 232
+            k = self.off(a, n)
+            return 0, bytes(self.mem[k:k + n])
         assert ty == DATA_WRITE
         op, a = struct.unpack_from("<BI", p)
-        a, d = a - self.AT, p[5:]
+        d = p[5:]
+        a = self.off(a, len(d) or 4096)
         if self.built_in:
             return 4, b""
         if self.busy:
             self.busy -= 1
             return 7, b""
+        dead = self.die is not None and self.erased + self.programmed + 1 >= self.die
         if op == 0:
-            assert not d and a % 4096 == 0 and 0 <= a < self.ROOM
-            self.mem[a:a + 4096] = b"\xff" * 4096
+            assert not d and a % 4096 == 0
+            self.mem[a:a + 4096] = bytes((k * 97 ^ k >> 3) & 0xFF for k in range(4096)) if dead else b"\xff" * 4096
             self.erased += 1
+            self.erases.append(self.erased + self.programmed)
         else:
-            assert op == 1 and 1 <= len(d) <= 64 and 0 <= a and a + len(d) <= self.ROOM and a // 256 == (a + len(d) - 1) // 256
-            for k, v in enumerate(d):
+            assert op == 1 and 1 <= len(d) <= 64 and a // 256 == (a + len(d) - 1) // 256
+            for k, v in enumerate(d[:len(d) // 2] if dead else d):
                 if a + k != self.stuck:
                     self.mem[a + k] &= v
             self.programmed += 1
-            if self.mem[a:a + len(d)] != d:
-                return 9, b"flash: a write failed"
+        if dead:
+            self.silent = True
+            return None
+        if op == 1 and self.mem[a:a + len(d)] != d:
+            return 9, b"flash: a write failed"
         return 0, b""
+
+    def on_again(self):
+        self.silent, self.die, self.erased, self.programmed = False, None, 0, 0
+
+
+class FakeFonts(Nor):
+    """The firmware's side of its fonts (app/src/fonts.rs)."""
+    AT, ROOM, ASK = 0x0F4000, 0x8000, b"\x80"
+
+    def __init__(self, build=BUILD):
+        super().__init__()
+        self.build = build
+        self.needs = 0       # the least its pixels may be: the digits after the names (firmware after v0.69)
+
+    def says(self):
+        return 0, struct.pack("<BII16s", self.good(), self.AT, self.ROOM, self.build)
+
+    def good(self):
+        n, crc = struct.unpack_from("<II", self.mem, 24)
+        return self.mem[:6] == b"FNMF\x01\0" and self.mem[8:24] == self.build and self.needs <= n <= self.ROOM - 32 and zlib.crc32(self.mem[32:32 + n]) == crc
 
 
 HEAD = 4 * 5  # the connect frames and the update frame
@@ -266,7 +306,7 @@ class Fonts(unittest.TestCase):
     def test_written_whole_and_checked(self):
         self.assertTrue(self.put(part()))
         self.assertEqual(bytes(self.r.mem[:len(part())]), part())
-        self.assertEqual((self.r.erased, self.r.programmed), (5, 270))
+        self.assertEqual((self.r.erased, self.r.programmed), (1, 270), "a blank sector isn't erased, but for the first")
         self.assertTrue(self.r.good())
 
     def test_the_same_ones_are_not_written_again(self):
@@ -289,24 +329,38 @@ class Fonts(unittest.TestCase):
                 self.r.needs, self.r.erased, self.r.programmed = needs, 0, 0
                 self.assertEqual(self.r.good(), not needs)
                 self.assertTrue(self.put(part(n=22_825)))
-                self.assertEqual((self.r.erased, self.r.programmed), (6, 358))
+                self.assertEqual((self.r.erased, self.r.programmed), (8, 358), "the whole area")
                 self.assertEqual(bytes(self.r.mem[:32 + 22_825]), part(n=22_825))
         # and back: the older firmware's own file writes its own
         self.assertTrue(self.put(part()))
         self.assertEqual(bytes(self.r.mem[:len(part())]), part())
 
     def test_somebody_elses_data_is_left_alone(self):
-        for at in (0, 40, 5_000, 17_300, 32_760):
-            with self.subTest(at=at):
+        for at, crcs in ((a, c) for a in (4_096, 5_000, 17_300, 32_765) for c in (True, False)):
+            with self.subTest(at=at, crcs=crcs):
                 self.r = FakeFonts()
+                self.r.crcs = crcs
                 self.r.mem[at:at + 3] = b"abc"
                 with self.assertRaises(Failed) as e:
                     self.put(part())
-                self.assertIn("didn't put there", str(e.exception))
+                self.assertIn("already some data", str(e.exception))
                 self.assertEqual((self.r.erased, self.r.programmed), (0, 0))
+                # shown to its owner: a no leaves it, a yes has all of it and then the fonts go in
+                asked = []
+                with self.assertRaisesRegex(Failed, "left as it is"):
+                    fonts(self.r.ask, part(), self.said.append, lambda what, found: asked.append(found))
+                self.assertEqual((self.r.erased, self.r.programmed), (0, 0))
+                a = self.r.AT + at // 4096 * 4096
+                self.assertEqual(asked, [{k: bytes(self.r.mem[k - self.r.AT:][:4096]) for k in (a, a + 4096) if self.r.mem[k - self.r.AT:][:4096].strip(b"\xff")}])
+                self.assertTrue(fonts(self.r.ask, part(), self.said.append, lambda what, found: True) and self.r.good())
+                self.assertEqual(bytes(self.r.mem).rstrip(b"\xff"), part().rstrip(b"\xff"))
 
-    def test_stopped_anywhere_it_can_be_done_again(self):
-        # the cable gone after each write in turn, over an older one: the next try is taken
+    def test_the_power_gone_in_any_write(self):
+        # a first install, over an older one, over a longer one: what that write was doing left half done. The next try is
+        # taken (v0.88 and before refused for good after a first erase that stopped: noise, and no header to say whose)
+        every_write(self, FakeFonts, lambda r, p: fonts(r.ask, p, self.said.append), part(), (b"", part(n=17_000), part(n=30_000)))
+
+    def test_the_cable_gone(self):
         for n in (1, 2, 4, 5, 6, 7, 20, 200):
             with self.subTest(n=n):
                 self.r = FakeFonts()
@@ -350,7 +404,7 @@ class Fonts(unittest.TestCase):
 
     def test_no_answer(self):
         self.r.silent = True
-        with self.assertRaisesRegex(Failed, "doesn't answer"):
+        with self.assertRaisesRegex(Failed, "no answer"):
             self.put(part())
 
     def test_another_builds(self):
@@ -365,17 +419,428 @@ class Fonts(unittest.TestCase):
 
     def test_after_an_install(self):
         say = self.said.append
-        fonts_after(self.r.ask, image(), "again", say)  # v0.65 and before: nothing asked, nothing said
+        rest(self.r.ask, image(), "again", say)  # v0.65 and before: nothing asked, nothing said
         self.assertEqual(self.said, [])
-        fonts_after(self.r.ask, image(BUILD), "again", say)  # none in the file, none there
+        rest(self.r.ask, image(BUILD), "again", say)  # none in the file, none there
         self.assertRegex(self.said[-1], "FONTS MISSING.*names and frequencies will be in a plain font")
-        fonts_after(self.r.ask, image(BUILD) + part(), "again", say)
+        rest(self.r.ask, image(BUILD) + part(), "again", say)
         self.assertTrue(self.r.good())
-        fonts_after(self.r.ask, image(BUILD), "again", say)  # none in the file, but the radio has them
+        rest(self.r.ask, image(BUILD), "again", say)  # none in the file, but the radio has them
         self.assertEqual(self.said[-1], "fonts: the radio has them")
         self.r.silent = True
-        with self.assertRaisesRegex(Failed, "the firmware is installed and works.*plain font.*by themselves: again"):
-            fonts_after(self.r.ask, image(BUILD) + part(), "again", say)
+        with self.assertRaisesRegex(Failed, "the firmware is installed and works.*plain font.*can't be opened.*by themselves: again"):
+            rest(self.r.ask, image(BUILD) + part(), "again", say)
+
+
+def every_write(t, fake, put, new, olds, flat=lambda p: p):
+    """The power gone in each write of an install in turn, over each of `olds`; then done again. `flat`: how a part lies in the
+    fake's `mem`."""
+    for old in map(flat, olds):
+        r = fake()
+        r.mem[:len(old)] = old
+        put(r, new)
+        n = r.erased + r.programmed
+        for k in sorted({*range(1, 30), *range(30, n, 37), n, *(e + d for e in r.erases for d in (0, 1, 2) if e + d <= n)}):
+            with t.subTest(old=len(old), write=k):
+                r = fake()
+                r.mem[:len(old)] = old
+                r.die = k
+                with t.assertRaises(Failed):
+                    put(r, new)
+                r.on_again()
+                t.assertTrue(put(r, new))
+                t.assertTrue(r.good() and bytes(r.mem[:len(flat(new))]) == flat(new))
+
+
+STAMP = 0x1234_5678
+
+
+def pages_part(stamp=STAMP, sizes=(1960, 3792, 1460, 3424), more=0, last=0, at=PLACES[0][0]):
+    """The pages' parts, as tools/pages.py writes them: the last `last` in the third place, `more` before them in the second."""
+    ps = [bytes((k * 41 ^ n ^ k >> 6) & 0xFF for k in range(n)) for n in sizes]
+    head, to, body = b"", [at + 16 * len(ps), *(a + 24 for a, _ in PLACES[1:])], [b""] * 3
+    for k, p in enumerate(ps):
+        i = (k >= len(ps) - more - last) + (k >= len(ps) - last)
+        head += struct.pack("<4I", stamp, zlib.crc32(p), to[i] + len(body[i]), len(p))
+        body[i] += p
+    return [head + body[0]] + [more_part(stamp, a, b) for (a, _), b in zip(PLACES[1:], body[1:]) if b]
+
+
+class FakePages(Nor):
+    """The firmware's side of its pages (app/src/overlay.rs): each page's own check. `mem`: the first place, then the second and
+    the third. `old`: v0.89's own (the third place is its only one)."""
+    (AT, FIRST), (MORE, SECOND), (LAST, THIRD), ASK = *PLACES, b"\x81"
+    ROOM = FIRST + SECOND + THIRD
+    old = False
+
+    def __init__(self, stamp=STAMP, count=4):
+        super().__init__()
+        self.stamp, self.count = stamp, count
+        self.on_air = 0  # so many questions are answered Busy
+
+    def off(self, a, n):
+        for at, room, k in ((self.AT, self.FIRST, 0), (self.MORE, self.SECOND, self.FIRST), (self.LAST, self.THIRD, self.FIRST + self.SECOND)):
+            if at <= a and a + n <= at + room and (at == self.LAST or not self.old):
+                return a - at + k
+        raise AssertionError(f"{n} bytes at {a:#x}")
+
+    @classmethod
+    def flat(cls, parts):
+        """The parts as `mem` has them; the first alone without what follows it."""
+        b, at = b"", {cls.AT: 0, cls.MORE: cls.FIRST, cls.LAST: cls.FIRST + cls.SECOND}
+        for k, p in enumerate(parts):
+            b = b.ljust(at[more_at(p) if p[:8] == MORE else V089[0] if struct.unpack_from("<I", p, 8)[0] < sum(V089) else cls.AT], b"\xff") + p
+        return b
+
+    def ask(self, ty, p):
+        if (ty, p) == (DATA_READ, b"\x82") and not self.silent:
+            return (3, b"") if self.built_in or self.old else (0, struct.pack("<4I", self.MORE, self.SECOND, self.LAST, self.THIRD))
+        return super().ask(ty, p)
+
+    def good(self):
+        n = 0
+        for k in range(self.count):
+            st, crc, a, m = struct.unpack_from("<4I", self.mem, self.FIRST + self.SECOND + 16 * k if self.old else 16 * k)
+            if st == self.stamp and m <= 4096:
+                n += zlib.crc32(self.mem[self.off(a, m):][:m]) == crc
+        return n
+
+    def says(self):
+        if self.on_air:
+            self.on_air -= 1
+            return 7, b""
+        return 0, struct.pack("<BBIII", self.good(), self.count, *(V089 if self.old else (self.AT, self.FIRST)), self.stamp)
+
+
+class Pages(unittest.TestCase):
+    """The pages, through the running firmware."""
+
+    def put(self, r, p):
+        return pages(r.ask, p, lambda s: None)
+
+    def test_the_power_gone_in_any_write(self):
+        every_write(self, FakePages, self.put, pages_part(), ([], pages_part(99, (3000, 200, 4096, 1024)), pages_part(99, (4096,) * 11)), FakePages.flat)
+
+    def test_the_power_gone_in_any_write_of_two_places(self):
+        # over nothing, over an older build's in both places, over one's that needed the first alone
+        olds = ([], pages_part(99, (4096,) * 40, more=9), pages_part(99, (3000, 200, 4096, 1024)))
+        every_write(self, FakePages, self.put, pages_part(more=2), olds, FakePages.flat)
+
+    def test_the_power_gone_in_any_write_of_three_places(self):
+        # over nothing, over an older build's in all three, over v0.89's, and over v0.89's beside an older build's in the other two
+        v089 = pages_part(89, (3000,) * 14, at=V089[0])
+        olds = ([], pages_part(99, (4096,) * 40, more=9, last=6), v089, pages_part(99, (4096,) * 20, more=3) + v089)
+        every_write(self, FakePages, self.put, pages_part(more=1, last=1), olds, FakePages.flat)
+
+    def test_a_third_place(self):
+        new, r = pages_part(more=1, last=1), FakePages()
+        self.assertEqual(len(new), 3)
+        self.assertTrue(self.put(r, new) and r.good() == 4)
+        self.assertEqual((r.erased, bytes(r.mem).rstrip(b"\xff")), (3, FakePages.flat(new)), "where it was blank the first sector of each")
+        r.erased = r.programmed = 0
+        self.assertTrue(self.put(r, new))
+        self.assertEqual((r.erased, r.programmed), (0, 0), "there already")
+        # a build that needs two leaves the third as it is; the next that needs it knows it for its own
+        r.stamp, k = 7, r.FIRST + r.SECOND
+        was = bytes(r.mem[k:])
+        self.assertTrue(self.put(r, pages_part(7, more=2)) and r.good() == 4)
+        self.assertEqual((r.erased, bytes(r.mem[k:])), (k // 4096, was))
+        r.stamp, r.erased = 8, 0
+        self.assertTrue(self.put(r, pages_part(8, more=1, last=1)) and r.good() == 4)
+        self.assertEqual(r.erased, r.ROOM // 4096)
+
+    def test_up_from_v089(self):
+        # its pages are where the third place is now: known by their table, and left whole until all that goes elsewhere is right
+        v089, k = pages_part(89, (3000,) * 14, at=V089[0])[0], FakePages.FIRST + FakePages.SECOND
+        for how, at in ((None, 0), *((how, a) for how in ("doesn't take", "goes bad") for a in (900, 5000, FakePages.FIRST + 100, FakePages.FIRST + 1000))):
+            with self.subTest(how, at=at):
+                r = FakePages()
+                r.mem[k:k + len(v089)] = v089
+                r.stuck, real, seen = at if how == "doesn't take" else None, r.ask, []
+
+                def ask(ty, p):  # noqa: B023
+                    if ty == DATA_WRITE and r.LAST <= struct.unpack_from("<I", p, 1)[0] < r.LAST + r.THIRD:
+                        seen.append(r.good())
+                    if how == "goes bad" and p == r.ASK and r.programmed:
+                        r.mem[at] = 0
+                    return real(ty, p)
+                if how is None:
+                    self.assertTrue(pages(ask, pages_part(more=1, last=1), lambda s: None) and r.good() == 4)
+                    self.assertTrue(seen and min(seen) >= 3)
+                    continue
+                with self.assertRaisesRegex(Failed, "some damaged" if how == "goes bad" else "refused"):
+                    pages(ask, pages_part(more=1, last=1), lambda s: None)
+                self.assertEqual((seen, bytes(r.mem[k:k + len(v089)])), ([], v089), "v0.89 still has all of it")
+
+    def test_back_to_v089(self):
+        # its firmware runs again and has the one place, with a later version's part in it, or what a stop left of that
+        new, v089, k = pages_part(more=1, last=1), pages_part(89, (3000,) * 14, at=V089[0]), FakePages.FIRST + FakePages.SECOND
+
+        def radio(there):
+            r = FakePages(89, 14)
+            r.old, r.mem[:len(there)] = True, there
+            return r
+        for there in (FakePages.flat(new), FakePages.flat(v089), b""):
+            r = radio(there)
+            self.assertTrue(self.put(r, v089) and r.good() == 14)
+            self.assertEqual(bytes(r.mem[:k]), radio(there).mem[:k], "the others aren't its")
+            n = r.erased + r.programmed
+            for die in range(1, n + 1, 1 if n < 60 else 7):
+                r = radio(there)
+                r.die = die
+                with self.assertRaises(Failed):
+                    self.put(r, v089)
+                r.on_again()
+                self.assertTrue(self.put(r, v089) and r.good() == 14, die)
+        # and up again
+        r.old, r.stamp, r.count = False, STAMP, 4
+        self.assertTrue(self.put(r, new) and r.good() == 4)
+        # v0.88 has them all in its image: nothing is asked of the flash
+        r = radio(FakePages.flat(new))
+        r.built_in, r.erased, r.programmed = True, 0, 0
+        self.assertTrue(self.put(r, []))
+        self.assertEqual((r.erased, r.programmed, bytes(r.mem).rstrip(b"\xff")), (0, 0, FakePages.flat(new)))
+
+    def test_a_stop_in_the_third_place_then_v089(self):
+        # the way up stopped in any write of that place: v0.89, installed again, knows it for its own, whatever is left there; that
+        # install stopped too; and up again
+        # (as in a build most of the first pages are in the first place)
+        sizes = (1000,) * 10 + (3000, 1460) + (4096, 2222, 3333, 4096)
+        new, v089 = pages_part(sizes=sizes, more=2, last=4), pages_part(89, (3400,) * 14, at=V089[0])
+        self.assertGreater(len(new[2]), 3 * 4096)
+
+        def up(die, r):
+            r.old, r.stamp, r.count, r.die = False, STAMP, len(sizes), die
+            if die is None:
+                return self.assertTrue(self.put(r, new) and r.good() == len(sizes))
+            with self.assertRaises(Failed):
+                self.put(r, new)
+            return r.on_again()
+
+        def down(r, die=None):
+            r.old, r.stamp, r.count = True, 89, 14
+            if die is not None:
+                r.die = die
+                with self.assertRaises(Failed):
+                    self.put(r, v089)
+                r.on_again()
+            self.assertTrue(self.put(r, v089) and r.good() == 14)
+
+        def radio():
+            r = FakePages()
+            r.mem[: len(v089_flat)] = v089_flat
+            return r
+        v089_flat = FakePages.flat(v089)
+        r = radio()
+        up(None, r)
+        n, sectors = r.erased + r.programmed, FakePages.THIRD // 4096
+        begin = n - sectors - -(-len(new[2]) // 64)
+        for die in sorted({*range(begin + 1, begin + sectors + 8), *range(begin + sectors + 8, n, 23), n}):
+            for again in (None, 1, sectors - 1, sectors, sectors + 1, sectors + 9):
+                with self.subTest(die=die - begin, again=again):
+                    r = radio()
+                    up(die, r)
+                    down(r, again)
+                    up(None, r)
+
+    def test_a_second_place(self):
+        new, r = pages_part(more=2), FakePages()
+        self.assertTrue(self.put(r, new) and r.good() == 4)
+        self.assertEqual((r.erased, bytes(r.mem).rstrip(b"\xff")), (2, FakePages.flat(new)), "where it was blank the first sector of each")
+        r.erased = r.programmed = 0
+        self.assertTrue(self.put(r, new))
+        self.assertEqual((r.erased, r.programmed), (0, 0), "there already")
+        # a build that needs the first alone leaves the second as it is; the next that needs it knows it for its own
+        r.stamp, was = 7, bytes(r.mem[r.FIRST:])
+        self.assertTrue(self.put(r, pages_part(7)) and r.good() == 4)
+        self.assertEqual((r.erased, bytes(r.mem[r.FIRST:])), (r.FIRST // 4096, was))
+        r.stamp, r.erased = 8, 0
+        self.assertTrue(self.put(r, pages_part(8, more=1)) and r.good() == 4)
+        self.assertEqual(r.erased, (r.FIRST + r.SECOND) // 4096)
+
+    def test_somebody_elses_data_in_a_place(self):
+        # (the second's first sector is looked at too: nothing of ours is lost there without a table that says so)
+        both = FakePages.FIRST + FakePages.SECOND
+        for at, crcs in ((a, c) for a in (4096, FakePages.FIRST - 1, FakePages.FIRST, FakePages.FIRST + 5000, both - 1, both, both + 8, both + 5000, FakePages.ROOM - 1) for c in (True, False)):
+            with self.subTest(at=at, crcs=crcs):
+                r = FakePages()
+                r.crcs, r.mem[at] = crcs, 0x41
+                with self.assertRaisesRegex(Failed, "already some data"):
+                    self.put(r, pages_part(more=1, last=1))
+                self.assertEqual((r.erased, r.programmed), (0, 0), "none is written")
+                if at >= both:  # one that needs two isn't stopped by what is in the third
+                    self.assertTrue(self.put(r, pages_part(more=1)) and r.good() == 4 and r.mem[at] == 0x41)
+                if at >= r.FIRST:  # a file that needs the first alone isn't stopped by what is in the second
+                    self.assertTrue(self.put(r, pages_part()) and r.good() == 4 and r.mem[at] == 0x41)
+
+    def full(self, *at):
+        r = FakePages()
+        for a in at:
+            r.mem[a:a + 6] = b"stored"
+        return r
+
+    def test_old_data_replaced(self):
+        # in the first place's blocks and in all three: asked once, everything that is there given to be copied, the first block's too
+        for at in ((0x3000, 0x3400, 0x9FFE), (10, FakePages.FIRST - 6), (0x3000, FakePages.FIRST + 9, FakePages.FIRST + FakePages.SECOND + 4096)):
+            with self.subTest(at=at):
+                r, asked = self.full(*at), []
+                was = bytes(r.mem)
+
+                def old(what, found):  # noqa: B023
+                    self.assertEqual((r.erased, r.programmed), (0, 0), "nothing before the answer")  # noqa: B023
+                    asked.append(found)  # noqa: B023
+                    return True
+                self.assertTrue(pages(r.ask, pages_part(more=1, last=1), lambda s: None, old) and r.good() == 4)
+                self.assertEqual(len(asked), 1)
+                have = {r.off(a, 4096): b for a, b in asked[0].items()}
+                self.assertEqual(have, {k: was[k:k + 4096] for k in range(0, r.ROOM, 4096) if was[k:k + 4096].strip(b"\xff")})
+                self.assertEqual(bytes(r.mem).rstrip(b"\xff"), FakePages.flat(pages_part(more=1, last=1)), "nothing of it is left")
+
+    def test_old_data_and_the_power_gone_in_any_write(self):
+        # the next try asks again while any of it is left, and finishes by itself once none is
+        new = pages_part(more=1, last=1)
+        ask = lambda what, found: True  # noqa: E731
+        r = self.full(0x3000, FakePages.FIRST - 6, FakePages.FIRST + 9)
+        pages(r.ask, new, lambda s: None, ask)
+        n = r.erased + r.programmed
+        for die in sorted({*range(1, 60), *range(60, n, 11), n}):
+            with self.subTest(die=die):
+                r = self.full(0x3000, FakePages.FIRST - 6, FakePages.FIRST + 9)
+                left, real = [die], r.ask
+
+                def cut(ty, p):  # noqa: B023
+                    if ty == DATA_WRITE:
+                        left[0] -= 1  # noqa: B023
+                        if left[0] < 0:  # noqa: B023
+                            return None
+                    return real(ty, p)  # noqa: B023
+                if die < n:
+                    with self.assertRaises(Failed):
+                        pages(cut, new, lambda s: None, ask)
+                self.assertTrue(pages(r.ask, new, lambda s: None, ask) and r.good() == 4)
+
+    def test_what_the_owner_is_told(self):
+        found = {0x3E0000: b"\x01" + b"\xff" * 4095, 0x3E1000: bytes(4096)}
+        with tempfile.TemporaryDirectory() as d:
+            for answer in ("", "no", "y", EOFError):
+                said = []
+
+                def ask(q):  # noqa: B023
+                    if answer is EOFError:  # noqa: B023
+                        raise EOFError
+                    return answer  # noqa: B023
+                self.assertFalse(replace("the code of its screens", found, ask, said.append, d))
+                self.assertEqual(os.listdir(d), [])
+                self.assertRegex(said[0], "already has some data where this firmware keeps the code of its screens: 2 blocks of 4 KB, the first at 0x3e0000")
+                self.assertRegex(said[0], "saved on the radio before this firmware was installed")
+                self.assertNotRegex(said[0].lower(), "fagci|nicfw|radtel|stock")
+            self.assertTrue(replace("x", found, lambda q: " Yes ", said.append, d))
+            (name,) = os.listdir(d)
+            self.assertIn(name, said[-1])
+            with open(os.path.join(d, name), encoding="ascii") as f:
+                j = json.load(f)
+            self.assertEqual({int(b["at"], 16): bytes.fromhex(b["data"]) for b in j["blocks"]}, found)
+            r = self.full(0x3000)
+            with self.assertRaisesRegex(Failed, "copy couldn't be saved .*nothing was replaced"):
+                pages(r.ask, pages_part(), said.append, lambda what, found: replace(what, found, lambda q: "yes", said.append, os.path.join(d, "none")))
+            self.assertEqual((r.erased, r.programmed), (0, 0))
+
+    def test_a_firmware_without_that_place(self):
+        r = FakePages()
+        real = r.ask
+        for answer in ((3, b""), (0, b""), (0, struct.pack("<II", 0x344000, 0xE000)), (0, struct.pack("<II", 0x343000, 0x800))):
+            r.ask = lambda ty, p: answer if p == b"\x82" else real(ty, p)  # noqa: B023
+            with self.assertRaisesRegex(Failed, "another build"):
+                self.put(r, pages_part(more=1))
+        self.assertEqual((r.erased, r.programmed), (0, 0))
+
+    def test_a_blank_place_is_seen_quickly(self):
+        # 33 sectors by their CRC; a firmware without it is read: 18 requests of 232 bytes a sector, and the one it refuses
+        for crcs, most in ((True, 42), (False, 33 * 19 + 10)):
+            r = FakePages()
+            r.crcs = crcs
+            self.assertTrue(self.put(r, pages_part()) and r.good() == 4)
+            self.assertLess(r.reads, most)
+
+    def test_on_the_air(self):
+        r = FakePages()
+        r.on_air, r.busy = 2, 3
+        self.assertTrue(self.put(r, pages_part()) and r.good() == 4)
+
+    def test_after_the_fonts(self):
+        # one can't go in: the other does
+        f, p = FakeFonts(), FakePages()
+        img = image(BUILD)
+        p.stamp = struct.unpack("<I", img[-16:-12])[0]
+        new = pages_part(p.stamp)
+        data = img + part() + framed(new)
+        both = lambda ty, q: (p if q in (b"\x81", b"\x82") or len(q) > 4 and struct.unpack_from("<I", q, 1)[0] >= p.AT else f).ask(ty, q)
+        f.mem[9_000] = 0
+        with self.assertRaisesRegex(Failed, "works, but its fonts aren't on the radio.*plain font. Try again by themselves: again"):
+            rest(both, data, "again", lambda s: None)
+        self.assertEqual((f.erased, p.good()), (0, 4))
+        f.mem[9_000], p.mem[:] = 0xFF, (b"abc" * p.ROOM)[:p.ROOM]
+        with self.assertRaisesRegex(Failed, "works, but some of its screens can't be opened .there is already some data"):
+            rest(both, data, "again", lambda s: None)
+        self.assertTrue(f.good())
+        asked = []
+        rest(both, data, "again", lambda s: None, lambda what, found: asked.append((what, len(found))) or True)
+        self.assertEqual((asked, p.good()), ([("the code of its screens", p.FIRST // 4096)], 4), "asked once, of the place this file needs")
+
+    def test_not_written_again_and_refused(self):
+        r = FakePages()
+        self.assertTrue(self.put(r, pages_part()))
+        r.erased = r.programmed = 0
+        self.assertTrue(self.put(r, pages_part()))
+        self.assertTrue(self.put(r, []))
+        self.assertEqual((r.erased, r.programmed), (0, 0))
+        with self.assertRaisesRegex(Failed, "another build"):
+            self.put(r, pages_part(99))
+        r.mem[5000] ^= 1  # one bit: written again
+        self.assertTrue(self.put(r, pages_part()) and r.good() == 4)
+        r = FakePages(99)  # a new image over old pages, none in the file
+        r.mem[:len(pages_part()[0])] = pages_part()[0]
+        self.assertFalse(self.put(r, []))
+        self.assertEqual((r.erased, r.programmed), (0, 0))
+        r = FakePages()
+        r.built_in = True
+        self.assertTrue(self.put(r, pages_part()))
+        self.assertEqual((r.erased, r.programmed), (0, 0))
+        r = FakePages()
+        r.mem[:] = (b"abc" * r.ROOM)[:r.ROOM]
+        with self.assertRaisesRegex(Failed, "already some data"):
+            self.put(r, pages_part())
+        self.assertEqual((r.erased, r.programmed), (0, 0))
+
+    def test_in_a_file(self):
+        img = image(BUILD)
+        st = struct.unpack("<I", img[-16:-12])[0]
+        for more in (0, 1, 3):
+            p = pages_part(st, more=more)
+            data = img + part() + framed(p)
+            self.assertEqual((check(data)[0], split(data), pages_of(data)), ([], (img, part()), p))
+            for what, d, why in (("cut", data[:-1], "cut short"), ("something after it", data + b"\0", "cut short"), ("another build's", img + part() + framed(pages_part(99, more=more)), "another build"),
+                                 ("damaged", data[:-9] + b"\0" + data[-8:], "damaged"), ("no fonts before them", img + part()[:-1] + framed(p), "fonts"),
+                                 ("too long", img + part() + framed([p[0] + bytes(0x22000), *p[1:]]), "cut short"), ("a page changed", img + part() + framed([p[0][:-1] + b"\0", *p[1:]]), "belong together")):
+                with self.subTest(what, more=more):
+                    self.assertRegex("; ".join(check(d)[0]), why)
+        # the second place's: gone, its head for another build or place, too long for it
+        first, far = pages_part(st, more=1)
+        body = far[24:]
+        for what, more, why in (("gone", [], "belong together"), ("cut in its head", [far[:20]], "cut short"), ("another build's", [more_part(99, PLACES[1][0], body)], "another build"),
+                                ("another place's", [more_part(st, 0x280000, body)], "doesn't know"), ("out of order", [more_part(st, PLACES[2][0], body), far], "doesn't know"), ("twice", [far, far], "doesn't know"), ("too long", [more_part(st, PLACES[1][0], body + bytes(0xF000))], "doesn't know"),
+                                ("another page's bytes", [more_part(st, PLACES[1][0], body[:-1] + b"\0")], "belong together")):
+            with self.subTest(what):
+                self.assertRegex("; ".join(check(img + part() + framed([first, *more]))[0]), why)
+        # some for the third place too, and the first page of all there: not taken for v0.89's
+        for more, last in ((1, 1), (0, 1), (0, 4), (2, 2)):
+            p = pages_part(st, more=more, last=last)
+            data = img + part() + framed(p)
+            self.assertEqual((check(data)[0], pages_of(data)), ([], p), (more, last))
+        # v0.89's file, for its own place
+        old = pages_part(st, at=V089[0])
+        self.assertEqual(check(img + part() + framed(old))[0], [])
+        self.assertTrue(check(img + part() + framed([old[0] + bytes(V089[1])]))[0])
 
 
 class Files(unittest.TestCase):

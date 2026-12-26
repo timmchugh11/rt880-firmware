@@ -2,6 +2,7 @@
 use crate::model::*;
 use crate::store::Store;
 use crate::helptext::{self, At};
+use crate::labels::{self, Pick};
 use crate::App;
 use ferrite_ui::canvas;
 use ferrite_ui::fonts::{BODY, BODY_B, SBAR_H, TITLE};
@@ -42,9 +43,12 @@ pub(crate) fn header(lcd: &mut AnyPanel<'_>, left: &[u8], right: &[u8]) {
 pub(crate) struct Row2<'a> {
     pub tag: &'a [u8],
     pub title: &'a [u8],
+    // (no tag: the texts start at the left)
     /// A callsign: in the title font.
     pub big: bool,
     pub right: &'a [u8],
+    /// Pixels left free right of it.
+    pub room: i32,
     pub sub: &'a [u8],
     /// The line's colour (0: grey).
     pub sub_c: u16,
@@ -66,10 +70,12 @@ pub(crate) fn row2(lcd: &mut AnyPanel<'_>, y: i32, r: &Row2, cue: w::Cue) {
     canvas::banded(lcd, 0, y, W, ROW2_H, bg, |b| {
         b.fill(0, y + ROW2_H - 1, W, 1, LINE);
         let tw = text4_width(r.tag, &BODY) + 8;
-        b.text4_rows(12, y + 16, r.tag, &BODY, sub, bg, y + 5, y + 18);
-        b.frame_r(8, y + 4, tw, 15, 1, box_c);
-        let x = 8 + 46.max(tw + 4);
-        let end = W - 8 - text4_width(r.right, &BODY_B);
+        let x = if r.tag.is_empty() { 8 } else { 8 + 46.max(tw + 4) };
+        if x > 8 {
+            b.text4_rows(12, y + 16, r.tag, &BODY, sub, bg, y + 5, y + 18);
+            b.frame_r(8, y + 4, tw, 15, 1, box_c);
+        }
+        let end = W - 8 - r.room - text4_width(r.right, &BODY_B);
         // (the lines' rows meet at y + 18: a tail of the first ends there, as Ferrite's)
         b.text4_rows(end, y + 17, r.right, &BODY_B, fg, bg, y + 1, y + 21);
         let mut tx = x;
@@ -78,11 +84,11 @@ pub(crate) fn row2(lcd: &mut AnyPanel<'_>, y: i32, r: &Row2, cue: w::Cue) {
             tx += 10;
         }
         let (f, base) = if r.big { (&TITLE, y + 16) } else { (&BODY_B, y + 17) };
-        b.text4_rows(tx, base, w::fit(r.title, f, end - 6 - tx), f, fg, bg, y + 1, y + 21);
+        b.text4_rows(tx, base, w::fit_name(r.title, f, end - 6 - tx), f, fg, bg, y + 1, y + 21);
         let end = W - 8 - text4_width(r.sub_right, &BODY);
         b.text4_rows(end, y + 29, r.sub_right, &BODY, sub, bg, y + 18, y + ROW2_H - 1);
         let sc = if r.selected || r.sub_c == 0 { sub } else { r.sub_c };
-        b.text4_rows(x, y + 29, w::fit(r.sub, &BODY, end - 6 - x), &BODY, sc, bg, y + 18, y + ROW2_H - 1);
+        b.text4_rows(x, y + 29, w::fit_name(r.sub, &BODY, end - 6 - x), &BODY, sc, bg, y + 18, y + ROW2_H - 1);
         cue.draw(b);
     });
 }
@@ -108,6 +114,10 @@ pub(crate) fn page2(lcd: &mut AnyPanel<'_>, r: &Row2, details: &[(&str, &[u8], u
         let h = w::kv_h(&w::KV_DETAIL, v, 0);
         w::kv(lcd, y, h, &w::KV_DETAIL, l.as_bytes(), v, *c, false, w::Cue::default());
         y += h;
+    }
+    // (beside the text: another page's rows may have ended lower)
+    for x in [0, W - 8] {
+        lcd.fill(x, y, 8, w::HINT_Y - y, BG);
     }
     y = y.max(TEXT_Y);
     w::wrap(lcd, 8, W - 16, y, w::HINT_Y, y + 17, 17, text, &BODY, TEXT, BG);
@@ -159,6 +169,7 @@ pub(crate) fn head_text<const N: usize>(st: &Store, sl: &Slot, out: &mut Buf<N>)
             num3(out, num + 1);
             out.push(" · ".as_bytes());
             match st.get(num).map(|c| c.zone).filter(|&z| z < st.zones()) {
+                _ if sl.local => out.push(b"Local"),
                 Some(z) => out.push(crate::store::trim(&st.zone_name(z))),
                 None => out.push(b"No zone"),
             }
@@ -193,11 +204,22 @@ pub(crate) fn mmss<const N: usize>(b: &mut Buf<N>, s: u32) {
     b.push(&[b'0' + (r / 10) as u8, b'0' + (r % 10) as u8]);
 }
 
-pub(crate) fn value_text(it: Item, v: u8) -> Buf<16> {
+/// A setting's value as text: the longest is "Power on + unlock".
+pub(crate) type Val = Buf<20>;
+
+pub(crate) fn value_text(it: Item, v: u8) -> Val {
+    if it == Item::Tones {
+        return labels::tone(v);
+    }
     let mut b = Buf::new();
-    match it.opts() {
-        Opts::List(l) => b.push(l[(v as usize).min(l.len() - 1)].as_bytes()),
-        Opts::Range(..) => {
+    match labels::opts(it) {
+        Pick::Range(..) if it == Item::Tz => {
+            let mut t = Buf::<16>::new();
+            ferrite_app::settings::tz_text(ferrite_app::settings::TIME_ZONES[v as usize % ferrite_app::settings::TIME_ZONES.len()], &mut t);
+            b.push(t.as_bytes());
+        }
+        Pick::List(_) => b.push(labels::choice(it, v).as_bytes()),
+        Pick::Range(..) => {
             let _ = ufmt::uwrite!(b, "{}", v);
         }
     }
@@ -228,11 +250,11 @@ pub(crate) fn cue(top: usize, n: usize) -> w::Cue {
     }
 }
 
-pub(crate) fn keep_visible(sel: usize, top: usize) -> usize {
+pub(crate) fn keep_visible(sel: usize, top: usize, rows: usize) -> usize {
     if sel < top {
         sel
-    } else if sel >= top + ROWS {
-        sel + 1 - ROWS
+    } else if sel >= top + rows {
+        sel + 1 - rows
     } else {
         top
     }
@@ -248,12 +270,14 @@ pub(crate) fn help_at(lcd: &mut AnyPanel<'_>, text: At, path: &[u8]) {
     help(lcd, helptext::read(text, &mut [0; helptext::MAX]), path);
 }
 
-/// The S-meter: 20 segments, green, the top three amber (Ferrite's colours).
-pub(crate) fn meter(lcd: &mut AnyPanel<'_>, x: i32, y: i32, lit: u8, bg: u16) {
+/// The S-meter: 20 segments, green while the squelch is `open` (HOME-6) with the top three amber, grey while it is shut.
+pub(crate) fn meter(lcd: &mut AnyPanel<'_>, x: i32, y: i32, lit: u8, open: bool, bg: u16) {
     canvas::banded(lcd, x, y, 20 * 9, 7, bg, |b| {
         for i in 0..20u8 {
             let c = if i < lit {
-                if i < 17 {
+                if !open {
+                    DIM
+                } else if i < 17 {
                     GREEN
                 } else {
                     AMBER

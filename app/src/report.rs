@@ -2,6 +2,8 @@
 //! APRS in 8 KB, more than this radio has left; this reads the reports stations send in under 2: plain and compressed
 //! positions, Mic-E, objects, items and status, to the same values (linktest's tests/heard.rs holds the two together). Not
 //! read: the weather (it stays in the text), and the few metres more that `!DAO!` gives.
+use ferrite_app::aprs::mic_e_code;
+use ferrite_app::aprs_live::uaprs::parse::mic_e_device;
 use ferrite_app::data::Sym;
 use ferrite_ui::text::Buf;
 
@@ -15,10 +17,14 @@ pub struct Place {
     pub course: Option<(u16, u16)>,
     /// Metres.
     pub alt: Option<i32>,
+    /// A Mic-E station's status, as Ferrite numbers it (APRS-5.3; 0: none), and which radio it said it is (uaprs::parse's
+    /// number and 1; 0: it didn't).
+    pub mic_e: u8,
+    pub device: u8,
 }
 
 impl Place {
-    pub(crate) const NONE: Place = Place { lat: 0, lon: 0, sym: Sym { table: 0, code: 0 }, course: None, alt: None };
+    pub(crate) const NONE: Place = Place { lat: 0, lon: 0, sym: Sym { table: 0, code: 0 }, course: None, alt: None, mic_e: 0, device: 0 };
 }
 
 /// A comment, as far as it is kept.
@@ -85,10 +91,11 @@ fn angle(deg: i32, min: [u8; 4], neg: bool) -> Option<i32> {
 /// The place, when it is one and has a symbol.
 fn at(lat: i32, lon: i32, table: u8, code: u8) -> Option<Place> {
     let ok = lat.abs() <= 90_000_000 && lon.abs() <= 180_000_000 && matches!(table, b'/' | b'\\' | b'A'..=b'Z' | b'0'..=b'9') && (b'!'..=b'~').contains(&code);
-    ok.then(|| Place { lat, lon, sym: Sym::new(table, code), course: None, alt: None })
+    ok.then(|| Place { lat, lon, sym: Sym::new(table, code), ..Place::NONE })
 }
 
 /// Course, and knots.
+#[inline(never)]
 fn way(c: i32, kn: i32) -> Option<(u16, u16)> {
     (1..=360).contains(&c).then_some((c as u16, (kn * 1852 / 1000) as u16))
 }
@@ -142,6 +149,7 @@ fn compressed(b: &[u8], text: &mut Text) -> Option<Place> {
 }
 
 /// (A compressed report can give 15 million feet: too many to multiply first.)
+#[inline(never)]
 fn metres(ft: i32) -> i32 {
     ft / 1250 * 381 + ft % 1250 * 381 / 1250
 }
@@ -196,11 +204,11 @@ fn mic_e(dest: &[u8], b: &[u8], text: &mut Text) -> Option<Place> {
     let c = n(4) % 10 * 100 + n(5);
     o.course = way(if c < 400 { c } else { c - 400 }, (n(3) * 10 + n(4) / 10) % 800);
     // the radio's mark: a character before the text, for the newer ones two after it
-    let mut t = match rest {
-        [b'`' | b'\'', t @ .., b'_' | b'(' | b'|' | b'^' | b'*' | b':' | b'[' | b' ', _] => t,
-        [b'>' | b']', t @ .., b'=' | b'^' | b'&'] | [b'>' | b']' | b'`' | b'\'', t @ ..] => t,
-        t => t,
-    };
+    let (mut t, device) = mic_e_device(rest);
+    o.device = device.map_or(0, |d| d + 1);
+    // the first three characters are the status's bits: a digit or L is 0; capitals A to K are the custom ones
+    let bits = (0..3).fold(0, |b, i| b << 1 | (dest[i] >= b'A' && dest[i] != b'L') as u8);
+    o.mic_e = mic_e_code(bits, dest[..3].iter().any(|c| (b'A'..=b'K').contains(c)));
     if let Some((m, r)) = t.split_at_checked(4).filter(|(m, _)| m[3] == b'}') {
         if let Some(m) = base91(&m[..3]) {
             (o.alt, t) = (Some(m as i32 - 10_000), r);

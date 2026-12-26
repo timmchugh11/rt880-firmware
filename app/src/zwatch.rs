@@ -167,13 +167,27 @@ pub(crate) fn tick(app: &mut App) {
         } else if app.live.rx[k] || app.paused_until.is_some() || keying {
             app.zw.at[k] = app.now;
         } else if app.now.wrapping_sub(app.zw.at[k]) >= STAY_MS {
-            app.zw.back[k] = None;
-            app.slots[k] = Slot { step: app.slots[k].step, ..b };
-            match b.chan.and_then(|n| app.store.get(n)) {
-                Some(c) => app.slots[k] = crate::chans::slot_on(&app.slots[k], app.own_sq[k], &c),
-                None => crate::chans::off(&mut app.slots[k], app.own_sq[k]),
-            }
-            app.part = true;
+            own(app, k, b);
+        }
+    }
+}
+
+/// Slot `k` back on its own channel, `b`.
+fn own(app: &mut App, k: usize, b: Slot) {
+    app.zw.back[k] = None;
+    app.slots[k] = Slot { step: app.slots[k].step, ..b };
+    match b.chan.and_then(|n| app.store.get(n)) {
+        Some(c) => app.slots[k] = crate::chans::slot_on(&app.slots[k], app.own_sq[k], &c),
+        None => crate::chans::off(&mut app.slots[k], app.own_sq[k]),
+    }
+    app.part = true;
+}
+
+/// Every slot back on its own, at once: the crossband repeater is about to use them.
+pub(crate) fn put_back(app: &mut App) {
+    for k in 0..SLOTS {
+        if let Some(b) = app.zw.back[k].filter(|_| app.slots[k].chan == Some(app.zw.heard[k])) {
+            own(app, k, b);
         }
     }
 }

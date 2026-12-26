@@ -1,6 +1,7 @@
 //! The event log (Ferrite's INBOX-6; Console's Event Log page reads it with `LOG_READ`, LINK-42).
 //!
-//! **What is logged:** the DTMF heard on a slot, the one of Ferrite's sources this radio decodes. A string is the digits
+//! **What is logged:** the DTMF heard on a slot, the pages of Pager mode ([`crate::pager`]) and the callsigns heard in Morse
+//! ([`crate::cw`]): the sources of Ferrite's this radio decodes (docs/DECODERS.md). A DTMF string is the digits
 //! no more than [`GAP_MS`] apart on one slot and frequency, as its card shows them (Ferrite's dtmfrx), but whole up to
 //! [`TEXT`] digits, and one record when it has ended. Only digits that came with a carrier count.
 //!
@@ -119,6 +120,6 @@ pub(crate) fn tick(app: &mut App) {
     e.utc = app.utc().map_or(0, |t| t.saturating_sub(ago));
     // a log that can't be written isn't worth a popup; the store counts the flash's faults
     if app.store.log_event(&e).is_ok() {
-        crate::log::logged(app);
+        crate::log::logged(app, e.src);
     }
 }

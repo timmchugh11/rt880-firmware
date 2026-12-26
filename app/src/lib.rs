@@ -14,7 +14,7 @@
 #[macro_export]
 macro_rules! build {
     () => {
-        "0.92"
+        "0.96"
     };
 }
 
@@ -68,9 +68,28 @@ impl<T, const N: usize> Nones for [Option<T>; N] {
 pub const DRY: bool = cfg!(feature = "tx-bench");
 #[cfg(feature = "tx-bench")]
 pub mod bench;
+mod acars;
+mod acfg;
+mod book;
+mod chat;
+mod inbox;
+pub mod alert;
 pub mod aprs;
+mod ask;
+mod digi;
+pub mod decoders;
 pub mod packet;
 pub mod report;
+mod satcalc;
+mod sats;
+pub mod satstore;
+mod satui;
+mod compass;
+pub mod geo;
+pub mod gps;
+mod gpsread;
+mod gpsui;
+pub mod wps;
 
 pub mod digits;
 pub mod events;
@@ -82,45 +101,76 @@ pub mod link;
 pub mod model;
 pub mod gate;
 pub mod helptext;
+mod keep;
+mod kiss;
+mod labels;
+mod lists;
 pub mod listen;
+mod local;
+mod ranges;
 pub mod naps;
 mod over;
+mod pager;
+mod phrases;
+mod posentry;
+mod permit;
+mod pin;
+mod power;
+pub mod sounds;
 pub mod ssb;
 pub mod store;
+mod opts;
+pub mod traffic;
 
 mod chans;
+pub mod cw;
 mod draw;
 mod dtmf;
 mod edit;
 mod entry;
+mod hear;
 mod heard;
 mod home;
 mod info;
 mod layouts;
 mod lights;
 mod log;
+mod lowhome;
 mod menu;
 mod msgs;
 /// Slot C, which APRS mode takes.
 pub const APRS_SLOT: usize = msgs::C;
 pub(crate) mod readback;
+pub mod overlay;
+pub mod place;
 mod scan;
+mod smart;
+mod station;
 mod tones;
 pub mod counter;
 mod scope;
 mod tsearch;
+pub use tsearch::Detect;
+mod fox;
+mod hfmode;
 mod forms;
 mod hello;
 mod text;
 mod chedit;
 mod zones;
+mod zonelist;
 mod save;
 mod tx;
 pub mod bkchip;
+mod xb;
+#[cfg(not(target_os = "none"))]
+pub mod xbfake;
+pub mod xbkey;
+pub mod xbrun;
 pub mod zwatch;
 
 use draw::Draw;
-use ferrite_ui::fonts::SBAR_H;
+use ferrite_ui::fonts::{BODY, BODY_ADV, SBAR_H};
 use ferrite_ui::gfx::{Gfx, BG};
 use ferrite_ui::panel::{Panel, W};
 use ferrite_ui::text::Buf;
@@ -128,7 +178,12 @@ use ferrite_ui::widgets::{self as w, StatusBar};
 /// linktest's check against Ferrite's own lists: a menu's rows (a group's number, 74 for MENU 0 7 4; 0 is Quick), each
 /// its name and whether it is greyed for good.
 pub fn menu_rows(g: u8) -> impl Iterator<Item = (&'static str, bool)> {
-    menu::entries(if g == 0 { Screen::Quick } else { Screen::Group(g) }).iter().map(|e| (e.name, matches!(e.act, menu::Act::Grey)))
+    menu::entries(if g == 0 { Screen::Quick } else { Screen::Group(g) }).iter().map(|e| (e.name(), matches!(e.act, menu::Act::Grey)))
+}
+
+/// linktest's check of the packed words ([`labels`]) against what they are made from: a setting's name, and its value `v`.
+pub fn item_text(it: Item, v: u8) -> (&'static str, Buf<20>) {
+    (labels::name(it), draw::value_text(it, v))
 }
 
 /// Ferrite's checks at PTT on the RT-880 (tests): why it won't transmit, None when it would.
@@ -146,7 +201,11 @@ const SLOTS_ANT: usize = 2 + 18 * SLOTS;
 const SLOTS_VERSION: u8 = 1;
 /// How long the slots must stay the same before they are saved.
 pub const SLOTS_SAVE_MS: u32 = 5000;
+use decoders::Kind;
+use labels::{word, Hints};
+use ranges::Job;
 use model::*;
+use overlay::Work;
 
 /// A screen. Lists keep their selection and scroll in the navigation stack.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -180,7 +239,25 @@ pub enum Screen {
     /// MENU 0 5 1: the stations heard (Ferrite's C3), and one of them (C4).
     Heard,
     Station,
+    /// MENU 0 3 8: the ACARS messages, and one of them.
+    Acars,
+    AcarsMsg,
+    /// Every packet heard lately (Ferrite's Traffic, C3b).
+    Traffic,
+    /// The contacts kept (Ferrite's C5a), and our beacons since the start (C3a).
+    Contacts,
+    Sent,
     Scan,
+    /// MENU on it: its last hits (SCAN-23).
+    Hits,
+    /// MENU 0 1 4: the range presets, and one of them; MENU 0 1 5: this scan's skips.
+    Ranges,
+    Range(u8),
+    Skips,
+    /// No screens: the names of two pages of code, the lists' writing ([`App::serve`]) and the channels' distances
+    /// ([`App::near`]).
+    Lists,
+    Near,
     Status,
     About,
     KeyTest,
@@ -196,6 +273,10 @@ pub enum Screen {
     Scope,
     /// MENU 0 3 5: tone search (TSRCH-1).
     ToneSearch,
+    Fox,
+    /// HF mode (MENU 0 3 3), and its recent frequencies.
+    Hf,
+    HfRecent,
     /// MENU 8 on a channel: the channel editor (EDIT-2).
     ChEdit,
     /// Text entry (KEY-12).
@@ -203,6 +284,55 @@ pub enum Screen {
     /// MENU 8 on a VFO: save as a channel (VFO-9).
     Save,
     Tx,
+    /// MENU 0 6 9: the fixed position (Ferrite's A8).
+    PosEntry,
+    /// No screens: work whose code is on pages like theirs ([App::job]). An APRS packet heard: what it is to us, and who sent it.
+    AprsIn,
+    AprsHeard,
+    AprsTraffic,
+    /// What goes out next in APRS mode; and what of it is kept in the SPI flash ([keep]).
+    AprsOut,
+    AprsBeacon,
+    AprsTake,
+    AprsKeep,
+    /// What a page's own options do ([opts::act]).
+    AprsDo,
+    /// The questions other stations ask, and the answers ([ask]).
+    AprsAsk,
+    /// A packet heard, for the digipeater ([digi]).
+    AprsDigi,
+    /// The quick messages' list (TEXT-7); and they on an empty message (TEXT-6, [App::picks]), whose screen is `Text`.
+    QuickMsgs,
+    /// The top of [Screen::Station]'s page, whose code is with the list's.
+    StationTop,
+    /// MENU 0 3 4: the crossband repeater's start page (XB-2), and the page while it runs.
+    Crossband,
+    Repeat,
+    /// MENU 0 3 6: the satellites' passes (Ferrite's B22), one of them (B23), where to point (B24), a satellite's options,
+    /// the alarm's box.
+    Sats,
+    SatPass,
+    SatPoint,
+    SatOpts,
+    SatAlarm,
+    /// MENU 0 6 2, with a GPS receiver: the position (Ferrite's C16) and the satellites (C17); 0 6 7: the waypoints (C14),
+    /// going to one (C15), and the options of all four. The receiver's own page (hold MENU in MENU 0 6) is this radio's.
+    GpsPos,
+    GpsSky,
+    Waypoints,
+    GoTo,
+    WpOpts,
+    GpsRx,
+    /// MENU 0 5 6 6, with a GPS receiver: SmartBeaconing's values (Ferrite's A16c).
+    Smart,
+    /// Talk permit's steps (MENU 0 7 5 7).
+    Permit,
+    /// The PIN (MENU 0 9 3, and at power on), and what it is asked for ([`pin`]).
+    Pin(u8),
+    /// An alert ([`alert`]).
+    Alert,
+    /// No screen: the page with what the cable asks for (`link::asks`, `link::writes`).
+    Cable,
 }
 
 #[derive(Clone, Copy)]
@@ -213,11 +343,19 @@ pub(crate) struct Nav {
     pub top: u16,
 }
 
+impl Nav {
+    /// The list moved for its cursor to be seen.
+    fn keep_visible(&mut self) {
+        let rows = if self.s == Screen::Zones { zonelist::ROWS } else { draw::ROWS };
+        self.top = draw::keep_visible(self.sel as usize, self.top as usize, rows) as u16;
+    }
+}
+
 /// `v` is one of item `it`'s values.
 fn in_range(it: Item, v: u8) -> bool {
-    match it.opts() {
-        Opts::List(l) => (v as usize) < l.len(),
-        Opts::Range(lo, hi) => (lo..=hi).contains(&v),
+    match labels::opts(it) {
+        labels::Pick::List(n) => v < n,
+        labels::Pick::Range(lo, hi) => (lo..=hi).contains(&v),
     }
 }
 
@@ -225,6 +363,9 @@ fn in_range(it: Item, v: u8) -> bool {
 fn nearest(l: &[u8], v: u8) -> u8 {
     l.iter().enumerate().min_by_key(|(_, m)| m.abs_diff(v)).map_or(0, |(i, _)| i as u8)
 }
+
+/// The settings this prototype kept only for itself before v0.50, and Mic gain and the scope's ([`App::set_from_vals`]).
+const OWN: [Item; 11] = [Item::Bright, Item::Beep, Item::Tot, Item::BusyLock, Item::MicGain, Item::ScopeBars, Item::ScopeStep, Item::ScopeDwell, Item::ScopeTrig, Item::ScopeWf, Item::ScopeLine];
 
 /// Ferrite's settings record as firmware before v0.48 could leave it: a save of the slots blanked (0xFF) every 64 bytes
 /// of it that began with a 0. These are never 255 in a good one.
@@ -236,7 +377,7 @@ fn settings_damaged(s: &ferrite_app::settings::Settings) -> bool {
 /// A damaged record made good: Ferrite's defaults (Extend TX off: a blanked byte reads as on), with what could not
 /// have been hit, or still reads as a value, kept.
 fn settings_repaired(s: &ferrite_app::settings::Settings) -> ferrite_app::settings::Settings {
-    let mut n = ferrite_app::settings::Settings::DEFAULT;
+    let mut n = model::FRESH;
     let text = |b: &[u8]| b.iter().all(|&c| c == 0 || (0x20..0x7F).contains(&c));
     if text(s.callsign.as_bytes()) {
         n.callsign = s.callsign;
@@ -294,6 +435,9 @@ pub struct App {
     pub(crate) dtmf_mem: u8,
     /// What Confirm asks about.
     pub(crate) ask: zones::Ask,
+    /// When # went down on the armed reset, and when the PIN's wait began to count (0: neither).
+    pub(crate) reset_at: u32,
+    pub(crate) pin_at: u32,
     pub(crate) edit_val: u8,
     pub(crate) edit_orig: u8,
     /// The cable's rate now (the link's to say).
@@ -314,6 +458,10 @@ pub struct App {
     /// The key lock: 0 off, else Ferrite's modes (KEY-14): 1 the keypad, 2 all but PTT, 3 PTT too. Not stored.
     pub(crate) lock: u8,
     pub(crate) scan: scan::Scan,
+    /// The scan's last hits (SCAN-23), or the fox hunt's last minute: a fox hunt stops a scan.
+    pub(crate) trail: [u32; 56],
+    /// CHAN-34: the channels near the radio.
+    pub(crate) local: local::Local,
     /// BCR-25: the broadcast's seek.
     pub(crate) seek: fm::Seeking,
     /// BCR-5: its sleep timer.
@@ -378,6 +526,14 @@ pub struct App {
     pub(crate) scope_hash: [core::cell::Cell<u32>; 16],
     /// v0.42: tone search's state.
     pub(crate) tsearch: tsearch::ToneSearch,
+    pub(crate) fox: fox::Fox,
+    pub(crate) hf: hfmode::Hf,
+    /// The channels used most recently (CHAN-25), Ferrite's list.
+    pub(crate) recent: ferrite_app::chan::RecentList,
+    /// CHAN-11.1: the channel each zone was left on by home's keys, until the radio restarts. (0 to start with: the first
+    /// channel, and so its own zone's first.)
+    pub(crate) zone_last: [u16; store::ZONE_CAP],
+    pub(crate) bands: core::cell::Cell<chans::Bands>,
     /// v0.60: the zone watch's lists, and the slots it has moved.
     pub(crate) zw: zwatch::ZoneWatch,
     /// v0.43: the channel editor, text entry (the text, its state, the legend's mode as drawn), the save form, and
@@ -405,11 +561,35 @@ pub struct App {
     pub(crate) over: over::Over,
     /// Until when the startup screen shows; 0 not.
     pub(crate) hello: u32,
-    /// The radio side: a radio chip isn't as a reset leaves it, whatever was tried (bkchip.rs). Nothing is transmitted.
+    /// The firmware on this radio isn't whole (the radio side's check at the start): the startup screen says what to do about it,
+    /// also at each PTT, and nothing is transmitted.
+    pub cut: bool,
+    /// The radio side: a receiver chip (they transmit too) isn't as a reset leaves it, whatever was tried (bkchip.rs). Nothing
+    /// is transmitted.
     pub(crate) rf_bad: bool,
-    /// APRS: what is owed and tried on the air, and the messages.
+    /// APRS: what is owed and tried on the air, its settings, what is kept of it, and the messages.
     pub(crate) aprs: aprs::Aprs,
+    pub(crate) acfg: ferrite_app::aprs::AprsCfg,
+    pub(crate) keep: keep::Keep,
     pub(crate) msgs: msgs::Msgs,
+    /// CW decode: the text heard on each slot.
+    pub(crate) cw: cw::Cw,
+    pub(crate) pager: pager::Pager,
+    pub(crate) acars: acars::Acars,
+    /// The event log's source shown (log.rs).
+    pub(crate) log_src: u8,
+    /// The fixed position being typed.
+    pub(crate) pos: posentry::PosEntry,
+    /// The crossband repeater, while it runs.
+    pub(crate) xb: xb::Xb,
+    pub(crate) sat: sats::Sats,
+    /// The GPS receiver, if there is one.
+    pub(crate) gps: gps::Gps,
+    /// Low Power Mode, auto power off.
+    pub(crate) power: power::Power,
+    /// The alert shown, and when its tone last sounded (0: silenced).
+    pub(crate) alert: alert::Alert,
+    pub(crate) alert_at: u32,
 }
 
 impl Default for App {
@@ -423,11 +603,11 @@ impl App {
     #[inline(never)]
     pub fn new_at(at: &mut core::mem::MaybeUninit<App>) -> &mut App {
         new_at!(at: App {
-            depth, slots, vals, dtmf_mem, ask, cable, full, seek, set, watch_on, tones, scope, entry_for, text_st, text_drawn_mode, save,
-            lights, own_sq, ssb, store.zone, scan.step, scan.up, scan.dwell, scan.prio, live.known, live.rssi, live.tx_why, live.dtmf_why,
+            depth, slots, recent, vals, dtmf_mem, ask, cable, full, seek, set, watch_on, tones, scope, entry_for, text_st, text_drawn_mode, save,
+            lights, own_sq, ssb, acfg, store.zone, scan.step, scan.preset, scan.up, scan.dwell, scan.prio, live.known, live.rssi, live.tx_why, live.dtmf_why,
             live.battery_pct, live.minutes, drawn_live.known, drawn_live.rssi, drawn_live.tx_why, drawn_live.dtmf_why, drawn_live.battery_pct,
-            drawn_live.minutes;
-            none aprs.acks, aprs.out, aprs.auto, msgs.own, keylog, cmds, down_on, sb, scan.look, zw.of, zw.back, ched.undo, ched.work, ched.zone, live.heard, live.tx_cal,
+            drawn_live.minutes, sat.lead, alert;
+            none xb.run, gps.to, gps.ask, sat.trk, sat.pos, sat.own, sat.choice, sat.toast_at, aprs.acks, aprs.out, aprs.auto, aprs.beacon.last, aprs.beacon.wait, aprs.reply, aprs.asked.one, aprs.asked.all, aprs.asked.last, keep.wrote, keep.heard, msgs.own, msgs.by, keylog, cmds, down_on, sb, scan.look, zw.of, zw.back, ched.undo, ched.work, ched.zone, ched.preset, live.heard, live.tx_cal,
             drawn_live.heard, drawn_live.tx_cal,
         })
     }
@@ -437,9 +617,9 @@ impl App {
             nav: [Nav { s: Screen::Home, sel: 0, top: 0 }; DEPTH],
             depth: 1,
             slots: [
-                Slot { f: 14_550_000, mode: 0, sq: 4, power: 0, tone: 0, rx_tone: 0, offset: 0, split: false, reverse: false, step: 4, chan: None },
-                Slot { f: 14_570_000, mode: 1, sq: 3, power: 0, tone: 885, rx_tone: 885, offset: -60_000, split: false, reverse: false, step: 4, chan: Some(4) },
-                Slot { f: 9_850_000, mode: 6, sq: 0, power: 0, tone: 0, rx_tone: 0, offset: 0, split: false, reverse: false, step: 6, chan: None },
+                Slot { f: 14_550_000, mode: 0, sq: 4, power: 0, tone: 0, rx_tone: 0, offset: 0, split: false, reverse: false, step: 4, chan: None, local: false, marks: 0 },
+                Slot { f: 14_570_000, mode: 1, sq: 3, power: 1, tone: 885, rx_tone: 885, offset: -60_000, split: false, reverse: false, step: 4, chan: Some(4), local: false, marks: 0 },
+                Slot { f: 9_850_000, mode: 6, sq: 0, power: 0, tone: 0, rx_tone: 0, offset: 0, split: false, reverse: false, step: 6, chan: None, local: false, marks: 0 },
             ],
             active: 0,
             vals: defaults(),
@@ -447,6 +627,8 @@ impl App {
             dtmf: Buf::new(),
             dtmf_mem: dtmf::PLAIN,
             ask: zones::Ask::Zone(0),
+            reset_at: 0,
+            pin_at: 0,
             edit_val: 0,
             edit_orig: 0,
             cable: link::REST_BAUD,
@@ -464,6 +646,8 @@ impl App {
             toast_drawn: false,
             lock: 0,
             scan: scan::Scan::new(),
+            trail: [0; 56],
+            local: local::Local::NEW,
             seek: fm::Seeking::NEW,
             sleep: fm::Sleep::NEW,
             tx_since: None,
@@ -471,7 +655,7 @@ impl App {
             keylog: [None; 5],
             cmds: [None; 8],
             from_cable: false,
-            set: ferrite_app::settings::Settings::DEFAULT,
+            set: model::FRESH,
             store: store::Store::new(),
             dirty: false,
             slots_saved: [0; SLOTS_REC],
@@ -501,6 +685,11 @@ impl App {
             tx_pause: false,
             scope_hash: [const { core::cell::Cell::new(0) }; 16],
             tsearch: tsearch::ToneSearch::new(),
+            fox: fox::Fox::NEW,
+            hf: hfmode::Hf::NEW,
+            recent: ferrite_app::chan::RecentList::new(),
+            zone_last: [0; store::ZONE_CAP],
+            bands: core::cell::Cell::new(chans::NO_BANDS),
             zw: zwatch::ZoneWatch::new(),
             ched: chedit::ChEdit::new(),
             text: Buf::new(),
@@ -516,19 +705,39 @@ impl App {
             ssb: ssb::Patch::new(),
             over: over::Over::new(),
             hello: 0,
+            cut: false,
             rf_bad: false,
             aprs: aprs::Aprs::new(),
+            acfg: acfg::START,
+            keep: keep::Keep::new(),
             msgs: msgs::Msgs::new(),
+            cw: cw::Cw::new(),
+            pager: pager::Pager::new(),
+            acars: acars::Acars::new(),
+            log_src: 0,
+            pos: posentry::PosEntry::NEW,
+            xb: xb::Xb::new(),
+            sat: sats::Sats::new(),
+            gps: gps::Gps::new(),
+            power: power::Power::NEW,
+            alert: alert::Alert::NONE,
+            alert_at: 0,
         }
     }
 
     /// LINK-65: the time set over the link, UTC seconds; and as it is now.
-    pub(crate) fn set_clock(&mut self, utc: u32) {
+    pub fn set_clock(&mut self, utc: u32) {
         self.clock_set = Some((utc, self.now));
+        self.gps.clock = false; // (gpsread.rs says when it was the receiver)
     }
 
     pub(crate) fn utc(&self) -> Option<u32> {
         self.clock_set.map(|(utc, at)| utc.wrapping_add(self.now.wrapping_sub(at) / 1000))
+    }
+
+    /// How long ago the time was set, seconds.
+    pub(crate) fn clock_age(&self) -> u32 {
+        self.clock_set.map_or(0, |(_, at)| self.now.wrapping_sub(at) / 1000)
     }
 
     /// Minutes since local midnight (Ferrite's time zone setting), None while the radio has no time.
@@ -601,7 +810,7 @@ impl App {
     /// both change together), so Console's Settings page shows and sets them. Mic gain and the scope's with them: what
     /// Console wrote there while the radio didn't use it doesn't count; the radio's own does until it is set again.
     fn set_from_vals(&mut self) {
-        for it in [Item::Bright, Item::Beep, Item::Tot, Item::BusyLock, Item::MicGain, Item::ScopeBars, Item::ScopeStep, Item::ScopeDwell, Item::ScopeTrig, Item::ScopeWf, Item::ScopeLine] {
+        for it in OWN {
             self.to_set(it, self.vals[it as usize]);
         }
     }
@@ -609,87 +818,90 @@ impl App {
     /// Those from the record, when Console writes it: a time-out this radio's list doesn't have becomes the nearest
     /// shorter one, a scope's step or speed the nearest. The record then has every value as the radio uses it.
     pub(crate) fn vals_from_console(&mut self) {
-        let s = &self.set;
-        let tot = TOT_30S.iter().rposition(|&t| t <= s.tx_timeout).unwrap_or(0) as u8;
-        self.take(&[
-            (Item::Bright, s.brightness),
-            (Item::Beep, s.key_beep as u8),
-            (Item::Tot, tot),
-            (Item::BusyLock, s.busy_default as u8),
-            (Item::MicGain, s.mic_gain),
-            (Item::ScopeBars, s.scope_bars),
-            (Item::ScopeStep, nearest(&SCOPE_STEP_SET, s.scope_step)),
-            (Item::ScopeDwell, nearest(&SCOPE_DWELL, s.scope_dwell)),
-            (Item::ScopeTrig, s.scope_trig),
-            (Item::ScopeWf, s.scope_wf as u8),
-            (Item::ScopeLine, s.scope_line),
-        ]);
+        // (slot C goes on it)
+        if !entry::PAGER.contains(&self.set.pocsag_freq) {
+            self.set.pocsag_freq = ferrite_app::settings::Settings::DEFAULT.pocsag_freq;
+        }
+        self.take(&OWN);
         self.vals_from_set();
         for it in model::ALL {
             self.to_set(it, self.vals[it as usize]);
         }
     }
 
-    /// These values, but the ones out of range: they stay as they are.
-    fn take(&mut self, vals: &[(Item, u8)]) {
-        for &(it, v) in vals {
+    /// These settings from Ferrite's record, but the ones out of range there: they stay as they are.
+    fn take(&mut self, its: &[Item]) {
+        for &it in its {
+            let v = self.from_set(it);
             if in_range(it, v) {
                 self.vals[it as usize] = v;
             }
         }
     }
 
+    /// Where Ferrite's record has the setting, and what it holds for the first choice.
+    fn field(&mut self, it: Item) -> Option<(&mut u8, u8)> {
+        let w = *model::FIELD.get(it as usize).filter(|w| **w != 0)?;
+        // SAFETY: a byte or a bool of the record, by its own offset; a bool only ever gets one of its two choices
+        Some((unsafe { &mut *core::ptr::addr_of_mut!(self.set).cast::<u8>().add(w as usize & 0x7FFF) }, (w >> 15) as u8))
+    }
+
     /// One value into Ferrite's record.
     fn to_set(&mut self, it: Item, v: u8) {
+        if let Some((b, one)) = self.field(it) {
+            if in_range(it, v) {
+                *b = v + one;
+            }
+            return;
+        }
         let s = &mut self.set;
         match it {
-            Item::Theme => s.theme = v,
             Item::Region => s.region = v,
-            Item::ExtendTx => s.extend_tx = v == 1,
-            Item::ScopeBars => s.scope_bars = v,
             Item::ScopeStep => s.scope_step = SCOPE_STEP_SET[v as usize % SCOPE_STEP_SET.len()],
             Item::ScopeDwell => s.scope_dwell = SCOPE_DWELL[v as usize % SCOPE_DWELL.len()],
-            Item::ScopeTrig => s.scope_trig = v,
-            Item::ScopeWf => s.scope_wf = v == 1,
-            Item::ScopeLine => s.scope_line = v,
-            Item::EndTone => s.end_tone = v,
-            Item::TailMode => s.tail_mode = v,
-            Item::TailPhase => s.tail_phase = v,
             Item::DtmfMs => s.dtmf_ms = DTMF_MS[v as usize % DTMF_MS.len()],
             Item::DtmfDelay => s.dtmf_delay = DTMF_DELAY[v as usize % DTMF_DELAY.len()],
-            Item::Bright => s.brightness = v,
-            Item::Beep => s.key_beep = v == 1,
             Item::Tot => s.tx_timeout = TOT_30S[v as usize % TOT_30S.len()],
-            Item::BusyLock => s.busy_default = v == 1,
             Item::Resume => s.scan_resume = v + 1,
-            Item::Priority => s.scan_prio = v,
-            Item::AutoLock => s.auto_lock = v,
-            Item::Light => s.backlight = v,
-            Item::Wake => s.wake_on = v,
-            Item::MenuTime => s.menu_timeout = v,
-            Item::MicGain => s.mic_gain = v,
-            Item::CwId => s.cw_id = v,
-            Item::TxHpf => s.tx_hpf = v == 1,
-            Item::Preemph => s.preemph = v == 1,
-            Item::RxHpf => s.rx_hpf = v == 1,
-            Item::PowerOn => s.pon = v,
-            Item::BootScreen => s.boot_card = v == 1,
-            Item::FmStep => s.fm_step = v,
-            Item::FmSleep => s.fm_sleep = v,
-            Item::Layout => s.layout = v,
-            Item::Color => s.theme_color = v,
-            Item::TxLight => s.tx_light = v == 1,
-            Item::Dim => s.dim = v == 1,
-            Item::DimOff => s.dim_off = v,
-            Item::Clock => s.clock = v,
-            Item::FmAgc => s.fm_agc = v,
-            Item::FmMonitor => s.fm_monitor = v == 1,
-            Item::AirFreq => s.air_freq = v == 1,
-            Item::MeterDbm => s.smeter_dbm = v == 1,
-            Item::ChShows => s.ch_display = v,
-            // (Ferrite's one setting of five: the other modes aren't here)
-            Item::AprsMode => s.aprs_mode = v == 1,
+            Item::LpmBelow => s.lpm_below = 10 * v + 10,
+            Item::Gps => s.gps = ferrite_app::settings::GPS_ORDER[v as usize % 3],
+            // (without a receiver the flag stays as it was, as Ferrite's)
+            Item::Clock => (s.clock, s.clock_gps) = (v & 1, if self.gps.seen { v & 2 != 0 } else { s.clock_gps }),
+            // (Ferrite's one setting of five: the pager's is 0 4 2 2 here. Any of them ends the others)
+            Item::AprsMode => {
+                (s.aprs_mode, s.kiss_port) = (v == 1, (v == 2) as u8);
+                s.pocsag_on &= v == 0;
+                self.pager.took = false;
+            }
+            Item::Pocsag => pager::set(self, v == 1),
             _ => {}
+        }
+    }
+
+    /// And back: what the record has for it (perhaps none of its choices).
+    fn from_set(&self, it: Item) -> u8 {
+        let s = &self.set;
+        match it {
+            Item::Region if s.region == 0 => 0xFF,
+            Item::Region => s.region,
+            Item::ScopeStep => nearest(&SCOPE_STEP_SET, s.scope_step),
+            Item::ScopeDwell => nearest(&SCOPE_DWELL, s.scope_dwell),
+            Item::DtmfMs => nearest(&DTMF_MS, s.dtmf_ms),
+            Item::DtmfDelay => nearest(&DTMF_DELAY, s.dtmf_delay),
+            Item::LpmBelow => (s.lpm_below / 10).wrapping_sub(1),
+            Item::Gps => ferrite_app::settings::GPS_ORDER.iter().position(|&o| o == s.gps).unwrap_or(1) as u8,
+            Item::Clock => s.clock + 2 * (self.gps.seen && s.clock_gps) as u8,
+            Item::AprsMode if self.kiss_set() => 2,
+            Item::AprsMode => s.aprs_mode as u8,
+            Item::Pocsag => s.pocsag_on as u8,
+            Item::Tot => TOT_30S.iter().rposition(|&t| t <= s.tx_timeout).unwrap_or(0) as u8,
+            // (a code Ferrite doesn't have is its 5 s, as Resume::from_code has it)
+            Item::Resume => if (1..=12).contains(&s.scan_resume) { s.scan_resume - 1 } else { 4 },
+            _ => match model::FIELD.get(it as usize) {
+                // SAFETY: as in `field`
+                Some(&w) if w != 0 => (unsafe { *core::ptr::addr_of!(self.set).cast::<u8>().add(w as usize & 0x7FFF) }).wrapping_sub((w >> 15) as u8),
+                _ => 0xFF,
+            },
         }
     }
 
@@ -697,27 +909,9 @@ impl App {
     /// it): the theme, the region, Extend TX, the end tone, tail elimination, DTMF timing (the nearest this radio has),
     /// the screen's times and the auto lock. Out of range: kept.
     pub(crate) fn vals_from_set(&mut self) {
-        let s = &self.set;
-        let region = if s.region == 0 { 0xFF } else { s.region };
         self.take(&[
-            (Item::Theme, s.theme),
-            (Item::Region, region),
-            (Item::ExtendTx, s.extend_tx as u8),
-            (Item::EndTone, s.end_tone),
-            (Item::TailMode, s.tail_mode),
-            (Item::TailPhase, s.tail_phase),
-            (Item::DtmfMs, nearest(&DTMF_MS, s.dtmf_ms)),
-            (Item::DtmfDelay, nearest(&DTMF_DELAY, s.dtmf_delay)),
-            // (a code Ferrite doesn't have is its 5 s, as Resume::from_code has it)
-            (Item::Resume, if (1..=12).contains(&s.scan_resume) { s.scan_resume - 1 } else { 4 }),
-            (Item::Priority, s.scan_prio),
-            (Item::AutoLock, s.auto_lock),
-            (Item::Light, s.backlight),
-            (Item::Wake, s.wake_on),
-            (Item::MenuTime, s.menu_timeout),
-            (Item::FmStep, s.fm_step),
-            (Item::FmSleep, s.fm_sleep),
-            (Item::Layout, s.layout),
+            Item::Theme, Item::Region, Item::ExtendTx, Item::EndTone, Item::TailMode, Item::TailPhase, Item::DtmfMs, Item::DtmfDelay, Item::Resume,
+            Item::Priority, Item::AutoLock, Item::Light, Item::Wake, Item::MenuTime, Item::FmStep, Item::FmSleep, Item::Layout,
         ]);
     }
 
@@ -728,11 +922,13 @@ impl App {
         (b[0], b[1]) = (SLOTS_VERSION, self.active);
         for (k, s) in self.slots.iter().enumerate() {
             // a scanning slot counts as where the scan started: its steps and hits aren't saved
-            let s = if self.scan.on && k == self.active as usize { &self.scan.from } else { s };
+            let s = if self.scan.on && k == self.active as usize || self.hf.on && k == self.hf.slot as usize { &self.scan.from } else { s };
             // nor what the zone watch has it on for now
             let s = self.zw.back[k].as_ref().unwrap_or(s);
             // nor slot C as the APRS slot
             let s = self.msgs.own.as_ref().filter(|_| k == msgs::C).unwrap_or(s);
+            // nor a satellite's
+            let s = self.sat_own(k).unwrap_or(s);
             let o = 2 + 18 * k;
             b[o..o + 4].copy_from_slice(&s.f.to_le_bytes());
             // an older version turns the whole record down for a step it doesn't have (the ones below 30 MHz): 12.5 kHz there
@@ -780,6 +976,8 @@ impl App {
                 // (a channel's is read again at the start)
                 reverse: b.get(SLOTS_ANT + 1).is_some_and(|r| r & 1 << k != 0),
                 chan: (chan != 0xFFFF).then_some(chan),
+                local: false,
+                marks: 0,
             };
         }
         self.slots = out;
@@ -810,8 +1008,9 @@ impl App {
             _ => (mode & 1 != 0, mode & 2 != 0),
         };
         TxExtras {
-            end_tone,
-            tail_tx,
+            end_tone: if self.sat_on() { 0 } else { end_tone },
+            // (no end tone and no tail through a satellite)
+            tail_tx: tail_tx && !self.sat_on(),
             tail_rx,
             tail_phase: self.vals[Item::TailPhase as usize],
             dtmf_ms: DTMF_MS[self.vals[Item::DtmfMs as usize] as usize % DTMF_MS.len()] as u16,
@@ -820,6 +1019,11 @@ impl App {
             // SND-15, 0 8 8 6 and 0 8 8 7: the high-pass stays in with a tone, which the voice's low end would disturb
             tx_af: ((!self.set.tx_hpf && self.slots[a].sent_tone() == 0) as u16) << 2 | !self.set.preemph as u16,
             rx_bass: !self.set.rx_hpf,
+            // (a damaged value is Normal, as the menu shows it)
+            sub: self.get(Item::ToneLevel),
+            sidetone: self.set.dtmf_sidetone,
+            permit: self.permit(),
+            led: self.set.leds != 0,
         }
     }
 
@@ -831,6 +1035,71 @@ impl App {
     /// The broadcast's AGC or fixed gain (0 2 6 2), for the radio side.
     pub fn fm_gain(&self) -> u8 {
         self.set.fm_agc
+    }
+
+    /// Home on a VFO below 30 MHz: whether `ev` was one of HF's keys (their code is HF mode's: overlay.rs).
+    fn hf_key(&mut self, ev: Ev) -> bool {
+        matches!(ev.key(), Key::Side1 | Key::Side2 | Key::Up | Key::Down)
+            && home::hf_vfo(self)
+            && overlay::ready(self, Screen::Hf, true)
+            && match Screen::Hf {
+                Screen::Hf => hfmode::home_key(self, ev),
+                _ => false,
+            }
+    }
+
+    /// What a page does for the rest of the app, away from its screen (its code is there: overlay.rs). Never from a page's own
+    /// code: the pages take turns in one window. Not done on the air, nor without the page.
+    #[inline(never)]
+    pub(crate) fn serve(&mut self, s: Screen, j: Job) -> Result<(), lists::Refused> {
+        if !overlay::ready(self, s, true) {
+            return Err((self.no_page(), if self.on_air() { "the radio is busy" } else { "its page is missing: install again" }));
+        }
+        match s {
+            Screen::Skips => scan::serve(self, j),
+            Screen::Lists => ranges::serve(self, j),
+            Screen::Hf => hfmode::serve(self, j),
+            Screen::Zones => chans::serve(self, j),
+            _ => Ok(()),
+        }
+    }
+
+    /// Row `k` of the list on the screen, for the readback; none on the air.
+    #[inline(never)]
+    pub(crate) fn said(&self, k: usize) -> readback::Said {
+        let s = self.cur().s;
+        match s {
+            _ if !overlay::ready(self, s, false) => Default::default(),
+            Screen::Zones => zonelist::said(self, k),
+            Screen::Channels(_) => chans::said(self, k),
+            Screen::Zone(_) => zones::said(self, k),
+            Screen::Confirm => zones::asked(self, k),
+            _ => Default::default(),
+        }
+    }
+
+    /// Where channel `num` is from here ("NW 23.4km"), empty when that isn't known (HOME-19, CHAN-34).
+    #[inline(never)]
+    pub(crate) fn near(&self, num: u16) -> Buf<12> {
+        // (looked at first: most channels have none)
+        if self.place().is_none() || self.store.position(num).is_none() || !overlay::ready(self, Screen::Near, false) {
+            return Buf::new();
+        }
+        match Screen::Near {
+            Screen::Near => local::near(self, num),
+            _ => Buf::new(),
+        }
+    }
+
+    /// The Local zone found again (CHAN-34); false: not now.
+    #[inline(never)]
+    pub(crate) fn find_local(&mut self) -> bool {
+        // (the name is what tools/pages.py reads: a screen's arm, as in the dispatchers)
+        overlay::ready(self, Screen::Near, false)
+            && match Screen::Near {
+                Screen::Near => local::find(self),
+                _ => false,
+            }
     }
 
     /// The broadcast's seek, for the radio side while one runs.
@@ -854,6 +1123,9 @@ impl App {
         chedit::flush(self);
         if self.dirty {
             let _ = self.save_settings();
+        }
+        if self.keep.now {
+            keep::save(self);
         }
         let cur = self.slots_bytes();
         if cur != self.slots_saved {
@@ -899,6 +1171,11 @@ impl App {
     /// And as it is now.
     pub fn value(&self, it: Item) -> u8 {
         self.get(it)
+    }
+
+    /// The time of the last pass (ms).
+    pub fn now(&self) -> u32 {
+        self.now
     }
 
     /// The last key's time (a new one: a person is there).
@@ -952,6 +1229,19 @@ impl App {
         self.vals_from_console();
     }
 
+    /// For tests and tools: that record; everything drawn again; the typing keys' layout.
+    pub fn settings(&self) -> &ferrite_app::settings::Settings {
+        &self.set
+    }
+
+    pub fn redraw(&mut self) {
+        self.full = true;
+    }
+
+    pub fn text_layout(&self) -> u8 {
+        self.text_st.keys()
+    }
+
     /// For tests and tools: the slot's frequency (as a VFO) and mode.
     pub fn set_freq(&mut self, s: usize, f: Freq10) {
         self.slots[s].chan = None;
@@ -972,14 +1262,30 @@ impl App {
         self.monitor | if self.mon_held != 0 { 1 << (self.mon_held - 1) } else { 0 }
     }
 
-    /// HOME-15: the muted slots (received, never heard) and the off ones (not received at all).
+    /// HOME-15: the muted slots (received, never heard) and the off ones (not received at all). PIN-11: every slot until the PIN
+    /// asked for at power on is given.
     pub fn muted(&self) -> u8 {
-        self.mute | if self.alone() { 7 & !(1 << self.active) } else { 0 }
+        self.quiet() | if self.guarded() { 7 } else if self.alone() { 7 & !(1 << self.active) } else { 0 }
+    }
+
+    /// The slots muted by hand; not the one HF mode has: that is heard while the mode lasts, and muted again after it.
+    pub(crate) fn quiet(&self) -> u8 {
+        self.mute & !((self.hf.on as u8) << self.hf.slot)
     }
 
     /// BCR-4: with Radio monitor off nothing takes the speaker from a broadcast. The other slots are received, not heard.
     fn alone(&self) -> bool {
         !self.set.fm_monitor && fm::on(self)
+    }
+
+    /// Fox hunt is up (FOX-1) or HF mode on (HF-1): the receiver stays on the active slot, awake.
+    pub fn hunting(&self) -> bool {
+        self.hf.on || self.cur().s == Screen::Fox
+    }
+
+    /// For the radio side: HF mode's filter and AGC for the SI4732 (HF-35).
+    pub fn hf_opts(&self) -> Option<(u8, u8)> {
+        self.hf.on.then_some((self.set.hf.bw, self.set.hf.agc))
     }
 
     pub fn off(&self) -> u8 {
@@ -989,16 +1295,16 @@ impl App {
     /// The slots watched besides the active one: Watch's, none while the watch is paused (WATCH-6) or a scan runs,
     /// never an off slot.
     pub fn watch_mask(&self) -> u8 {
-        if self.scan.on || self.paused_until.is_some() {
-            return 0;
+        if self.scan.on || self.paused_until.is_some() || self.hunting() || self.sat_on() || self.low_power() {
+            return 0; // (PWR-24.4: Low Power Mode has the active slot alone, also when that is B or C)
         }
         (0..SLOTS as u8).filter(|&k| k != self.active && self.watches(k)).fold(0u8, |m, k| m | 1 << k) & !self.off
     }
 
-    /// VFO-18.2: a slot takes airband channels by their names (118.010 for 118.00833): on the 8.33 kHz step, unless 0 7 3 4
-    /// says frequencies.
+    /// VFO-18.2: a slot takes airband channels by their names (118.010 for 118.00833): on the 8.33 kHz step, a channel's its
+    /// own, unless 0 7 3 4 says frequencies.
     pub(crate) fn names(&self, sl: &Slot) -> bool {
-        STEP_F[sl.step as usize] == STEP_833 && !self.set.air_freq
+        (if sl.chan.is_some() { sl.marks & 15 == ferrite_app::slot::STEP_833 } else { STEP_F[sl.step as usize] == STEP_833 }) && !self.set.air_freq
     }
 
     /// A slot's frequency as home shows it.
@@ -1009,7 +1315,7 @@ impl App {
 
     /// v0.60: Watch on Zones, and nothing holding it (the watch's pause, a scan).
     pub fn zones_on(&self) -> bool {
-        self.watch() == WATCH_ZONES && !self.aprs_on() && !self.scan.on && self.paused_until.is_none() && !self.alone()
+        self.watch() == WATCH_ZONES && self.holder().is_none() && !self.scan.on && self.paused_until.is_none() && !self.sat_on() && !self.alone() && !self.hunting()
     }
 
     /// The zone watch's next look, for the radio side (`zwatch::next`).
@@ -1119,7 +1425,7 @@ impl App {
 
     /// Watch (0 off, 1 A+B, 2 A+B+C): besides the active slot, the slots up to this one are watched. 3: their zones.
     pub fn watch(&self) -> u8 {
-        self.vals[Item::Watch as usize]
+        if self.low_power() { 0 } else { self.vals[Item::Watch as usize] }
     }
 
     /// WATCH-2.1: Watch has slot `k` in its round. Off, it has none, slot A neither when B or C is active.
@@ -1139,7 +1445,10 @@ impl App {
 
     /// A key event (see [`Ev`]).
     pub fn key(&mut self, ev: Ev) {
-        hello::end(self);
+        hello::key(self, ev);
+        if xbrun::key(self, ev) {
+            return;
+        }
         // the key that wakes the screen does nothing else (PTT does: it transmits at once)
         if lights::key(self, ev) | fm::play_on(self, ev) {
             return;
@@ -1185,13 +1494,35 @@ impl App {
             }
             return;
         }
-        // KEY-9: hold # locks the keys; while keyed # is a DTMF symbol, its release ending the tone (v0.46)
+        // PIN-1: until it is right the PIN has every key, at the start PTT too
+        if let Screen::Pin(p @ ..=pin::UNLOCK) = s {
+            if p == pin::POWER_ON || ev.key() != Key::Ptt {
+                if overlay::ready(self, s, true) {
+                    pin::key(self, p, ev);
+                }
+                return;
+            }
+        }
+        // KEY-9: hold # locks the keys; while keyed # is a DTMF symbol, its release ending the tone (v0.46). In channel-only
+        // mode it leaves that (PIN-5); on an armed reset it is the reset's
         if ev == Ev::Long(Key::Hash) && s != Screen::Tx {
-            return self.set_lock(!self.locked() as u8);
+            if s == Screen::Confirm && self.ask == zones::Ask::Reset(true) {
+                return;
+            }
+            let (lock, pin) = (self.locked(), self.set.pin_len > 0);
+            return match (lock, self.set.chan_only) {
+                (true, _) if pin && self.set.pin_mode == 2 => pin::open(self, pin::UNLOCK),
+                (false, true) if pin => pin::open(self, pin::LEAVE),
+                (false, true) => {
+                    (self.set.chan_only, self.dirty) = (false, true);
+                    self.note("Channel-only mode", "off");
+                }
+                _ => self.set_lock(!lock as u8),
+            };
         }
         match ev {
             // KEY-14.3: locked too
-            Ev::Down(Key::Ptt) if self.lock == 3 => return self.say_locked(),
+            Ev::Down(Key::Ptt) if self.lock == 3 || self.guarded() => return self.say_locked(),
             Ev::Down(Key::Ptt) => return tx::ptt(self, true),
             Ev::Up(Key::Ptt) => return tx::ptt(self, false),
             _ => {}
@@ -1204,17 +1535,17 @@ impl App {
         }
         // SQL-11, SQL-9.3: SIDE1 is the monitor key on every screen, the keypad locked too (unless used as a modifier);
         // the counter has no audio to monitor, and a VFO on HF has its own use for it on home
-        if self.lock < 2 && matches!(ev, Ev::Short(Key::Side1) | Ev::Long(Key::Side1)) && s != Screen::Tx && s != Screen::Counter && s != Screen::Scope && !(s == Screen::Home && home::hf_vfo(self)) {
+        if self.lock < 2 && matches!(ev, Ev::Short(Key::Side1) | Ev::Long(Key::Side1)) && s != Screen::Tx && s != Screen::Counter && s != Screen::Scope && s != Screen::Hf && !(s == Screen::Home && home::hf_vfo(self)) {
             if !self.side_used[0] {
                 self.monitor_key(ev);
             }
             return;
         }
-        // KEY-14.1: the keypad's lock leaves the side keys, and SIDE1 + ▲▼ where it is the squelch (SQL-11); while keyed
-        // the RT-880 locks them all
+        // KEY-14.1: the keypad's lock leaves SIDE1, and SIDE1 + ▲▼ where it is the squelch (SQL-11); not SIDE2, a bump of
+        // which started a scan (ferrite#833). While keyed the RT-880 locks them all
         let sides = self.lock == 1
             && match ev.key() {
-                Key::Side1 | Key::Side2 => s != Screen::Tx,
+                Key::Side1 => s != Screen::Tx,
                 Key::Up | Key::Down => s == Screen::Home && self.side_down[0] && !home::hf_vfo(self),
                 _ => false,
             };
@@ -1230,7 +1561,19 @@ impl App {
             }
             return;
         }
+        // SAT-12: MENU on the alarm's toast
+        if ev == Ev::Short(Key::Menu) && s != Screen::Tx && sats::toast_key(self) {
+            return;
+        }
+        let s = if self.picks() { Screen::QuickMsgs } else { s };
+        if s == Screen::Emergency || !overlay::ready(self, s, true) {
+            if matches!(ev, Ev::Short(Key::Exit) | Ev::Long(Key::Exit)) {
+                self.back();
+            }
+            return;
+        }
         match s {
+            Screen::Home if self.hf_key(ev) => {}
             Screen::Home => home::key(self, ev),
             Screen::Quick | Screen::More | Screen::Group(_) => menu::key(self, ev),
             Screen::Edit(it) => edit::key(self, it, ev),
@@ -1241,31 +1584,102 @@ impl App {
             Screen::Dtmf => dtmf::key(self, ev),
             Screen::DtmfMems => dtmf::list_key(self, ev),
             Screen::Events | Screen::Event => log::key(self, ev),
-            Screen::Msgs | Screen::Msg => msgs::key(self, ev),
-            Screen::Heard | Screen::Station => heard::key(self, ev),
-            Screen::Scan => scan::key(self, ev),
+            Screen::Msgs => inbox::key(self, ev),
+            Screen::Msg => chat::key(self, ev),
+            Screen::Contacts | Screen::Sent => book::key(self, ev),
+            Screen::Heard => heard::key(self, ev),
+            Screen::Station => station::key(self, ev),
+            Screen::Traffic => traffic::key(self, ev),
+            Screen::Acars | Screen::AcarsMsg => acars::key(self, ev),
+            Screen::Scan | Screen::Hits => scan::key(self, ev),
+            Screen::Ranges | Screen::Range(_) | Screen::Skips => ranges::key(self, ev),
             Screen::Status | Screen::About | Screen::Help => info::key(self, ev),
             Screen::Tones => tones::key(self, ev),
             Screen::Scope => scope::key(self, ev),
             Screen::ToneSearch => tsearch::key(self, ev),
+            Screen::Fox => fox::key(self, ev),
+            Screen::Hf | Screen::HfRecent => hfmode::key(self, ev),
             Screen::ChEdit => chedit::key(self, ev),
             Screen::Text => text::key(self, ev),
+            Screen::QuickMsgs => phrases::key(self, ev),
             Screen::Save => save::key(self, ev),
             Screen::Tx => tx::key(self, ev),
-            Screen::Emergency => {
-                if matches!(ev, Ev::Short(Key::Exit) | Ev::Long(Key::Exit)) {
-                    self.back();
-                }
-            }
             Screen::Counter => counter::key(self, ev),
-            Screen::KeyTest => {}
+            Screen::Sats | Screen::SatPass | Screen::SatPoint | Screen::SatOpts | Screen::SatAlarm => satui::key(self, ev),
+            Screen::GpsPos | Screen::GpsSky | Screen::Waypoints | Screen::GoTo | Screen::WpOpts | Screen::GpsRx => gpsui::key(self, ev),
+            Screen::Crossband => xb::key(self, ev),
+            Screen::Permit => permit::key(self, ev),
+            Screen::Pin(p) => pin::key(self, p, ev),
+            Screen::Alert => alert::key(self, ev),
+            Screen::PosEntry => posentry::key(self, ev),
+            Screen::Smart => smart::key(self, ev),
+            _ => {}
         }
+        // what a page asked for that another one does
+        let ask = core::mem::replace(&mut self.ask, zones::Ask::Log);
+        let _ = match ask {
+            zones::Ask::Scan(i) => self.serve(Screen::Skips, Job::Preset(i)),
+            zones::Ask::Gone(i) => self.serve(Screen::Lists, Job::Drop(i)),
+            zones::Ask::New => self.serve(Screen::Lists, Job::New),
+            zones::Ask::Save => self.serve(Screen::Lists, Job::Save),
+            zones::Ask::Settle => self.serve(Screen::Zones, Job::Save),
+            _ => {
+                self.ask = ask;
+                Ok(())
+            }
+        };
+    }
+
+    /// The answer when a page can't be had: on the air it can be soon; else it is missing, and asking again is no use.
+    pub(crate) fn no_page(&self) -> ferrite_core::link::Status {
+        use ferrite_core::link::Status;
+        if self.on_air() { Status::Busy } else { Status::Refused }
+    }
+
+    /// The list's cursor on the screen up, or on the list under a message's page (the tests).
+    #[cfg(not(target_os = "none"))]
+    pub fn sel(&self) -> u16 {
+        self.nav[self.depth - 1 - (self.cur().s == Screen::AcarsMsg) as usize].sel
+    }
+
+    /// What a decoder read, for the code that takes it: a dispatcher as [`App::key`] is. All of it is on the page of the ACARS
+    /// screen's keys, whatever screen is up.
+    #[inline(never)]
+    pub(crate) fn frame(&mut self, k: Kind, b: &[u8]) {
+        if overlay::ready(self, Screen::Acars, true) {
+            match k {
+                Kind::Pages => pager::heard(self, b),
+                Kind::Acars => acars::heard(self, b),
+                _ => {}
+            }
+        }
+    }
+
+    /// What runs from a page without a screen ([overlay::Work]). Not on the air: then it is busy.
+    #[inline(never)]
+    pub(crate) fn work(&mut self, w: Work<'_>) -> Result<(), (ferrite_core::link::Status, &'static str)> {
+        if !overlay::ready_for(self, &w) {
+            return Err((self.no_page(), ""));
+        }
+        match w {
+            Work::SatSet => satcalc::set(self),
+            Work::SatRun => satcalc::run(self),
+            Work::SatTune => satcalc::tune(self),
+            Work::SatKeep(now) => satstore::keep(self, now),
+            Work::SatPut(w, i, rec) => satstore::put(self, w, i, rec)?,
+            Work::SatFoot | Work::LowHome | Work::ZoneFoot => {} // (App::draw_more)
+            Work::GpsRead(b) => gpsread::read(self, b),
+            Work::GpsStep => gpsread::step(self),
+            Work::WpKeep => wps::keep(self),
+            Work::WpPut(i, w) => wps::put(self, i, w)?,
+        }
+        Ok(())
     }
 
     /// The time in ms and the radio's readings.
     pub fn tick(&mut self, now: u32, live: &Live) {
         // (on the air at either end of the time since the last: all of it; the dialler keys and unkeys within one)
-        let keyed = self.live.tx_state == 1 || live.tx_state == 1 || live.dtmf_seq != self.dtmf_seen;
+        let keyed = self.live.tx_state == 1 || live.tx_state == 1 || live.dtmf_seq != self.dtmf_seen || self.xb.sending().is_some();
         over::heat(self, now.wrapping_sub(self.now), keyed && !DRY);
         self.now = now;
         if self.cur().s != Screen::Home {
@@ -1300,24 +1714,54 @@ impl App {
             }
         }
         hello::tick(self);
+        local::tick(self);
         scan::tick(self);
         fm::tick(self);
         tx::tick(self);
         #[cfg(feature = "tx-bench")]
         bench::tick(self);
+        power::tick(self);
+        if self.alert_at != 0 {
+            alert::tick(self);
+        }
         zwatch::tick(self);
         layouts::tick(self);
-        if self.cur().s == Screen::Counter {
-            counter::tick(self);
+        // CHAN-25: tuned to (the active slot), or heard; not what a scan steps through
+        for (k, s) in self.slots.iter().enumerate().filter(|_| !self.scan.on) {
+            if let Some(n) = s.chan {
+                if self.live.rx[k] || self.keyed() && k == self.active as usize {
+                    self.recent.touch(n);
+                }
+                if k == self.active as usize {
+                    self.recent.tuned(n);
+                }
+            }
         }
-        if self.cur().s == Screen::Scope {
-            scope::tick(self);
+        if !self.store.found() {
+            let _ = self.serve(Screen::Skips, Job::Find);
         }
-        if self.cur().s == Screen::ToneSearch {
-            tsearch::tick(self);
-            self.live_dirty = true; // the time while searching
+        // HF mode is on while its screen is up, or what was opened from it
+        if self.hf.on && (self.active != self.hf.slot || !self.nav[..self.depth].iter().any(|n| n.s == Screen::Hf)) {
+            let _ = self.serve(Screen::Hf, Job::Save).and_then(|()| self.serve(Screen::Lists, Job::Hf));
+        }
+        let s = self.cur().s;
+        if matches!(s, Screen::Counter | Screen::Scope | Screen::ToneSearch | Screen::Fox | Screen::Hf | Screen::Acars) && overlay::ready(self, s, false) {
+            match s {
+                Screen::Counter => counter::tick(self),
+                Screen::Scope => scope::tick(self),
+                Screen::ToneSearch => tsearch::tick(self),
+                Screen::Acars => acars::tick(self),
+                Screen::Fox => fox::tick(self),
+                Screen::Hf => hfmode::tick(self),
+                _ => {}
+            }
+            self.live_dirty |= s == Screen::ToneSearch; // the time while searching
         }
         msgs::tick(self);
+        cw::tick(self);
+        pager::tick(self);
+        sats::tick(self);
+        gps::tick(self);
         // the hint bar's middle pair follows the watch (KEY-9: # Pause with a watched slot receiving)
         let mid = home::hint_mid(self);
         if mid != self.hint_mid {
@@ -1325,14 +1769,27 @@ impl App {
             self.hints_dirty = true;
         }
         lights::tick(self);
+        if self.set.pin_wait != 0 {
+            pin::tick(self);
+        }
         // nothing is written to the flash while keyed: a sector takes 0.1 s and more, and PTT waits for it. Nor on the pass
         // that lets go of PTT, the transmitter still on until its command is run after this (v0.80): the wait was on the air,
         // and one of 0.3 s had the transmitter's own clock cut off the end tone
-        if self.keyed() || live.tx_state == 1 {
+        if self.on_air() {
             return;
+        }
+        // BOOT-14: # held for 3 s on the armed reset
+        self.live_dirty |= self.reset_at != 0;
+        if self.reset_at != 0 && self.cur().s == Screen::Confirm && self.ask == zones::Ask::Reset(true) && now.wrapping_sub(self.reset_at) >= 3000 {
+            self.reset_at = 0;
+            match self.store.wipe() {
+                Ok(()) => self.push(Cmd::Restart),
+                Err(e) => self.note("Not reset", e),
+            }
         }
         chedit::tick(self);
         events::tick(self);
+        keep::tick(self);
         ssb::tick(self);
         // the slots saved once they have settled
         let cur = self.slots_bytes();
@@ -1343,7 +1800,7 @@ impl App {
             self.slots_saved = cur;
             self.unsaved(r);
         }
-        if self.dirty && !matches!(self.cur().s, Screen::Edit(_)) {
+        if self.dirty && !matches!(self.cur().s, Screen::Edit(_) | Screen::PosEntry) {
             let _ = self.save_settings();
         }
     }
@@ -1352,7 +1809,7 @@ impl App {
     /// changes meanwhile is drawn before its light comes back).
     pub fn render(&mut self, lcd: &mut dyn Panel) {
         let lcd = &mut draw::AnyPanel(lcd);
-        if self.dark() && self.sb.is_some() {
+        if self.dark() && self.sb.is_some() || overlay::waits(self) {
             return;
         }
         if self.hello != 0 {
@@ -1362,12 +1819,19 @@ impl App {
             }
             return;
         }
+        // (Low Power Mode's own home has no bars but its own)
+        let low = self.low_home();
         let sb = self.status_bar();
         if self.full {
-            lcd.fill(0, SBAR_H, W, w::HINT_Y - SBAR_H, BG);
-            sb.draw(lcd, None);
-            self.draw_screen(lcd, Draw::Full);
-            w::hint_bar(lcd, self.hints());
+            self.sat.more.set(0);
+            if low {
+                self.draw_more(Work::LowHome, lcd, Draw::Full);
+            } else {
+                lcd.fill(0, SBAR_H, W, w::HINT_Y - SBAR_H, BG);
+                sb.draw(lcd, None);
+                self.draw_screen(lcd, Draw::Full);
+                w::hint_bar(lcd, self.hints().pairs().all());
+            }
             self.full = false;
             self.part = false;
             self.hints_dirty = false;
@@ -1375,18 +1839,23 @@ impl App {
             if let Some(p) = self.popup {
                 w::popup(lcd, p.head.as_bytes(), p.body.as_bytes());
             }
+        } else if low {
+            if self.popup.is_none() && (self.part || self.hints_dirty || self.live_dirty || self.live != self.drawn_live) {
+                (self.part, self.hints_dirty) = (false, false);
+                self.draw_more(Work::LowHome, lcd, Draw::Live);
+            }
         } else {
             sb.draw(lcd, self.sb.as_ref());
             if self.popup.is_none() {
                 if self.part {
                     self.draw_screen(lcd, Draw::Part);
                     self.part = false;
-                } else if self.live_dirty || self.live != self.drawn_live {
+                } else if self.live_dirty || self.live != self.drawn_live || self.sat.more.get() > sats::SOON {
                     self.draw_screen(lcd, Draw::Live);
                 }
             }
             if self.hints_dirty {
-                w::hint_bar(lcd, self.hints());
+                w::hint_bar(lcd, self.hints().pairs().all());
                 self.hints_dirty = false;
             }
         }
@@ -1412,42 +1881,163 @@ impl App {
         c
     }
 
+    /// What the cable asks for whose code is on a page (two of them): the answer into `a`, and how long it is.
+    pub(crate) fn by_cable(&mut self, ty: u8, p: &[u8], a: &mut link::Answer) -> usize {
+        let w = link::is_write(ty);
+        if !overlay::ready(self, Screen::Cable, w) {
+            a[0] = self.no_page() as u8;
+            return 1;
+        }
+        if w { self.cable_writes(ty, p, a) } else { self.cable_asks(ty, p, a) }
+    }
+
+    #[inline(always)]
+    fn cable_asks(&mut self, ty: u8, p: &[u8], a: &mut link::Answer) -> usize {
+        match Screen::Cable {
+            Screen::Cable => link::asks(self, ty, p, a),
+            _ => 0,
+        }
+    }
+
+    #[inline(always)]
+    fn cable_writes(&mut self, ty: u8, p: &[u8], a: &mut link::Answer) -> usize {
+        match Screen::Cable {
+            Screen::Cable => link::writes(self, ty, p, a),
+            _ => 0,
+        }
+    }
+
     pub(crate) fn draw_screen(&self, lcd: &mut draw::AnyPanel<'_>, d: Draw) {
-        match self.cur().s {
-            Screen::Home => home::draw(self, lcd, d),
-            Screen::Quick | Screen::More | Screen::Group(_) => menu::draw(self, lcd, d),
-            Screen::Edit(it) => edit::draw(self, lcd, it, d),
-            Screen::Entry => entry::draw(self, lcd, d),
-            Screen::Zones | Screen::Channels(_) => chans::draw(self, lcd, d),
-            Screen::Zone(z) => zones::draw(self, lcd, z, d),
-            Screen::Confirm => zones::confirm_draw(self, lcd, d),
-            Screen::Dtmf => dtmf::draw(self, lcd, d),
-            Screen::DtmfMems => dtmf::list_draw(self, lcd, d),
-            Screen::Events | Screen::Event => log::draw(self, lcd, d),
-            Screen::Msgs | Screen::Msg => msgs::draw(self, lcd, d),
-            Screen::Heard | Screen::Station => heard::draw(self, lcd, d),
-            Screen::Scan => scan::draw(self, lcd, d),
-            Screen::Status | Screen::About | Screen::KeyTest | Screen::Help => info::draw(self, lcd, d),
-            Screen::Tones => tones::draw(self, lcd, d),
-            Screen::Scope => scope::draw(self, lcd, d),
-            Screen::ToneSearch => tsearch::draw(self, lcd, d),
-            Screen::ChEdit => chedit::draw(self, lcd, d),
-            Screen::Text => text::draw(self, lcd, d),
-            Screen::Save => save::draw(self, lcd, d),
-            Screen::Emergency => tx::draw_emergency(self, lcd, d),
-            Screen::Counter => counter::draw(self, lcd, d),
-            Screen::Tx => tx::draw(self, lcd, d),
+        let mut s = if self.picks() { Screen::QuickMsgs } else { self.cur().s };
+        // a satellite's pass is two pages, not both in one pass of the main loop; what changes by itself is in the lower one
+        let halves = s == Screen::SatPass && d == Draw::Live;
+        if halves && !self.live_dirty && self.sat.more.get() != sats::AGAIN {
+            self.sat.more.set(0);
+            return self.draw_more(Work::SatFoot, lcd, d);
+        }
+        loop {
+            if !overlay::ready(self, s, false) {
+                return overlay::absent(self, lcd, d);
+            }
+            match s {
+                Screen::Home => home::draw(self, lcd, d),
+                Screen::Quick | Screen::More | Screen::Group(_) => menu::draw(self, lcd, d),
+                Screen::Edit(it) => edit::draw(self, lcd, it, d),
+                Screen::Entry => entry::draw(self, lcd, d),
+                Screen::Zones => zonelist::draw(self, lcd, d),
+                Screen::Channels(_) => chans::draw(self, lcd, d),
+                Screen::Zone(z) => zones::draw(self, lcd, z, d),
+                Screen::Confirm => zones::confirm_draw(self, lcd, d),
+                Screen::Dtmf => dtmf::draw(self, lcd, d),
+                Screen::DtmfMems => dtmf::list_draw(self, lcd, d),
+                Screen::Events | Screen::Event => log::draw(self, lcd, d),
+                Screen::Msgs => inbox::draw(self, lcd, d),
+                Screen::Msg => chat::draw(self, lcd, d),
+                Screen::Contacts | Screen::Sent => book::draw(self, lcd, d),
+                Screen::Heard => heard::draw(self, lcd, d),
+                Screen::Station => station::draw(self, lcd, d),
+                Screen::Traffic => traffic::draw(self, lcd, d),
+                Screen::Acars => acars::draw(self, lcd, d),
+                Screen::AcarsMsg => acars::msg_draw(self, lcd, d),
+                Screen::Scan | Screen::Hits => scan::draw(self, lcd, d),
+                Screen::Ranges | Screen::Range(_) | Screen::Skips => ranges::draw(self, lcd, d),
+                Screen::Status | Screen::About | Screen::KeyTest | Screen::Help => info::draw(self, lcd, d),
+                Screen::Tones => tones::draw(self, lcd, d),
+                Screen::Scope => scope::draw(self, lcd, d),
+                Screen::ToneSearch => tsearch::draw(self, lcd, d),
+                Screen::Fox => fox::draw(self, lcd, d),
+                Screen::Hf => hfmode::draw(self, lcd, d),
+                Screen::HfRecent => hfmode::low(self, lcd, d),
+                Screen::ChEdit => chedit::draw(self, lcd, d),
+                Screen::Text => text::draw(self, lcd, d),
+                Screen::QuickMsgs => phrases::draw(self, lcd, d),
+                Screen::Save => save::draw(self, lcd, d),
+                Screen::Emergency => tx::draw_emergency(self, lcd, d),
+                Screen::Counter => counter::draw(self, lcd, d),
+                Screen::Permit => permit::draw(self, lcd, d),
+                Screen::Pin(p) => pin::draw(self, lcd, p, d),
+                Screen::Alert => alert::draw(self, lcd, d),
+                Screen::Cable | Screen::Lists | Screen::Near => {}
+                Screen::Tx => tx::draw(self, lcd, d),
+                Screen::Crossband => xb::draw(self, lcd, d),
+                Screen::Repeat => xbrun::draw(self, lcd, d),
+                Screen::Sats => satui::list(self, lcd, d),
+                Screen::SatPass => satui::pass(self, lcd, d),
+                Screen::SatPoint => satui::point(self, lcd, d),
+                Screen::SatOpts | Screen::SatAlarm => satui::opts(self, lcd, d),
+                Screen::GpsPos => gpsui::pos(self, lcd, d),
+                Screen::GpsSky => gpsui::sky(self, lcd, d),
+                Screen::GoTo => gpsui::go(self, lcd, d),
+                Screen::Waypoints => gpsui::list(self, lcd, d),
+                Screen::WpOpts => gpsui::opts(self, lcd, d),
+                Screen::GpsRx => gpsui::receiver(self, lcd, d),
+                Screen::PosEntry => posentry::draw(self, lcd, d),
+                Screen::Smart => smart::draw(self, lcd, d),
+                Screen::AprsIn | Screen::AprsHeard | Screen::AprsTraffic | Screen::AprsOut | Screen::AprsBeacon | Screen::AprsTake | Screen::AprsKeep | Screen::AprsDo | Screen::AprsAsk | Screen::AprsDigi | Screen::StationTop => {}
+            }
+            // HF mode's screen is on two pages: what only its keys change is on the second, the recent frequencies'
+            if s != Screen::Hf || d == Draw::Live {
+                break;
+            }
+            s = Screen::HfRecent;
+        }
+        if s == Screen::Station && overlay::ready(self, Screen::StationTop, false) {
+            // Screen::StationTop => heard::top( (for tools/pages.py: its arm)
+            heard::top(self, lcd, d);
+        }
+        if halves {
+            self.sat.more.set(self.sat.more.get().max(sats::LEFT));
+        } else if s == Screen::SatPass {
+            self.draw_more(Work::SatFoot, lcd, d);
+        } else if s == Screen::Zones && d != Draw::Live {
+            self.draw_more(Work::ZoneFoot, lcd, d);
+        }
+    }
+
+    /// Work that is no screen's, its code on a page of the SPI flash all the same: `from` to work on, `to` for what comes of it
+    /// and how long that is. None too when the page can't be had, or on the air. Never from a page itself.
+    pub(crate) fn job(&mut self, j: Screen, from: &[u8], to: &mut [u8]) -> Option<usize> {
+        if !overlay::ready(self, j, false) {
+            return None;
+        }
+        match j {
+            Screen::AprsIn => msgs::hear(self, from, to),
+            Screen::AprsHeard => hear::hear(self, from, to),
+            Screen::AprsTraffic => traffic::note(self, from, to),
+            Screen::AprsOut => msgs::out(self, from, to),
+            Screen::AprsBeacon => msgs::beacon(self, from, to),
+            Screen::AprsTake => keep::take(self, from, to),
+            Screen::AprsKeep => keep::give(self, from, to),
+            Screen::AprsDo => opts::act(self, from, to),
+            Screen::AprsAsk => ask::job(self, from, to),
+            Screen::AprsDigi => digi::hear(self, from, to),
+            Screen::QuickMsgs => phrases::records(self, from, to),
+            _ => None,
+        }
+    }
+
+    /// The part of a screen that is a page of its own.
+    pub(crate) fn draw_more(&self, w: Work<'_>, lcd: &mut draw::AnyPanel<'_>, d: Draw) {
+        if !overlay::ready_for(self, &w) {
+            return;
+        }
+        match w {
+            Work::SatFoot => satui::foot(self, lcd, d),
+            Work::LowHome => lowhome::draw(self, lcd, d),
+            Work::ZoneFoot => zonelist::preview(self, lcd),
+            _ => {}
         }
     }
 
     fn status_bar(&self) -> StatusBar {
         let mut sb = StatusBar::default();
-        sb.name = Buf::from(self.name().as_bytes());
+        sb.sat = self.sat_mark();
+        sb.gps = self.gps_state().0;
         (sb.locked, sb.lock_ptt) = (self.locked(), self.lock == 3);
         // SBAR-16: TW and DW, and the zone watch's SCN, only where the watch matters (home, Status, Watch and scan's
         // settings): elsewhere they took the screen's name its room. No SCN while APRS mode has the zones waiting
         let here = matches!(self.cur().s, Screen::Home | Screen::Status | Screen::Group(1));
-        sb.scan = self.scan.on || here && self.watch() == WATCH_ZONES && !self.aprs_on();
+        sb.scan = self.scan.on || here && self.watch() == WATCH_ZONES && self.holder().is_none();
         sb.watch = match self.watch() {
             2 | WATCH_ZONES if here => 3,
             1 if here => 2,
@@ -1465,54 +2055,101 @@ impl App {
         sb.battery_tier = ferrite_core::battery::tier(p, self.live.battery_low);
         sb.battery_low = self.live.battery_low;
         sb.battery_cutoff = self.live.battery_cutoff;
-        sb.inbox = self.msgs.unread;
+        sb.inbox = self.msgs.unread.saturating_add(self.pager.unread.min(255) as u8); // DEC-22
         sb.battery_settling = self.live.battery_settling;
         if DRY {
             sb.dry = true;
         }
+        sb.lpm = self.low_power(); // SBAR-24
+        let name = self.title();
+        // SBAR-5: beside the marks Ferrite's bar has a name whole, in its own short form, or not at all; of our longer ones
+        // ("APRS mode") it knows none, and with a message unread the screen would have no name: ours keep their first words
+        let mark = |on: bool, w: i32| if on { w } else { 0 };
+        let marks = mark(sb.locked, 19) + mark(sb.scan, 26) + mark(sb.watch >= 2, 19) + mark(sb.inbox > 0, 26) + mark(sb.inbox > 9, 7);
+        let room = (88 - marks).min(10 * BODY_ADV);
+        let short = w::squeeze_name(name, room);
+        sb.name = Buf::from(if short.is_empty() { w::fit_name(name, &BODY, room) } else { short });
         sb
     }
 
-    pub(crate) fn name(&self) -> &'static str {
-        match self.cur().s {
-            Screen::Home => "",
-            Screen::Quick => "Quick",
-            Screen::More => "More",
-            Screen::Group(g) => menu::group_short(g),
-            Screen::Edit(it) => it.name(),
-            Screen::Entry => "Freq",
-            Screen::Zones => "Zones",
-            Screen::Channels(_) => "Channels",
-            Screen::Zone(_) => "Zone",
-            Screen::Confirm => "Delete",
-            Screen::Dtmf => "DTMF",
-            Screen::DtmfMems => "DTMF mem",
-            Screen::Msgs => "Messages",
-            Screen::Msg => "Message",
-            Screen::Heard => "Heard",
-            Screen::Station => "APRS",
-            Screen::Events => "Events",
-            Screen::Event => "Event",
-            Screen::Scan => "Scan",
-            Screen::Status => "Status",
-            Screen::About => "About",
-            Screen::KeyTest => "Key test",
-            Screen::Help => "Keys",
-            Screen::Tones => "Tones",
-            Screen::Counter => "Counter",
-            Screen::Emergency => "Distress",
-            Screen::Scope => "Scope",
-            Screen::ToneSearch => "Search",
-            Screen::ChEdit => "Edit",
-            Screen::Text => "Text",
-            Screen::Save if self.save.repeater => "Repeater",
-            Screen::Save => "Save",
-            Screen::Tx => "TX",
+    /// The status bar's title: the screen's name, or an open pass's satellite.
+    pub(crate) fn title(&self) -> &[u8] {
+        if self.sat.on_pass && matches!(self.cur().s, Screen::SatPass | Screen::SatPoint | Screen::SatOpts | Screen::SatAlarm) {
+            return self.sat.name.as_bytes();
         }
+        self.name().as_bytes()
+    }
+
+    pub(crate) fn name(&self) -> &'static str {
+        let l = match self.cur().s {
+            Screen::Home | Screen::Cable => const { word("") },
+            Screen::Quick => const { word("Quick") },
+            Screen::More => const { word("More") },
+            Screen::Group(g) => return menu::group_short(g),
+            Screen::Edit(it) => return labels::name(it),
+            Screen::Entry => const { word("Freq") },
+            Screen::Zones => const { word("Zones") },
+            Screen::Channels(_) => const { word("Channels") },
+            Screen::Zone(_) => const { word("Zone") },
+            Screen::Confirm if matches!(self.ask, zones::Ask::Reset(_)) => const { word("Reset") },
+            Screen::Confirm => const { word("Delete") },
+            Screen::Dtmf => const { word("DTMF") },
+            Screen::DtmfMems => const { word("DTMF mem") },
+            Screen::Msgs => const { word("Messages") },
+            Screen::Msg => const { word("Message") },
+            Screen::Contacts => const { word("Contacts") },
+            Screen::Sent => const { word("Sent") },
+            Screen::Heard => const { word("Heard") },
+            Screen::Station => const { word("APRS") },
+            Screen::Acars | Screen::AcarsMsg => const { word("ACARS") },
+            Screen::Events if self.log_src == log::PAGES => const { word("Pages") },
+            Screen::Traffic => const { word("Traffic") },
+            Screen::Events => const { word("Events") },
+            Screen::Event => const { word("Event") },
+            Screen::Scan => const { word("Scan") },
+            Screen::Hits => const { word("Hits") },
+            Screen::Ranges => const { word("Ranges") },
+            Screen::Range(_) => const { word("Range") },
+            Screen::Skips => const { word("Skips") },
+            Screen::Lists | Screen::Near => const { word("Local") },
+            Screen::Status => const { word("Status") },
+            Screen::About => const { word("About") },
+            Screen::KeyTest => const { word("Key test") },
+            Screen::Help => const { word("Keys") },
+            Screen::Tones => const { word("Tones") },
+            Screen::Counter => const { word("Counter") },
+            Screen::Emergency => const { word("Distress") },
+            Screen::Scope => const { word("Scope") },
+            Screen::ToneSearch => const { word("Search") },
+            Screen::Fox => const { word("Fox hunt") },
+            Screen::Hf => const { word("HF") },
+            Screen::HfRecent => const { word("HF recent") },
+            Screen::ChEdit => const { word("Edit") },
+            Screen::Text => const { word("Text") },
+            Screen::QuickMsgs => const { word("Quick") },
+            Screen::Save if self.save.repeater => const { word("Repeater") },
+            Screen::Save => const { word("Save") },
+            Screen::Tx => const { word("TX") },
+            Screen::PosEntry => const { word("Position") },
+            Screen::Smart => const { word("Smart") },
+            Screen::AprsIn | Screen::AprsHeard | Screen::AprsTraffic | Screen::AprsOut | Screen::AprsBeacon | Screen::AprsTake | Screen::AprsKeep | Screen::AprsDo | Screen::AprsAsk | Screen::AprsDigi | Screen::StationTop => const { word("") },
+            Screen::Crossband | Screen::Repeat => const { word("Repeater") },
+            Screen::Sats | Screen::SatPass | Screen::SatPoint | Screen::SatOpts | Screen::SatAlarm => const { word("Passes") },
+            Screen::GpsPos => const { word("GPS") },
+            Screen::GpsSky => const { word("Sky") },
+            Screen::Waypoints => const { word("Waypoint") },
+            Screen::GoTo => const { word("Go to") },
+            Screen::WpOpts => const { word("Options") },
+            Screen::GpsRx => const { word("Receiver") },
+            Screen::Permit => const { word("Permit") },
+            Screen::Pin(_) => const { word("PIN") },
+            Screen::Alert => const { word("Alert") },
+        };
+        l.get()
     }
 
     /// The hint bar: at most three key + label pairs (Ferrite's KEY-9), the RT-880's own key names.
-    pub(crate) fn hints(&self) -> &'static [(&'static str, &'static str)] {
+    pub(crate) fn hints(&self) -> Hints {
         match self.cur().s {
             Screen::Home => {
                 // KEY-9: the slot key (EXIT, as the RM-08's), the middle pair (# Pause with a watched slot
@@ -1520,83 +2157,139 @@ impl App {
                 let ch = self.slots[self.active as usize].chan.is_some();
                 match (home::hint_mid(self), ch) {
                     // BCR-25: the seek, on a broadcast's VFO
-                    (3, _) => &[("\x18\x19", "Direction"), ("SIDE2", "Stop")],
-                    (4, _) => &[("EXIT", "Slot"), ("SIDE2", "Seek"), ("\x18\x19", "Seek")],
-                    (5, _) => &[("EXIT", "Slot"), ("MENU", "Quick"), ("SIDE2", "Seek")],
-                    (6, _) => &[("EXIT", "Scan"), ("SIDE2", "Stop"), ("*", "Skip")],
-                    (1, true) => &[("EXIT", "Slot"), ("#", "Pause"), ("\x18\x19", "Channel")],
-                    (1, false) => &[("EXIT", "Slot"), ("#", "Pause"), ("\x18\x19", "Tune")],
-                    (2, true) => &[("EXIT", "Slot"), ("#", "Watch on"), ("\x18\x19", "Channel")],
-                    (2, false) => &[("EXIT", "Slot"), ("#", "Watch on"), ("\x18\x19", "Tune")],
-                    (_, true) => &[("EXIT", "Slot"), ("MENU", "Quick"), ("\x18\x19", "Channel")],
-                    (_, false) => &[("EXIT", "Slot"), ("MENU", "Quick"), ("\x18\x19", "Tune")],
+                    (3, _) => const { Hints::of(&[("\x18\x19", "Direction"), ("SIDE2", "Stop")]) },
+                    (4, _) => const { Hints::of(&[("EXIT", "Slot"), ("SIDE2", "Seek"), ("\x18\x19", "Seek")]) },
+                    (5, _) => const { Hints::of(&[("EXIT", "Slot"), ("MENU", "Quick"), ("SIDE2", "Seek")]) },
+                    (6, _) => const { Hints::of(&[("EXIT", "Scan"), ("SIDE2", "Stop"), ("*", "Skip")]) },
+                    (1, true) => const { Hints::of(&[("EXIT", "Slot"), ("#", "Pause"), ("\x18\x19", "Channel")]) },
+                    (1, false) => const { Hints::of(&[("EXIT", "Slot"), ("#", "Pause"), ("\x18\x19", "Tune")]) },
+                    (2, true) => const { Hints::of(&[("EXIT", "Slot"), ("#", "Watch on"), ("\x18\x19", "Channel")]) },
+                    (2, false) => const { Hints::of(&[("EXIT", "Slot"), ("#", "Watch on"), ("\x18\x19", "Tune")]) },
+                    (_, true) => const { Hints::of(&[("EXIT", "Slot"), ("MENU", "Quick"), ("\x18\x19", "Channel")]) },
+                    (_, false) => const { Hints::of(&[("EXIT", "Slot"), ("MENU", "Quick"), ("\x18\x19", "Tune")]) },
                 }
             }
-            Screen::Quick | Screen::More | Screen::Group(_) => &[("\x18\x19", "Move"), ("MENU", "Open"), ("EXIT", "Back")],
-            Screen::Zones => &[("MENU", "Open"), ("#", "New"), ("*", "Delete")],
-            Screen::Channels(_) => &[("MENU", "Tune"), ("#", "Skip"), ("*", "Delete")],
-            Screen::Zone(_) if self.cur().sel == 0 => &[("\x18\x19", "Move"), ("MENU", "Type"), ("EXIT", "Back")],
-            Screen::Zone(_) => &[("\x18\x19", "Move"), ("MENU", "Next"), ("#", "Reset")],
-            Screen::Confirm => &[("MENU", "Delete"), ("EXIT", "Cancel")],
-            Screen::Edit(_) => &[("\x18\x19", "Change"), ("MENU", "Keep"), ("EXIT", "Undo")],
-            Screen::Entry if self.entry_for == entry::For::Number => &[("*", "Freq"), ("MENU", "Go"), ("EXIT", "Delete")],
-            Screen::Entry if matches!(self.entry_for, entry::For::Offset(_)) => &[("\x18\x19", "+/-"), ("MENU", "Go"), ("EXIT", "Delete")],
-            Screen::Entry => &[("*", "Point"), ("MENU", "Go"), ("EXIT", "Delete")],
-            Screen::Dtmf => &[("0-9*#", "Type"), ("MENU", "Send"), ("EXIT", "Delete")],
-            Screen::DtmfMems => &[("MENU", "Open"), ("#", "Name"), ("*", "Clear")],
-            Screen::Msgs if !TRANSMITS => &[("MENU", "Open"), ("EXIT", "Back")],
-            Screen::Msg if !TRANSMITS => &[("\x18\x19", "Next"), ("EXIT", "Close")],
-            Screen::Msgs => &[("MENU", "Open"), ("#", "New"), ("EXIT", "Back")],
-            Screen::Msg if self.depth == 2 => &[("MENU", "Reply"), ("Hold MENU", "Inbox")],
-            Screen::Msg => &[("MENU", "Reply"), ("\x18\x19", "Next"), ("EXIT", "List")],
-            Screen::Heard => &[("\x18\x19", "Move"), ("MENU", "Open"), ("EXIT", "Back")],
-            Screen::Station => &[("MENU", "Msg"), ("\x18\x19", "Next"), ("EXIT", "List")],
-            Screen::Events => &[("MENU", "Open"), ("#", "Go"), ("*", "Clear")],
-            Screen::Event => &[("\x18\x19", "Next"), ("#", "Go"), ("EXIT", "List")],
-            Screen::Scan => &[("\x18\x19", "Direction"), ("*", "Skip"), ("SIDE2", "Stop")],
-            Screen::Status | Screen::About | Screen::Help => &[("\x18\x19", "Move"), ("EXIT", "Back")],
+            Screen::Quick | Screen::More | Screen::Group(_) => const { Hints::of(&[("\x18\x19", "Move"), ("MENU", "Open"), ("EXIT", "Back")]) },
+            Screen::Zones => const { Hints::of(&[("MENU", "Open"), ("Hold MENU", "Edit"), ("#", "New")]) },
+            Screen::Channels(_) => const { Hints::of(&[("MENU", "Tune"), ("#", "Skip"), ("*", "Delete")]) },
+            Screen::Range(_) if self.cur().sel < 3 => const { Hints::of(&[("\x18\x19", "Move"), ("MENU", "Type"), ("EXIT", "Done")]) },
+            Screen::Range(_) => const { Hints::of(&[("\x18\x19", "Move"), ("MENU", "Next"), ("EXIT", "Done")]) },
+            Screen::Ranges => const { Hints::of(&[("MENU", "Edit"), ("SIDE2", "Scan"), ("#", "New")]) },
+            Screen::Skips => const { Hints::of(&[("MENU", "Unskip"), ("#", "Clear"), ("EXIT", "Back")]) },
+            Screen::Zone(_) if self.cur().sel == 0 => const { Hints::of(&[("\x18\x19", "Move"), ("MENU", "Type"), ("EXIT", "Back")]) },
+            Screen::Zone(_) => const { Hints::of(&[("\x18\x19", "Move"), ("MENU", "Next"), ("#", "Reset")]) },
+            Screen::Confirm if matches!(self.ask, zones::Ask::Log | zones::Ask::Skips) => const { Hints::of(&[("MENU", "Clear"), ("EXIT", "Cancel")]) },
+            Screen::Confirm if self.ask == zones::Ask::Reset(false) => const { Hints::of(&[("MENU", "Next"), ("EXIT", "Cancel")]) },
+            Screen::Confirm if self.ask == zones::Ask::Reset(true) => const { Hints::of(&[("#", "Hold"), ("EXIT", "Cancel")]) },
+            Screen::Confirm => const { Hints::of(&[("MENU", "Delete"), ("EXIT", "Cancel")]) },
+            Screen::Pin(_) => const { Hints::of(&[("MENU", "Done"), ("EXIT", "Delete")]) },
+            Screen::Edit(Item::Clock) => const { Hints::of(&[("#", "Type"), ("MENU", "Keep"), ("EXIT", "Undo")]) },
+            Screen::Edit(_) => const { Hints::of(&[("\x18\x19", "Change"), ("MENU", "Keep"), ("EXIT", "Undo")]) },
+            Screen::Entry if self.entry_for == entry::For::Number => const { Hints::of(&[("*", "Freq"), ("MENU", "Go"), ("EXIT", "Delete")]) },
+            Screen::Entry if self.entry_for == entry::For::Capcode => const { Hints::of(&[("0-9*#", "Type"), ("MENU", "Keep"), ("EXIT", "Delete")]) },
+            Screen::Entry if matches!(self.entry_for, entry::For::Offset(_)) => const { Hints::of(&[("\x18\x19", "+/-"), ("MENU", "Go"), ("EXIT", "Delete")]) },
+            Screen::Entry => const { Hints::of(&[("*", "Point"), ("MENU", "Go"), ("EXIT", "Delete")]) },
+            Screen::Dtmf => const { Hints::of(&[("0-9*#", "Type"), ("MENU", "Send"), ("EXIT", "Delete")]) },
+            Screen::DtmfMems => const { Hints::of(&[("MENU", "Open"), ("#", "Name"), ("*", "Clear")]) },
+            Screen::Msgs if !TRANSMITS => const { Hints::of(&[("MENU", "Open"), ("Hold MENU", "More"), ("EXIT", "Back")]) },
+            Screen::Msg if !TRANSMITS => const { Hints::of(&[("\x18\x19", "Next"), ("EXIT", "Close")]) },
+            Screen::Msgs => const { Hints::of(&[("MENU", "Open"), ("#", "New"), ("Hold MENU", "More")]) },
+            Screen::Contacts => const { Hints::of(&[("MENU", "Msg"), ("#", "New"), ("Hold MENU", "More")]) },
+            Screen::Sent => const { Hints::of(&[("\x18\x19", "Move"), ("EXIT", "Back")]) },
+            Screen::Msg if self.depth == 2 => const { Hints::of(&[("MENU", "Reply"), ("Hold MENU", "Inbox")]) },
+            Screen::Msg => const { Hints::of(&[("MENU", "Reply"), ("\x18\x19", "Next"), ("EXIT", "List")]) },
+            Screen::Traffic => const { Hints::of(&[("\x18\x19", "Move"), ("MENU", "Open"), ("EXIT", "Back")]) },
+            Screen::Heard => const { Hints::of(&[("\x18\x19", "Move"), ("MENU", "Open"), ("Hold MENU", "More")]) },
+            Screen::Station => const { Hints::of(&[("MENU", "Msg"), ("\x18\x19", "Next"), ("Hold MENU", "More")]) },
+            Screen::Acars if self.acars.scan => const { Hints::of(&[("MENU", "Open"), ("#", "Freq"), ("SIDE2", "Stop")]) },
+            Screen::Acars => const { Hints::of(&[("MENU", "Open"), ("#", "Freq"), ("SIDE2", "Scan")]) },
+            Screen::AcarsMsg => const { Hints::of(&[("\x18\x19", "Next"), ("EXIT", "List")]) },
+            Screen::Events => const { Hints::of(&[("MENU", "Open"), ("*", "Clear"), ("SIDE2", "Source")]) },
+            Screen::Event => const { Hints::of(&[("\x18\x19", "Next"), ("#", "Go"), ("EXIT", "List")]) },
+            Screen::Scan => match (self.scan.hit, self.scan.chans) {
+                (true, true) => const { Hints::of(&[("*", "Skip"), ("#", "Skip always"), ("\x18\x19", "Go on")]) },
+                (true, false) => const { Hints::of(&[("*", "Skip"), ("\x18\x19", "Go on"), ("SIDE2", "Stop")]) },
+                (_, true) => const { Hints::of(&[("0-9", "Zones"), ("MENU", "Hits"), ("SIDE2", "Stop")]) },
+                _ => const { Hints::of(&[("\x18\x19", "Direction"), ("MENU", "Hits"), ("SIDE2", "Stop")]) },
+            },
+            Screen::Hits => const { Hints::of(&[("MENU", "Tune"), ("Hold 9", "Save"), ("EXIT", "Back")]) },
+            Screen::Status | Screen::About | Screen::Help => const { Hints::of(&[("\x18\x19", "Move"), ("EXIT", "Back")]) },
             // TONE-2.1 on the RT-880's keys: * the mode (Ferrite's ◀▶), SIDE2 + ▲▼ the value (its knob)
-            Screen::Tones => &[("\x18\x19", "RX/TX"), ("*", "Mode"), ("MENU", "Keep")],
-            Screen::Emergency => &[("PTT", "Transmit"), ("EXIT", "Cancel")],
+            Screen::Tones => const { Hints::of(&[("\x18\x19", "RX/TX"), ("*", "Mode"), ("MENU", "Keep")]) },
+            Screen::Emergency => const { Hints::of(&[("PTT", "Transmit"), ("EXIT", "Cancel")]) },
+            Screen::Lists | Screen::Near => const { Hints::of(&[]) },
             Screen::ChEdit => match self.ched.cell {
-                1 | 2 | chedit::OFFSET => &[("\x18\x19", "Pick"), ("MENU", "Type"), ("EXIT", "Done")],
-                _ if self.ched.undo.is_some() => &[("\x18\x19", "Pick"), ("*", "Undo"), ("EXIT", "Done")],
-                _ => &[("\x18\x19", "Pick"), ("MENU", "Next"), ("EXIT", "Done")],
+                1 | 2 | chedit::OFFSET => const { Hints::of(&[("\x18\x19", "Pick"), ("MENU", "Type"), ("EXIT", "Done")]) },
+                _ if self.ched.undo.is_some() => const { Hints::of(&[("\x18\x19", "Pick"), ("*", "Undo"), ("EXIT", "Done")]) },
+                _ => const { Hints::of(&[("\x18\x19", "Pick"), ("MENU", "Next"), ("EXIT", "Done")]) },
             },
-            Screen::Text if self.text_st.to == text::TextFor::MsgText => &[("#", "Case"), ("MENU", "Send"), ("EXIT", "Delete")],
+            Screen::QuickMsgs => const { Hints::of(&[("MENU", "Edit"), ("#", "Factory"), ("EXIT", "Back")]) },
+            Screen::Text if self.picks() => const { Hints::of(&[("\x18\x19", "Pick"), ("MENU", "Insert"), ("*", "Write")]) },
+            Screen::Text if self.text_st.to == text::TextFor::MsgText => const { Hints::of(&[("#", "Case"), ("MENU", "Send"), ("EXIT", "Delete")]) },
             Screen::Text => match (self.text_st.next(), self.text.is_empty()) {
-                (1, false) => &[("#", "abc"), ("MENU", "Keep"), ("EXIT", "Delete")],
-                (2, false) => &[("#", "123"), ("MENU", "Keep"), ("EXIT", "Delete")],
-                (3, false) => &[("#", "Sym"), ("MENU", "Keep"), ("EXIT", "Delete")],
-                (_, false) => &[("#", "ABC"), ("MENU", "Keep"), ("EXIT", "Delete")],
-                (1, true) => &[("#", "abc"), ("MENU", "Keep"), ("EXIT", "Back")],
-                (2, true) => &[("#", "123"), ("MENU", "Keep"), ("EXIT", "Back")],
-                (3, true) => &[("#", "Sym"), ("MENU", "Keep"), ("EXIT", "Back")],
-                _ => &[("#", "ABC"), ("MENU", "Keep"), ("EXIT", "Back")],
+                (1, false) => const { Hints::of(&[("#", "abc"), ("MENU", "Keep"), ("EXIT", "Delete")]) },
+                (2, false) => const { Hints::of(&[("#", "123"), ("MENU", "Keep"), ("EXIT", "Delete")]) },
+                (3, false) => const { Hints::of(&[("#", "Sym"), ("MENU", "Keep"), ("EXIT", "Delete")]) },
+                (_, false) => const { Hints::of(&[("#", "ABC"), ("MENU", "Keep"), ("EXIT", "Delete")]) },
+                (1, true) => const { Hints::of(&[("#", "abc"), ("MENU", "Keep"), ("EXIT", "Back")]) },
+                (2, true) => const { Hints::of(&[("#", "123"), ("MENU", "Keep"), ("EXIT", "Back")]) },
+                (3, true) => const { Hints::of(&[("#", "Sym"), ("MENU", "Keep"), ("EXIT", "Back")]) },
+                _ => const { Hints::of(&[("#", "ABC"), ("MENU", "Keep"), ("EXIT", "Back")]) },
             },
-            Screen::Save if self.save.types() => &[("\x18\x19", "Move"), ("MENU", "Type"), ("EXIT", "Cancel")],
-            Screen::Save => &[("\x18\x19", "Move"), ("MENU", "Save"), ("EXIT", "Cancel")],
+            Screen::Save if self.save.types() => const { Hints::of(&[("\x18\x19", "Move"), ("MENU", "Type"), ("EXIT", "Cancel")]) },
+            Screen::Save => const { Hints::of(&[("\x18\x19", "Move"), ("MENU", "Save"), ("EXIT", "Cancel")]) },
+            Screen::Hf if self.hf.typing() => const { Hints::of(&[("*", "Point"), ("MENU", "Go"), ("EXIT", "Cancel")]) },
+            Screen::Hf => const { Hints::of(&[("MENU", "Memory"), ("Hold MENU", "More")]) },
+            Screen::HfRecent => const { Hints::of(&[("MENU", "Tune"), ("#", "Clear"), ("EXIT", "Back")]) },
+            Screen::Fox => const { Hints::of(&[("\x18\x19", "Length"), ("1", "Reset"), ("2", "Peak")]) },
             Screen::ToneSearch => {
                 let ch = self.slots[self.active as usize].chan.is_some();
                 let found = self.tsearch.hits[0].tone != 0;
                 match (self.tsearch.ask_tx, ch, found) {
-                    (true, true, _) => &[("MENU", "TX too"), ("#", "Save"), ("EXIT", "RX only")],
-                    (true, false, _) => &[("MENU", "TX too"), ("EXIT", "RX only")],
-                    (false, true, true) => &[("MENU", "Apply"), ("#", "Save"), ("EXIT", "Cancel")],
-                    (false, false, true) => &[("MENU", "Apply"), ("EXIT", "Cancel")],
-                    _ => &[("EXIT", "Cancel")],
+                    (true, true, _) => const { Hints::of(&[("MENU", "TX too"), ("#", "Save"), ("EXIT", "RX only")]) },
+                    (true, false, _) => const { Hints::of(&[("MENU", "TX too"), ("EXIT", "RX only")]) },
+                    (false, true, true) => const { Hints::of(&[("MENU", "Apply"), ("#", "Save"), ("EXIT", "Cancel")]) },
+                    (false, false, true) => const { Hints::of(&[("MENU", "Apply"), ("EXIT", "Cancel")]) },
+                    _ => const { Hints::of(&[("EXIT", "Cancel")]) },
                 }
             }
             Screen::Scope => match self.scope.listen {
-                0 => &[("\x18\x19", "Marker"), ("SIDE1", "Listen"), ("MENU", "Go")],
-                1 => &[("PTT", "Talk"), ("SIDE1", "Stop"), ("MENU", "Go")],
-                2 => &[("PTT", "Talk"), ("SIDE2", "Stop"), ("MENU", "Go")],
-                _ => &[("PTT", "Talk"), ("EXIT", "Stop"), ("MENU", "Go")],
+                0 => const { Hints::of(&[("\x18\x19", "Marker"), ("SIDE1", "Listen"), ("MENU", "Go")]) },
+                1 => const { Hints::of(&[("PTT", "Talk"), ("SIDE1", "Stop"), ("MENU", "Go")]) },
+                2 => const { Hints::of(&[("PTT", "Talk"), ("SIDE2", "Stop"), ("MENU", "Go")]) },
+                _ => const { Hints::of(&[("PTT", "Talk"), ("EXIT", "Stop"), ("MENU", "Go")]) },
             },
-            Screen::Counter if self.counter.hold => &[("MENU", "To VFO"), ("#", "Release"), ("EXIT", "Back")],
-            Screen::Counter => &[("MENU", "To VFO"), ("#", "Hold"), ("EXIT", "Back")],
-            Screen::KeyTest => &[("Hold EXIT", "Back")],
-            Screen::Tx => &[("PTT", "Release to stop")],
+            Screen::Counter if self.counter.hold => const { Hints::of(&[("MENU", "To VFO"), ("#", "Release"), ("EXIT", "Back")]) },
+            Screen::Counter => const { Hints::of(&[("MENU", "To VFO"), ("#", "Hold"), ("EXIT", "Back")]) },
+            Screen::KeyTest | Screen::Cable => const { Hints::of(&[("Hold EXIT", "Back")]) },
+            Screen::Alert => const { Hints::of(&[("MENU", "Silence"), ("EXIT", "Close")]) },
+            Screen::Permit => const { Hints::of(&[("\x18\x19", "Step"), ("MENU", "Hear"), ("#", "On/off")]) },
+            Screen::Tx => const { Hints::of(&[("PTT", "Release to stop")]) },
+            Screen::Smart => const { Hints::of(&[("\x18\x19", "Move"), ("MENU", "Change"), ("EXIT", "Back")]) },
+            Screen::PosEntry => match self.pos.row() {
+                0 => const { Hints::of(&[("0-9", "Type"), ("*", "N/S"), ("MENU", "Save")]) },
+                1 => const { Hints::of(&[("0-9", "Type"), ("*", "E/W"), ("MENU", "Save")]) },
+                2 => const { Hints::of(&[("0-9", "Type"), ("*", "+/-"), ("MENU", "Save")]) },
+                _ => const { Hints::of(&[("\x18\x19", "Move"), ("MENU", "Type"), ("#", "Clear")]) },
+            },
+            Screen::AprsIn | Screen::AprsHeard | Screen::AprsTraffic | Screen::AprsOut | Screen::AprsBeacon | Screen::AprsTake | Screen::AprsKeep | Screen::AprsDo | Screen::AprsAsk | Screen::AprsDigi | Screen::StationTop => const { Hints::of(&[]) },
+            Screen::Crossband => const { Hints::of(&[("\x18\x19", "Move"), ("MENU", "Change"), ("#", "Start")]) },
+            Screen::Repeat => const { Hints::of(&[("Any key", "Stop"), ("SIDE1", "Listen")]) },
+            Screen::Sats if self.sat.only_list != 0 => const { Hints::of(&[("MENU", "Open"), ("*", "Satellite"), ("EXIT", "All")]) },
+            Screen::Sats => const { Hints::of(&[("MENU", "Open"), ("#", "Alarm"), ("*", "Satellite")]) },
+            Screen::SatPass if !self.sat.cur.up(self.sat.sec) => const { Hints::of(&[("1-5", "Mode"), ("#", "Alarm"), ("EXIT", "Back")]) },
+            Screen::SatPass if SAT_TX_ENABLED => const { Hints::of(&[("PTT", "Talk"), ("\x18\x19", "Trim"), ("1-5", "Mode")]) },
+            Screen::SatPass => const { Hints::of(&[("\x18\x19", "Trim"), ("1-5", "Mode"), ("0", "Point")]) },
+            Screen::SatPoint if SAT_TX_ENABLED => const { Hints::of(&[("PTT", "Talk"), ("0", "Plot"), ("EXIT", "Back")]) },
+            Screen::SatPoint => const { Hints::of(&[("0", "Plot"), ("#", "Alarm"), ("EXIT", "Back")]) },
+            Screen::SatOpts if self.cur().sel == 4 => const { Hints::of(&[("MENU", "Reset"), ("EXIT", "Back")]) },
+            Screen::SatOpts => const { Hints::of(&[("MENU", "Change"), ("EXIT", "Back")]) },
+            Screen::SatAlarm => const { Hints::of(&[("MENU", "Set"), ("\x18\x19", "Move"), ("EXIT", "Cancel")]) },
+            Screen::GpsPos | Screen::GpsSky => const { Hints::of(&[("MENU", "Next"), ("#", "Mark"), ("EXIT", "Back")]) },
+            Screen::Waypoints => const { Hints::of(&[("MENU", "Go"), ("#", "Mark"), ("EXIT", "Back")]) },
+            Screen::GoTo => const { Hints::of(&[("\x18\x19", "Next"), ("#", "Mark"), ("EXIT", "List")]) },
+            Screen::WpOpts => const { Hints::of(&[("\x18\x19", "Move"), ("MENU", "Pick"), ("EXIT", "Back")]) },
+            Screen::GpsRx => const { Hints::of(&[("#", "Next"), ("EXIT", "Back")]) },
         }
     }
 
@@ -1605,10 +2298,21 @@ impl App {
     }
 
     pub(crate) fn go(&mut self, s: Screen) {
+        // PIN-5: channel-only mode has no menu and no editing
+        if (matches!(s, Screen::Quick | Screen::More | Screen::Edit(_) | Screen::ChEdit | Screen::Save | Screen::Zone(_)) || s == Screen::Entry && !matches!(self.entry_for, entry::For::Number | entry::For::Scope)) && self.chan_only() {
+            return;
+        }
+        if matches!(s, Screen::Scope | Screen::Counter | Screen::ToneSearch | Screen::Crossband | Screen::Sats | Screen::SatPass) && self.low_refuse() {
+            return;
+        }
         if self.depth < DEPTH {
             self.depth += 1;
         }
         self.nav[self.depth - 1] = Nav { s, sel: 0, top: 0 };
+        if s == Screen::Events {
+            self.log_src = 0;
+        }
+        self.acars.scan &= s != Screen::Acars; // ACARS-12: it ended with the screen
         self.toast = None;
         self.full = true;
     }
@@ -1621,8 +2325,29 @@ impl App {
     }
 
     pub(crate) fn home(&mut self) {
-        self.depth = 1;
+        self.depth = 1 + self.guarded() as usize;
         self.full = true;
+    }
+
+    /// The PIN of the start isn't given yet (PIN-1).
+    pub(crate) fn guarded(&self) -> bool {
+        self.depth > 1 && self.nav[1].s == Screen::Pin(pin::POWER_ON)
+    }
+
+    /// The start's last step but the startup screen: the PIN, when one is asked for at power on. Not without the page it is on.
+    pub fn power_on(&mut self) {
+        let s = Screen::Pin(pin::POWER_ON);
+        if self.set.pin_len > 0 && self.set.pin_mode > 0 && overlay::ready(self, s, true) {
+            pin::open(self, pin::POWER_ON);
+        }
+    }
+
+    /// PIN-5: in channel-only mode this is refused, and said.
+    pub(crate) fn chan_only(&mut self) -> bool {
+        if self.set.chan_only {
+            self.note("Channel-only", "hold # to leave");
+        }
+        self.set.chan_only
     }
 
     pub(crate) fn move_sel(&mut self, n: usize, d: i32) {
@@ -1631,14 +2356,14 @@ impl App {
         }
         let nav = &mut self.nav[self.depth - 1];
         nav.sel = (nav.sel as i32 + d).rem_euclid(n as i32) as u16;
-        nav.top = draw::keep_visible(nav.sel as usize, nav.top as usize) as u16;
+        nav.keep_visible();
         self.part = true;
     }
 
     pub(crate) fn set_sel(&mut self, i: usize) {
         let nav = &mut self.nav[self.depth - 1];
         nav.sel = i as u16;
-        nav.top = draw::keep_visible(i, nav.top as usize) as u16;
+        nav.keep_visible();
         self.part = true;
     }
 
@@ -1648,7 +2373,7 @@ impl App {
             None => {
                 // full (Console's knob turns 20 steps at once): the oldest goes that isn't PTT's
                 let n = self.cmds.len();
-                let i = self.cmds.iter().position(|c| matches!(c, Some(Cmd::Beep | Cmd::Tune { .. } | Cmd::Scan(_)))).unwrap_or(n - 1);
+                let i = self.cmds.iter().position(|c| matches!(c, Some(Cmd::Beep | Cmd::Sound(_) | Cmd::Tune { .. } | Cmd::Scan(_)))).unwrap_or(n - 1);
                 self.cmds.copy_within(i + 1.., i);
                 self.cmds[n - 1] = Some(c);
             }
@@ -1667,6 +2392,9 @@ impl App {
             Item::Color if self.vals[Item::Theme as usize] != ferrite_ui::theme::COLOR => Some("Colour theme only"), // DISP-18.3
             Item::DimOff if !self.set.dim => Some("Dim is off"),
             Item::CwId if self.call().is_empty() => Some("set a callsign first"), // VOX-10
+            // (0 6 1 alone can bring a receiver back that was never listened for)
+            Item::Gps if !self.gps.seen && self.set.gps == ferrite_app::settings::GPS_OFF => None,
+            Item::Gps | Item::GpsRxTx | Item::ArrivalTone if !self.gps.seen => Some(menu::NO_GPS),
             _ => None,
         }
     }
@@ -1675,7 +2403,7 @@ impl App {
     pub(crate) fn refused(&mut self, it: Item) -> bool {
         let why = self.greyed(it);
         if let Some(why) = why {
-            self.note(it.name(), why);
+            self.note(labels::name(it), why);
         }
         why.is_some()
     }
@@ -1690,9 +2418,21 @@ impl App {
         self.toast_drawn = false;
     }
 
+    /// DEC-7: what a decoder heard, as a toast while Popups (0 4 4) is on.
+    pub(crate) fn notify_decode(&mut self, head: &[u8], body: &[u8]) {
+        if self.set.popups {
+            self.toast = Some(Note { head: Buf::from(head), body: Buf::from(body), until: self.now.wrapping_add(3000) });
+            self.toast_drawn = false;
+        }
+    }
+
     /// A popup in the middle of the screen (Ferrite's HOME-8).
     pub(crate) fn pop(&mut self, head: &str, body: &str) {
-        self.popup = Some(Note { head: Buf::from(head.as_bytes()), body: Buf::from(body.as_bytes()), until: self.now.wrapping_add(POPUP_MS) });
+        self.pop_bytes(head.as_bytes(), body.as_bytes());
+    }
+
+    pub(crate) fn pop_bytes(&mut self, head: &[u8], body: &[u8]) {
+        self.popup = Some(Note { head: Buf::from(head), body: Buf::from(body), until: self.now.wrapping_add(POPUP_MS) });
         self.full = true;
     }
 
@@ -1706,24 +2446,8 @@ impl App {
             Item::Offset if s.split => SPLIT,
             Item::Offset => OFFSET_IDS.iter().position(|&o| o == s.offset).unwrap_or(0) as u8,
             Item::Step => s.step_now(),
-            Item::Color => self.set.theme_color,
-            Item::TxLight => self.set.tx_light as u8,
-            Item::Dim => self.set.dim as u8,
-            Item::DimOff => self.set.dim_off,
-            Item::Clock => self.set.clock,
-            Item::FmAgc => self.set.fm_agc,
-            Item::FmMonitor => self.set.fm_monitor as u8,
-            Item::AirFreq => self.set.air_freq as u8,
-            Item::MeterDbm => self.set.smeter_dbm as u8,
-            Item::ChShows => self.set.ch_display,
-            Item::AprsMode => self.set.aprs_mode as u8,
-            Item::CwId if self.set.cw_id < 3 => self.set.cw_id,
-            Item::CwId => 0,
-            Item::TxHpf => self.set.tx_hpf as u8,
-            Item::Preemph => self.set.preemph as u8,
-            Item::RxHpf => self.set.rx_hpf as u8,
-            Item::PowerOn => self.set.pon,
-            Item::BootScreen => self.set.boot_card as u8,
+            // in the settings record alone (one of its own that isn't a choice here: the default)
+            _ if it as usize >= ITEMS => acfg::get(self, it).or(Some(self.from_set(it)).filter(|&v| in_range(it, v))).unwrap_or(it.default()),
             _ => self.vals[it as usize],
         }
     }
@@ -1774,6 +2498,7 @@ impl App {
             // Split: as it was until its frequency is typed
             Item::Offset => (self.slots[a].offset, self.slots[a].split) = OFFSET_IDS.get(v as usize).map_or((self.edit_slot.offset, self.edit_slot.split), |&o| (o, false)),
             Item::Step => self.slots[a].step = v,
+            _ if acfg::put(self, it, v) => {}
             _ if it as usize >= ITEMS => self.dirty = true, // (in the settings record alone)
             _ => {
                 if it == Item::Watch && self.vals[it as usize] != 0 {
@@ -1800,6 +2525,9 @@ impl App {
         self.to_set(it, v);
         if matches!(it, Item::Theme | Item::Color) {
             self.show_theme();
+        }
+        if it == Item::MutePackets && self.msgs.own.is_some() && self.holder().is_some() {
+            self.mute = self.mute & !(1 << msgs::C) | v << msgs::C;
         }
         if it == Item::Mode {
             let s = self.slots[a];

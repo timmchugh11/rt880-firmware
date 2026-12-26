@@ -8,7 +8,7 @@ use crate::digits::{DIG_28, DIG_46};
 use crate::draw::*;
 use crate::forms::field_box;
 use crate::keys::{Ev, Key};
-use crate::model::{in_range, next_offset, offset_text, stepped, tone_text, Freq10, STEP_F};
+use crate::model::{FERRITE_STEP, in_range, next_offset, offset_text, stepped, tone_text, Freq10, STEP_F};
 use crate::store::CH_CAP;
 use crate::{App, Item, Screen};
 use ferrite_app::chan::{Channel, NO_ZONE};
@@ -172,6 +172,7 @@ fn save(app: &mut App) {
         power: sl.power,
         squelch: SQ_GLOBAL,
         busy: app.vals[Item::BusyLock as usize], // TX-21.1
+        step: FERRITE_STEP[sl.step_now() as usize],
         ..DEFAULT_CFG
     };
     let mut ch = Channel { num: s.num, zone: s.zone, rx: sl.f, name: [0; 16], cfg, flags: 0, tones: 0 };
@@ -193,6 +194,7 @@ fn save(app: &mut App) {
     app.note_buf(core::str::from_utf8(l.as_bytes()).unwrap_or("Saved"), z.as_bytes());
 }
 
+#[inline(never)]
 pub(crate) fn key(app: &mut App, ev: Ev) {
     let (row, rows) = (app.save.row, app.save.rows().len() as u8);
     match ev {
@@ -236,6 +238,7 @@ fn off(s: &[u8]) -> &[u8] {
     if s.is_empty() { b"Off" } else { s }
 }
 
+#[inline(never)]
 pub(crate) fn draw(app: &App, lcd: &mut AnyPanel<'_>, d: Draw) {
     if d == Draw::Live {
         return;

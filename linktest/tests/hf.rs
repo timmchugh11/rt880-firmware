@@ -138,3 +138,45 @@ fn ssb_is_set_and_tuned_as_ferrite_does() {
     assert!(hf.go(&mut si, 1_407_400, 3, &mut Wait).unwrap());
     assert_eq!(chip.sent().last().unwrap(), &tune(0x80, 14_084));
 }
+
+/// HF mode's filter and AGC (HF-14, HF-35): told to the chip when they change, no patch and no other setting; without HF mode a
+/// mode's own again.
+#[test]
+fn hf_modes_filter_and_agc_reach_the_chip() {
+    let (chip, mut si) = up(Mode::Am);
+    let mut hf = Hf::NEW;
+    hf.want = Some((3, 1));
+    hf.go(&mut si, 958_000, 2, &mut Wait).unwrap();
+    let sent = chip.sent();
+    assert!(sent.contains(&property(0x3102, 3)) && sent.contains(&vec![0x48, 1, 0]), "2 kHz, the most gain: {sent:02x?}");
+    assert!(!hf.stale(2));
+    hf.want = Some((3, 10));
+    assert!(hf.stale(2));
+    hf.go(&mut si, 958_000, 2, &mut Wait).unwrap();
+    assert!(chip.sent().contains(&vec![0x48, 1, 37]), "the least");
+    hf.want = None;
+    assert!(hf.stale(2));
+    hf.go(&mut si, 958_000, 2, &mut Wait).unwrap();
+    let sent = chip.sent();
+    assert!(sent.contains(&property(0x3102, 0)) && sent.contains(&vec![0x48, 0, 0]), "{sent:02x?}");
+    // a sideband through 1.2 kHz, at a fixed gain that a retune keeps
+    let (chip, mut si) = up(Mode::Ssb);
+    let mut hf = Hf::NEW;
+    hf.want = Some((2, 4));
+    hf.go(&mut si, 707_400, 4, &mut Wait).unwrap();
+    assert!(chip.sent().iter().any(|c| c[..4] == [0x12, 0, 1, 1] && c[5] & 15 == ferrite_core_c::ssb::audio_bw(2) as u8));
+    hf.landed(&mut si, &mut Wait).unwrap();
+    assert_eq!(chip.sent()[0], [0x48, 1, 12]);
+}
+
+/// HF-31: AM's seek is the chip's own, between 150 and 18000 kHz by the band's channels, and stops at the ends.
+#[test]
+fn am_seeks_with_the_chips_own() {
+    use rt880_app::fm::{Ask, At, Seek};
+    let (chip, mut si) = up(Mode::Am);
+    let mut seek = Seek::NEW;
+    let ask = Some(Ask { n: 1, up: true, lo: 150, hi: 18_000, spacing: 9 });
+    assert!(matches!(seek.step(&mut si, 1_000, ask, &mut Wait).unwrap(), At::Begun));
+    assert_eq!(chip.sent(), [property(0x4000, 0), property(0x3400, 150), property(0x3401, 18_000), property(0x3402, 9), vec![0x41, 8, 0, 0, 0, 0]]);
+    assert!(seek.running());
+}

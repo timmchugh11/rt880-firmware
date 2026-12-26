@@ -1,17 +1,22 @@
 //! The store on the RT-880's SPI flash: the channels, zones and settings as Ferrite's own records (the bytes Console
 //! reads and writes), in an RT-880 layout of its own.
 //!
-//! **Where:** the region the radio's SPI dump shows free, 0x0D8000-0x0FFFFF: outside every stock, nicFW and fagci
+//! **Where:** the region the radio's SPI dump shows free, 0x0D8000-0x0FFFFF (and 0x0D5000-0x0D5FFF, the waypoints'): outside every stock, nicFW and fagci
 //! area and far from the factory calibration at 0x000000 and 0x001000. The store's sectors are 0x0D8000-0x0E9FFF and
-//! 0x0F0000-0x0F3FFF, and the messages' 0x0EA000-0x0EDFFF; 0x0EE000-0x0EFFFF and 0x0FC000-0x0FFFFF are free. Every erase and program goes through a guard
+//! 0x0F0000-0x0F3FFF, the messages' 0x0EA000-0x0EDFFF, the satellites' 0x0EE000-0x0EFFFF; APRS's and the decoders' 0x0FC000-0x0FFFFF. Since v0.90
+//! 0x0D2000-0x0D4FFF too (more.rs): the channels' positions, the range presets, HF mode's memory. Every erase and program goes through a guard
 //! that stops anything outside the store's sectors.
 //!
 //! | Sector | What |
 //! |---|---|
-//! | 0x0D8000 | meta: the header, the prototype's values, Ferrite's settings record (1 KB), zones 1-24, the slots, the DTMF memories (v0.66; 5 slots free after them) |
+//! | 0x0D5000 | the waypoints ([`crate::wps`]), made on the first one marked |
+//! | 0x0D8000 | meta: the header, the prototype's values, Ferrite's settings record (1 KB), zones 1-24, the slots, the DTMF memories (v0.66), the pager names (v0.90; 1 slot free after them) |
 //! | 0x0D9000 | scratch: a sector's new copy while it is rewritten |
 //! | 0x0DA000-0x0E9FFF | channels: 16 sectors of 63 slots, channels 1-1000 |
-//! | 0x0EA000-0x0EDFFF | the APRS messages (0x0EE000-0x0EFFFF after them is free) |
+//! | 0x0EA000-0x0EDFFF | the APRS messages |
+//! | 0x0EE000-0x0EFFFF | the satellites ([`crate::satstore`]), made on the first write there |
+//! | 0x0FC000-0x0FDFFF | what APRS keeps ([`crate::keep`]): its settings, the contacts, the stations heard |
+//! | 0x0FE000-0x0FFFFF | what the decoders heard that is longer than an event: long pages' texts, and ACARS |
 //! | 0x0F0000-0x0F1FFF | the event log (v0.57) |
 //! | 0x0F2000-0x0F3FFF | the slots' log (v0.49) |
 //! | 0x0F4000-0x0FBFFF | not the store's: the name fonts' part ([`crate::fonts`]), written by an install alone |
@@ -41,13 +46,20 @@
 //! **RAM:** each channel's zone, or that there is none (1000 bytes, so a list or a scan step finds its row without
 //! reading the channels before it), and a count per zone. Everything else is read from the flash when it is needed.
 use crate::events::Event;
+use crate::labels::{word, Label};
 use crate::model::DEMO;
-use ferrite_app::chan::{Channel, FLAG_RX_ONLY, NO_ZONE};
+use crate::wps::{WPS, WPS_END};
+use ferrite_app::chan::{Channel, FLAG_HIDDEN, FLAG_RX_ONLY, NO_ZONE};
 use ferrite_app::data::{ZoneCfg, DTMF_MEMS};
+use ferrite_app::pager::{PagerName, NAMES, NAME_MAX};
 use ferrite_app::persist::{Persist, Sink, Source};
 use ferrite_app::settings::Settings;
 use ferrite_app::slot::DEFAULT_CFG;
+use ferrite_core::decoders::CAPCODE_MAX;
 use ferrite_ui::text::Buf;
+
+mod more;
+pub use more::{preset_load, preset_save, MORE_END, PLACES, PRESET_CAP, RANGES};
 
 /// The SPI flash as the store uses it: a W25Q32-class part, 4 KB sectors, 256-byte pages; programming only clears
 /// bits.
@@ -80,16 +92,16 @@ pub const CH_SECTORS: u32 = 16;
 /// The end of the store's sectors.
 pub const STORE_END: u32 = CHANS + CH_SECTORS * SECTOR;
 pub const SLOT: usize = 64;
-const SLOTS: usize = SECTOR as usize / SLOT;
+pub(crate) const SLOTS: usize = SECTOR as usize / SLOT;
 const PER_SECTOR: u16 = SLOTS as u16 - 1;
 /// Channel numbers 0-999 (shown 1-1000).
 pub const CH_CAP: u16 = 1000;
 /// 24: nicFW's groups A-X and ferrite-store's zone count (was 16; a user's codeplug has 18 groups).
 pub const ZONE_CAP: usize = 24;
 
-const EMPTY: u8 = 0xFF;
-const USED: u8 = 0xFE;
-const GONE: u8 = 0x00;
+pub(crate) const EMPTY: u8 = 0xFF;
+pub(crate) const USED: u8 = 0xFE;
+pub(crate) const GONE: u8 = 0x00;
 
 // The meta sector's slots: the prototype's values, the settings record (16 slots), the zones (16).
 const M_VALS: usize = 1;
@@ -101,7 +113,11 @@ const _: () = assert!(M_ZONES + ZONE_CAP <= SLOTS, "the zones fit the meta secto
 const M_SLOTS: usize = M_ZONES + ZONE_CAP;
 /// The DTMF memories (v0.66): slots that were empty before it, and that an older version keeps as they are.
 const M_DTMF: usize = M_SLOTS + 1;
-const _: () = assert!(M_DTMF + DTMF_MEMS as usize <= SLOTS, "the DTMF memories fit the meta sector");
+/// The pager names (v0.90, DEC-24), kept by an older version the same way: four to a slot, each its capcode in three bytes and
+/// its name, 0-padded; blank bytes where there is none.
+const M_PAGER: usize = M_DTMF + DTMF_MEMS as usize;
+const PAGER_REC: usize = 3 + NAME_MAX;
+const _: () = assert!(M_PAGER + NAMES as usize / 4 <= SLOTS && 2 + 4 * PAGER_REC <= SLOT, "the pager names fit the meta sector");
 
 /// Layout 1's headers, and the scratch sector's marker.
 const MAGIC_META: [u8; 8] = *b"RT880UI\x01";
@@ -287,7 +303,7 @@ fn settings_slot(s: &Settings, k: usize) -> [u8; SLOT] {
 /// The last byte of the values' slot, 0xFF in every record from v0.72 or before and 1 in v0.73's: Console could write a few
 /// settings while the radio didn't use them, so what an older record holds of those was seen working by nobody, and doesn't
 /// count.
-const SEEN: u8 = 3;
+const SEEN: u8 = 4;
 
 fn vals_slot(vals: &[u8]) -> [u8; SLOT] {
     let mut b = [0xFF; SLOT];
@@ -300,7 +316,7 @@ fn vals_slot(vals: &[u8]) -> [u8; SLOT] {
 // ---- The flash, guarded, and the sector rewrite ----
 
 /// Every erase and program inside the store's own sectors, a program inside one page; anything else stops here.
-struct Guard<'a>(&'a mut dyn Flash);
+pub(crate) struct Guard<'a>(&'a mut dyn Flash);
 
 /// The slots' log.
 pub const LOG: u32 = 0x0F_2000;
@@ -321,6 +337,14 @@ const _: () = assert!(EV_TEXT + crate::events::TEXT <= EV_REC - 4 && EV_END == L
 pub const MS: u32 = STORE_END;
 pub const MS_END: u32 = MS + 4 * SECTOR;
 pub const MS_REC: usize = 128;
+/// The satellites' two sectors, up to the event log ([`crate::satstore`]).
+pub const SATS_END: u32 = EV;
+
+/// What the decoders hear that is longer than an event (docs/DECODERS.md): long pages' texts, and ACARS.
+pub const DC: u32 = 0x0F_E000;
+pub const DC_END: u32 = DC + 2 * SECTOR;
+pub const DC_REC: usize = 256;
+const _: () = assert!(KEEP_END == DC); // (the reset takes the two as one)
 
 /// The logs of records, [`Store::log_add`]'s `k`: where, a record's length, how many, and what they are marked with. A
 /// record: the state, the text's length, the mark, its number, ..., the sum of all before it (from the length on).
@@ -332,9 +356,11 @@ struct Ring {
 }
 pub const EVENTS: usize = 0;
 pub const MESSAGES: usize = 1;
-static RINGS: [Ring; 2] = [
+pub const DECODED: usize = 2;
+static RINGS: [Ring; 3] = [
     Ring { base: EV, rec: EV_REC, n: (EV_END - EV) / EV_REC as u32, magic: *b"EV" },
     Ring { base: MS, rec: MS_REC, n: (MS_END - MS) / MS_REC as u32, magic: *b"MS" },
+    Ring { base: DC, rec: DC_REC, n: (DC_END - DC) / DC_REC as u32, magic: *b"DC" },
 ];
 
 impl Ring {
@@ -358,10 +384,83 @@ impl Ring {
     }
 }
 
-/// The flash the store writes, and nothing else is: its sectors and the two logs. (The radio's driver checks it too.)
+/// What APRS keeps ([`crate::keep`]): two sectors.
+pub const KEEP: u32 = 0x0F_C000;
+const KEEP_END: u32 = KEEP + 2 * SECTOR;
+
+/// The flash the store writes, and nothing else is: its sectors, the logs, the satellites, APRS's and the waypoints. (The radio's driver checks it too.)
 pub const fn owned(a: u32, len: u32) -> bool {
     let end = a.saturating_add(len);
-    a >= META && end <= MS_END || a >= EV && end <= LOG_END
+    a >= META && end <= SATS_END || a >= EV && end <= LOG_END || a >= PLACES && end <= MORE_END || a >= DC && end <= DC_END || a >= KEEP && end <= KEEP_END || a >= WPS && end <= WPS_END
+}
+
+/// A record of the decoders' log: [8] what it is, and a page's text at [DC_TEXT] (ACARS's: acars.rs).
+pub const PAGE_KIND: u8 = 1;
+const DC_TEXT: usize = 12;
+/// DEC-4.5: a page's most characters.
+pub const PAGE_MAX: usize = ferrite_core::decoders::PAGE_TEXT;
+/// As much of it as goes over the link in one record (LINK-42).
+pub const PART: usize = 192;
+const _: () = assert!(DC_TEXT + PAGE_MAX <= DC_REC - 4);
+
+/// How many numbers record `b` of log `k` takes: a page of two parts two, the later one has its own over the link.
+fn numbers(k: usize, b: &[u8]) -> u32 {
+    1 + (k == EVENTS && le32(b, EV_PAGE) & PARTS != 0) as u32
+}
+
+/// An event as it is on the flash. A page's (DEC-4) has its capcode, function and speed with it, and is unread until it is
+/// opened; a text longer than an event's is in the decoders' log, its start here.
+#[derive(Clone, Copy)]
+pub struct Logged {
+    pub e: Event,
+    /// Which record it is, and its state byte.
+    pub i: u32,
+    b0: u8,
+    /// The capcode (21 bits), the function (2), the speed (2: [`BAUDS`]), [`PARTS`], [`LONG`].
+    page: u32,
+    /// The number of its text in the decoders' log, the low half.
+    text_at: u16,
+}
+
+/// POCSAG's speeds, in Ferrite's order.
+pub use ferrite_core::pagerrx::BAUDS;
+const LONG: u32 = 1 << 31;
+/// Over [`PART`] characters.
+const PARTS: u32 = 1 << 30;
+/// The state byte's bit that goes when a page is opened.
+const UNREAD: u8 = 2;
+/// Where they are in an event's record.
+const EV_AT: usize = 10;
+const EV_PAGE: usize = 56;
+
+impl core::ops::Deref for Logged {
+    type Target = Event;
+    fn deref(&self) -> &Event {
+        &self.e
+    }
+}
+
+impl Logged {
+    pub fn capcode(&self) -> u32 {
+        self.page & 0x1F_FFFF
+    }
+    pub fn function(&self) -> u8 {
+        (self.page >> 21) as u8 & 3
+    }
+    pub fn baud(&self) -> u16 {
+        BAUDS[((self.page >> 23) as usize & 3) % BAUDS.len()]
+    }
+    /// Its text is longer than `text`.
+    pub fn long(&self) -> bool {
+        self.page & LONG != 0
+    }
+    /// It is two records over the link.
+    pub fn parts(&self) -> bool {
+        self.page & PARTS != 0
+    }
+    pub fn unread(&self) -> bool {
+        self.src == ferrite_app::data::Src::Pocsag as u8 && self.b0 & UNREAD != 0
+    }
 }
 
 /// An event's record: the source, the slot, the frequency, the time of day, the time since that start, the text.
@@ -377,9 +476,10 @@ fn ev_rec(e: &Event) -> [u8; EV_REC] {
     b
 }
 
-fn ev_of(b: &[u8; EV_REC]) -> Event {
+fn ev_of(i: u32, b: &[u8; EV_REC]) -> Logged {
     let n = (b[1] as usize).min(crate::events::TEXT);
-    Event { seq: le32(b, 4), src: b[8], slot: b[9], freq: le32(b, 12), utc: le32(b, 16), at: le32(b, 20), text: Buf::from(&b[EV_TEXT..EV_TEXT + n]) }
+    let e = Event { seq: le32(b, 4), src: b[8], slot: b[9], freq: le32(b, 12), utc: le32(b, 16), at: le32(b, 20), text: Buf::from(&b[EV_TEXT..EV_TEXT + n]) };
+    Logged { e, i, b0: b[0], page: le32(b, EV_PAGE), text_at: u16::from_le_bytes([b[EV_AT], b[EV_AT + 1]]) }
 }
 
 pub(crate) fn le32(b: &[u8], i: usize) -> u32 {
@@ -417,7 +517,7 @@ impl Flash for Guard<'_> {
     }
 }
 
-fn blank(b: &[u8]) -> bool {
+pub(crate) fn blank(b: &[u8]) -> bool {
     b.iter().all(|&x| x == 0xFF)
 }
 
@@ -444,11 +544,11 @@ fn head_is(f: &dyn Flash, a: u32, want: &[u8]) -> bool {
     })
 }
 
-/// The whole store reads blank, twice.
+/// The whole store reads blank, twice (but for `format`'s mark, perhaps half written).
 fn all_blank(f: &dyn Flash) -> bool {
     let mut b = [0u8; SLOT];
     (0..2).all(|_| {
-        (META..STORE_END).step_by(SLOT).all(|a| {
+        (META..STORE_END).step_by(SLOT).filter(|&a| a != SCRATCH).all(|a| {
             f.read(a, &mut b);
             blank(&b)
         })
@@ -456,20 +556,20 @@ fn all_blank(f: &dyn Flash) -> bool {
 }
 
 /// A record into its empty slot: the state byte last, so one cut short isn't taken for a record.
-fn place(f: &mut Guard, a: u32, want: &[u8]) -> Done {
+pub(crate) fn place(f: &mut Guard, a: u32, want: &[u8]) -> Done {
     f.program(a + 1, &want[1..])?;
     f.program(a, &want[..1])
 }
 
 /// Sector `target` rewritten through the scratch sector (see the top). `edit` gets each slot (1-63) as it is
 /// (a deleted one already empty) and leaves it as it should be; slot 0 becomes `head`.
-fn rewrite(f: &mut Guard, target: u32, head: &[u8; 8], edit: &mut dyn FnMut(usize, &mut [u8; SLOT])) -> Done {
+pub(crate) fn rewrite(f: &mut Guard, target: u32, head: &[u8; 8], edit: &mut dyn FnMut(usize, &mut [u8; SLOT])) -> Done {
     f.erase(SCRATCH)?;
     let mut sum = 0x811C_9DC5u32;
     for i in 1..SLOTS {
         let mut b = sure(&*f.0, target + (i * SLOT) as u32)?;
-        // the settings' later slots have no state byte
-        let run = target == META && (M_SET + 1..M_ZONES).contains(&i);
+        // the settings' later slots have no state byte, nor have the sectors before the store's (more.rs)
+        let run = target < META || target == META && (M_SET + 1..M_ZONES).contains(&i);
         if b[0] != USED && !run {
             b = [EMPTY; SLOT];
         }
@@ -518,14 +618,16 @@ fn settle(f: &mut Guard) -> Result<bool, &'static str> {
         return Ok(false);
     }
     let target = u32::from_le_bytes([m[4], m[5], m[6], m[7]]);
-    if target % SECTOR != 0 || !(target == META || (CHANS..STORE_END).contains(&target)) {
-        return Ok(false);
-    }
-    let mut head = [0u8; 8];
-    head.copy_from_slice(&m[8..16]);
-    if head != if target == META { MAGIC_META } else { MAGIC_CH } {
+    let head = match target {
+        _ if target % SECTOR != 0 => None,
+        META => Some(MAGIC_META),
+        CHANS..STORE_END => Some(MAGIC_CH),
+        WPS => Some(crate::wps::HEAD),
+        _ => more::head_of(target),
+    };
+    let Some(head) = head.filter(|h| m[8..16] == *h) else {
         return Ok(false); // the marker itself cut short: the sector hasn't been touched yet
-    }
+    };
     let want = u32::from_le_bytes([m[SUM_AT], m[SUM_AT + 1], m[SUM_AT + 2], m[SUM_AT + 3]]);
     let mut sum = 0x811C_9DC5u32;
     for i in 1..SLOTS {
@@ -557,33 +659,72 @@ fn meta_addr(i: usize) -> u32 {
 }
 
 /// FNV-1a, for the lists' versions at a start.
-fn fnv(h: u32, b: &[u8]) -> u32 {
+pub(crate) fn fnv(h: u32, b: &[u8]) -> u32 {
     b.iter().fold(h, |h, &c| (h ^ c as u32).wrapping_mul(0x0100_0193))
 }
 
+/// `DEMO`'s channels as the image has them: the frequency, the name, the tone, the offset in 100 kHz and the mode.
+#[derive(Clone, Copy)]
+struct Demo([u8; 4], Label, [u8; 2], i8, u8);
+
+const fn demo_len() -> usize {
+    let (mut n, mut z) = (0, 0);
+    while z < DEMO.len() {
+        n += DEMO[z].chans.len();
+        z += 1;
+    }
+    n
+}
+
+/// Its zones: the name, and how many of the channels that follow are its.
+static DEMO_ZONES: [(Label, u8); DEMO.len()] = {
+    let (mut o, mut z) = ([(word(""), 0); DEMO.len()], 0);
+    while z < DEMO.len() {
+        o[z] = (word(DEMO[z].name), DEMO[z].chans.len() as u8);
+        z += 1;
+    }
+    o
+};
+static DEMO_CHANS: [Demo; demo_len()] = {
+    let (mut o, mut n, mut z) = ([Demo([0; 4], word(""), [0; 2], 0, 0); demo_len()], 0, 0);
+    while z < DEMO.len() {
+        let mut k = 0;
+        while k < DEMO[z].chans.len() {
+            let c = &DEMO[z].chans[k];
+            let off = c.offset / 10_000;
+            assert!(off * 10_000 == c.offset && off as i8 as i32 == off && c.name.len() <= 16);
+            o[n] = Demo(c.f.to_le_bytes(), word(c.name), c.tone.to_le_bytes(), off as i8, c.mode);
+            n += 1;
+            k += 1;
+        }
+        z += 1;
+    }
+    o
+};
+
 /// The store made new, with the demo channels and zones, on blank flash (or over a format cut short).
 fn format(g: &mut Guard) -> Done {
-    g.erase(META)?;
-    g.erase(SCRATCH)?;
+    // its mark first, and never erased here: without it a cut would leave the channels a reset is to take away
     g.program(SCRATCH, &MAGIC_FMT)?;
+    g.erase(META)?;
     for k in 0..CH_SECTORS {
         g.erase(CHANS + k * SECTOR)?;
     }
-    let mut num = 0u16;
-    for (z, zone) in DEMO.iter().enumerate() {
-        if let Some(b) = slot_of(&|s| zone_save(zone.name.as_bytes(), &ZONE_CFG, s)) {
+    let (mut num, mut chans) = (0u16, DEMO_CHANS.iter());
+    for (z, &(zone, n)) in DEMO_ZONES.iter().enumerate() {
+        if let Some(b) = slot_of(&|s| zone_save(zone.get().as_bytes(), &ZONE_CFG, s)) {
             g.program(meta_addr(M_ZONES + z), &b)?;
         }
-        for d in zone.chans {
+        for &Demo(f, label, tone, offset, mode) in chans.by_ref().take(n as usize) {
             let mut cfg = DEFAULT_CFG;
-            cfg.mode = d.mode;
-            cfg.narrow = d.mode == 1 || d.mode == 7;
-            cfg.tx_tone = d.tone;
-            cfg.offset = d.offset;
+            cfg.mode = mode;
+            cfg.narrow = mode == 1 || mode == 7;
+            cfg.tx_tone = u16::from_le_bytes(tone);
+            cfg.offset = offset as i32 * 10_000;
             let mut name = [0u8; 16];
-            name[..d.name.len().min(16)].copy_from_slice(&d.name.as_bytes()[..d.name.len().min(16)]);
+            name.iter_mut().zip(label.get().bytes()).for_each(|(a, b)| *a = b);
             // examples, and somebody's real frequencies: receive only until the owner says otherwise (the channel's editor)
-            let c = Channel { num, zone: z as u16, rx: d.f, name, cfg, flags: FLAG_RX_ONLY, tones: 0 };
+            let c = Channel { num, zone: z as u16, rx: u32::from_le_bytes(f), name, cfg, flags: FLAG_RX_ONLY, tones: 0 };
             if let Some(b) = slot_of(&|s| channel_save(&c, s)) {
                 g.program(ch_addr(num), &b)?;
             }
@@ -657,14 +798,20 @@ pub struct Store {
     /// Each channel's zone by number, LOOSE, or NONE.
     pub(crate) zone: [u8; CH_CAP as usize],
     log: Log,
-    logs: [EvLog; 2],
+    logs: [EvLog; RINGS.len()],
     n: u16,
     nz: u16,
     per_zone: [u16; ZONE_CAP],
     /// LINK-71: the channels', zones' and range presets' versions: from the contents at a start, then +1 a change.
     ver: [u32; 3],
+    more: more::More,
     /// Nothing is written: what is there isn't this store, or the flash failed at the start.
     locked: bool,
+    /// Some channel is hidden from the lists (or was, since the start).
+    pub(crate) hides: bool,
+    pub(crate) sats: crate::satstore::Area,
+    /// There is a GPS receiver: the link gives the waypoints out.
+    pub(crate) wps: bool,
 }
 
 impl Default for Store {
@@ -676,7 +823,7 @@ impl Default for Store {
 impl Store {
     /// No flash yet: empty until [`Store::mount`].
     pub const fn new() -> Store {
-        Store { f: None, zone: [NONE; CH_CAP as usize], log: Log { newest: None, next: 0, seq: 0, ours: false }, logs: [EV_NONE; 2], n: 0, nz: 0, per_zone: [0; ZONE_CAP], ver: [0; 3], locked: false }
+        Store { f: None, zone: [NONE; CH_CAP as usize], log: Log { newest: None, next: 0, seq: 0, ours: false }, logs: [EV_NONE; RINGS.len()], n: 0, nz: 0, per_zone: [0; ZONE_CAP], ver: [0; 3], more: more::More::NONE, locked: false, hides: false, sats: crate::satstore::Area::new(), wps: false }
     }
 
     /// The flash attached: a rewrite cut short finished, layout 1 found (or made, with the demo channels and zones,
@@ -717,7 +864,7 @@ impl Store {
             self.index();
         }
         self.log = self.log_find();
-        for k in [EVENTS, MESSAGES] {
+        for k in 0..RINGS.len() {
             self.logs[k] = self.ring_find(k);
         }
         how
@@ -729,7 +876,7 @@ impl Store {
     }
 
     /// The flash to change: writable, and no rewrite left unfinished.
-    fn open(&mut self) -> Result<Guard<'_>, &'static str> {
+    pub(crate) fn open(&mut self) -> Result<Guard<'_>, &'static str> {
         if !self.writable() {
             return Err(READ_ONLY);
         }
@@ -749,13 +896,28 @@ impl Store {
         }
     }
 
+    /// APRS's sectors ([`crate::keep`]): one erased, or written.
+    pub(crate) fn keep_erase(&mut self, a: u32) -> Done {
+        assert!(a >= KEEP);
+        self.open()?.erase(a)
+    }
+
+    pub(crate) fn keep_program(&mut self, a: u32, d: &[u8]) -> Done {
+        assert!(a >= KEEP);
+        self.open()?.program(a, d)
+    }
+
     /// The name fonts' area ([`crate::fonts`]) written: the sector at `a` erased, or `d` programmed there. The one
     /// write that isn't the store's; anywhere else is refused, here and in the radio's driver.
     pub(crate) fn fonts_write(&mut self, a: u32, d: Option<&[u8]>) -> Done {
         let n = d.map_or(SECTOR, |d| d.len() as u32);
-        match self.f.as_deref_mut().filter(|f| f.writable() && crate::fonts::ours(a, n)) {
+        match self.f.as_deref_mut().filter(|f| f.writable() && (crate::fonts::ours(a, n) || crate::overlay::ours(a, n))) {
             Some(f) => {
-                crate::fonts::changing();
+                if crate::fonts::ours(a, n) {
+                    crate::fonts::changing();
+                } else {
+                    crate::overlay::changing();
+                }
                 match d {
                     Some(d) => f.program(a, d),
                     None => f.erase(a),
@@ -788,7 +950,7 @@ impl Store {
             self.nz = z as u16 + 1;
             hz = fnv(hz, &b);
         }
-        let mut hc = 0x811C_9DC5u32;
+        let (mut hc, mut hides) = (0x811C_9DC5u32, false);
         for num in 0..CH_CAP {
             f.read(ch_addr(num), &mut b);
             if b[0] != USED {
@@ -801,7 +963,9 @@ impl Store {
                 *k += 1;
             }
             hc = fnv(hc, &b);
+            hides |= channel_load(num, &b[2..]).is_some_and(|c| c.flags & FLAG_HIDDEN != 0);
         }
+        self.hides = hides;
         self.ver = [hc | 1, hz | 1, 0];
     }
 
@@ -867,6 +1031,9 @@ impl Store {
             return Err("number: the RT-880 holds channels 1 to 1000");
         }
         let Some(want) = slot_of(&|s| channel_save(&c, s)) else { return Err("record too long") };
+        if !self.has(c.num) {
+            self.forget_position(c.num)?; // one that a power cut left of a deleted channel
+        }
         let mut g = self.open()?;
         let a = ch_addr(c.num);
         let cur = sure(&*g.0, a)?;
@@ -893,6 +1060,7 @@ impl Store {
             *k += 1;
         }
         self.ver[0] = self.ver[0].wrapping_add(1);
+        self.hides |= c.flags & FLAG_HIDDEN != 0;
         Ok(())
     }
 
@@ -912,7 +1080,7 @@ impl Store {
         self.n -= 1;
         self.uncount(z);
         self.ver[0] = self.ver[0].wrapping_add(1);
-        Ok(())
+        self.forget_position(num)
     }
 
     // ---- Zones ----
@@ -987,6 +1155,47 @@ impl Store {
         }
         let Some(want) = slot_of(&|s| crate::dtmf::save(digits, name, s)) else { return Err("record too long") };
         self.put_meta(k, &want).map(|_| ())
+    }
+
+    // ---- The pager names ----
+
+    /// Pager name `i` (DEC-24): the bytes Console wrote, or None.
+    #[inline(never)]
+    pub fn pager_name(&self, i: u8) -> Option<PagerName> {
+        let mut b = [0u8; SLOT];
+        self.f.as_deref()?.read(meta_addr(M_PAGER + i as usize / 4), &mut b);
+        let r = b.get(2 + PAGER_REC * (i as usize % 4)..)?.first_chunk::<PAGER_REC>()?;
+        let (capcode, name) = (u32::from_le_bytes([r[0], r[1], r[2], 0]), trim(&r[3..]));
+        let ok = i < NAMES && b[0] == USED && (1..=CAPCODE_MAX).contains(&capcode) && !name.is_empty() && name.iter().all(|c| (0x20..0x7F).contains(c));
+        ok.then(|| PagerName { capcode, name: Buf::from(name) })
+    }
+
+    /// DEC-24.1: the name given to `capcode`; empty: none.
+    #[inline(never)]
+    pub fn pager_name_of(&self, capcode: u32) -> Buf<NAME_MAX> {
+        (0..NAMES).filter_map(|i| self.pager_name(i)).find(|n| n.capcode == capcode).map_or(Buf::new(), |n| n.name)
+    }
+
+    /// Pager name `i` stored or cleared, the other three of its slot as they are: in place on a blank one, else the sector
+    /// through the scratch one.
+    pub fn put_pager_name(&mut self, i: u8, n: Option<PagerName>) -> Done {
+        if i >= NAMES || self.pager_name(i) == n {
+            return Ok(());
+        }
+        let (k, at) = (M_PAGER + i as usize / 4, 2 + PAGER_REC * (i as usize % 4));
+        let mut b = sure(self.f.as_deref().ok_or(READ_ONLY)?, meta_addr(k))?;
+        if b[0] != USED {
+            b = [EMPTY; SLOT];
+            (b[0], b[1]) = (USED, 4 * PAGER_REC as u8);
+        }
+        let r = &mut b[at..at + PAGER_REC];
+        r.fill(EMPTY);
+        if let Some(n) = n {
+            r[..3].copy_from_slice(&n.capcode.to_le_bytes()[..3]);
+            r[3..].fill(0);
+            r[3..3 + n.name.len()].copy_from_slice(n.name.as_bytes());
+        }
+        self.put_meta(k, &b).map(|_| ())
     }
 
     /// Zone `z` stored (one past the last adds one).
@@ -1075,6 +1284,9 @@ impl Store {
             vals[..n].copy_from_slice(&v[2..2 + n]);
         }
         let seen = v[SLOT - 1].wrapping_add(1);
+        if seen < 5 {
+            crate::model::unused(s);
+        }
         if seen < 4 {
             (s.pon, s.boot_card) = (1, false);
         }
@@ -1191,18 +1403,19 @@ impl Store {
         let (mut l, r) = (EV_NONE, &RINGS[k]);
         let Some(f) = self.f.as_deref() else { return l };
         let (mut clean, mut mine) = (true, false);
-        let mut b = [0u8; MS_REC];
+        let mut b = [0u8; DC_REC];
         for i in 0..r.n {
             let good = r.read(f, i, &mut b);
-            clean &= blank(&b[..r.rec]);
+            // (the first one's start aside: the first record ever, cut short before its mark was whole, is ours too)
+            clean &= blank(&b[if i == 0 { 8 } else { 0 }..r.rec]);
             mine |= b[2..4] == r.magic;
             if !good {
                 continue;
             }
-            l.held += 1;
+            l.held += (b[0] != GONE) as u16;
             let seq = le32(&b, 4);
             if l.newest.is_none() || seq.wrapping_sub(l.seq) as i32 >= 0 {
-                (l.newest, l.seq) = (Some(i), seq.wrapping_add(1));
+                (l.newest, l.seq) = (Some(i), seq.wrapping_add(numbers(k, &b)));
             }
         }
         l.ours = clean || mine;
@@ -1238,10 +1451,10 @@ impl Store {
         for _ in 0..3 {
             if r.first(l.next) {
                 // the oldest sector makes room
-                let mut v = [0u8; MS_REC];
+                let mut v = [0u8; DC_REC];
                 let (mut used, mut gone) = (false, 0);
                 for i in l.next..l.next + SECTOR / r.rec as u32 {
-                    gone += r.read(&*g.0, i, &mut v) as u16;
+                    gone += (r.read(&*g.0, i, &mut v) && v[0] != GONE) as u16;
                     used |= !blank(&v[..r.rec]);
                 }
                 if used {
@@ -1253,7 +1466,7 @@ impl Store {
             let done = place(&mut g, r.at(at), b);
             l.next = (at + 1) % r.n;
             if done.is_ok() {
-                (l.newest, l.seq, l.held) = (Some(at), l.seq.wrapping_add(1), l.held + 1);
+                (l.newest, l.seq, l.held) = (Some(at), l.seq.wrapping_add(numbers(k, b)), l.held + 1);
                 return Ok(());
             }
             if r.first(l.next) {
@@ -1296,12 +1509,51 @@ impl Store {
         self.log_add(EVENTS, &mut ev_rec(e))
     }
 
+    /// A page into the log (DEC-4): the event, whose text is this one's start, unread; the whole text, when it is longer, into
+    /// the decoders' log first.
+    pub fn log_page(&mut self, e: &Event, capcode: u32, function: u8, baud: u8, text: &[u8]) -> Done {
+        let mut r = ev_rec(e);
+        let mut page = capcode & 0x1F_FFFF | (function as u32 & 3) << 21 | (baud as u32 & 3) << 23;
+        if text.len() > e.text.len() {
+            let mut b = [0u8; DC_REC];
+            let n = text.len().min(PAGE_MAX);
+            b[1] = n as u8;
+            b[8] = PAGE_KIND;
+            b[DC_TEXT..DC_TEXT + n].copy_from_slice(&text[..n]);
+            let at = self.logs[DECODED].seq;
+            if self.log_add(DECODED, &mut b).is_ok() {
+                page |= if n > PART { LONG | PARTS } else { LONG };
+                r[EV_AT..EV_AT + 2].copy_from_slice(&(at as u16).to_le_bytes());
+            }
+        }
+        r[EV_PAGE..EV_PAGE + 4].copy_from_slice(&page.to_le_bytes());
+        self.log_add(EVENTS, &mut r)
+    }
+
+    /// A long page's whole text, or its start when the decoders' log hasn't it any more.
+    pub fn page_text(&self, e: &Logged, out: &mut Buf<PAGE_MAX>) {
+        out.set(e.text.as_bytes());
+        let (mut back, mut b) = (0, [0u8; DC_REC]);
+        while e.long() && self.log_next(DECODED, &mut back, &mut b).is_some() {
+            if le32(&b, 4) as u16 == e.text_at && b[8] == PAGE_KIND {
+                return out.set(&b[DC_TEXT..DC_TEXT + (b[1] as usize).min(PAGE_MAX)]);
+            }
+        }
+    }
+
+    /// A page opened.
+    pub fn page_read(&mut self, e: &Logged) {
+        if e.unread() {
+            let _ = self.log_mark(EVENTS, e.i, e.b0 & !UNREAD);
+        }
+    }
+
     /// The events held, newest first.
-    pub fn events(&self) -> impl Iterator<Item = Event> + '_ {
+    pub fn events(&self) -> impl Iterator<Item = Logged> + '_ {
         let mut back = 0;
         core::iter::from_fn(move || {
             let mut b = [0u8; EV_REC];
-            self.log_next(EVENTS, &mut back, &mut b).map(|_| ev_of(&b))
+            self.log_next(EVENTS, &mut back, &mut b).map(|i| ev_of(i, &b))
         })
     }
 
@@ -1310,15 +1562,52 @@ impl Store {
         (self.logs[EVENTS].seq, self.logs[EVENTS].held)
     }
 
-    /// The event log emptied; the numbers go on until the next start.
+    /// The event log emptied; the numbers go on. One of its two sectors has our mark at any moment, or a cut would leave what
+    /// can't be told from somebody else's: the newest record's, until a deleted record with its number is in the other.
     pub fn clear_events(&mut self) -> Done {
-        if !self.writable() || !self.logs[EVENTS].ours {
+        let (r, l) = (&RINGS[EVENTS], self.logs[EVENTS]);
+        if !self.writable() || !l.ours {
             return Err(READ_ONLY);
         }
+        let Some(i) = l.newest else { return Ok(()) };
         let mut g = Guard(self.f.as_deref_mut().ok_or("no flash")?);
-        g.erase(EV)?;
-        g.erase(EV + SECTOR)?;
-        self.logs[EVENTS] = EvLog { newest: None, next: 0, held: 0, ..self.logs[EVENTS] };
+        let mut empty = || {
+            let old = i - i % (r.n / 2);
+            let other = r.n / 2 - old;
+            let mut b = [0u8; EV_REC];
+            b[2..4].copy_from_slice(&r.magic);
+            b[4..8].copy_from_slice(&l.seq.wrapping_sub(1).to_le_bytes());
+            let sum = r.sum(&b);
+            b[EV_REC - 4..].copy_from_slice(&sum);
+            g.erase(r.at(other))?;
+            // (in its last place: the next goes into the other sector, and that one has room for all again when its turn comes)
+            place(&mut g, r.at(other + r.n / 2 - 1), &b)?;
+            g.erase(r.at(old))
+        };
+        let done = empty();
+        self.logs[EVENTS] = EvLog { start: l.start, ..self.ring_find(EVENTS) };
+        done
+    }
+
+    /// Everything this firmware keeps for the user gone (0 9 7 2, BOOT-14): the channels' positions, the range presets, HF
+    /// mode's memory, the messages, the satellites, the event log, the slots, what APRS keeps, what the decoders heard, the waypoints,
+    /// then the settings, zones and channels. The next start makes the store new, also after a cut from
+    /// the mark on; before it, all that counts is still there. Nothing is stored any more until then. Only the store's own sectors.
+    #[inline(never)]
+    pub fn wipe(&mut self) -> Done {
+        let mut g = self.open()?;
+        // (their one sector only when it is ours, and by the scratch: cut short, it could be told from somebody else's no more)
+        if head_is(&*g.0, WPS, &crate::wps::HEAD) {
+            rewrite(&mut g, WPS, &crate::wps::HEAD, &mut |_, b| *b = [EMPTY; SLOT])?;
+        }
+        for a in (PLACES..MORE_END).chain(MS..LOG_END).chain(KEEP..DC_END).step_by(SECTOR as usize).filter(|&a| owned(a, SECTOR)) {
+            g.erase(a)?;
+        }
+        g.erase(SCRATCH)?;
+        g.program(SCRATCH, &MAGIC_FMT)?;
+        g.program(META, &[0; 8])?; // its header first: an erase cut short can leave that and not the rest
+        g.erase(META)?;
+        self.locked = true;
         Ok(())
     }
 

@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
 """The slot image: what the stock bootloader writes at 0x08002800, always the whole 246 KB (251,904 bytes); and after it,
-in the same file, the fonts of the channel names and the large digits, which that firmware keeps on the SPI flash.
+in the same file, what that firmware keeps on the SPI flash: the fonts of the channel names and the large digits, and its
+pages, the screens that run from RAM.
 
-  python tools/rt880_slot.py target/radio/rt880-radio.bin dist/NAME-slot.bin target/radio/names.bin
+  python tools/rt880_slot.py target/radio/rt880-radio.bin dist/NAME-slot.bin target/radio/names.bin target/radio/pages.bin
 
 Makes one from the radio build's raw binary (tools/build.py runs this): checked (stack top 0x2000B000, reset vector a
 Thumb address inside the image), padded with 0xFF, and closed with a 32-byte trailer in the slot's last bytes:
@@ -20,6 +21,14 @@ then the pixels. The image says which build it wants: "RT880FNT" and 16 bytes of
 without that has its fonts built in (v0.65 and before). The bootloader is sent the first 251,904 bytes; the firmware
 takes the fonts itself once it runs. A file may have no fonts: the firmware works, its names and frequencies in a plain
 font. v0.67 to v0.69's part has the names alone; they come first in this one too, so those take it.
+
+The pages (v0.89: app/src/overlay.rs, tools/pages.py) come after the fonts: "RT880PGS", their length and their CRC-32 (u32),
+then what goes to the SPI flash. That starts with an entry of 16 bytes for each: the image's CRC-32 as in its trailer, the
+page's own, where it goes, its length. The firmware takes them itself too; without them those screens can't be opened.
+
+Those that don't fit in the table's place (136 KB) follow for a further one, and then for the last: "RT880PG2", the image's CRC-32, where they go,
+their length and their CRC-32 (u32 each), then they. All of that is written there, so the head says whose the place is. A tool
+that doesn't know them says that the file's pages are cut short, before anything is changed.
 """
 import hashlib
 import re
@@ -37,11 +46,82 @@ PART = b"FNMF\x01\0"
 PART_HEAD = 32
 PART_ROOM = 0x8000
 PLAIN = "names and frequencies will be in a plain font"
+PAGES = b"RT880PGS"
+MORE = b"RT880PG2"
+MORE_HEAD = 24
+# where the pages go, and how much is kept for them (app/src/overlay.rs; tools/pages.py checks that they are the same): the
+# table's place, then the further ones. The last is where v0.89 had its own, table and all
+PLACES = ((0x3DD000, 0x22000), (0x343000, 0xF000), (0x0C6000, 0xC000))
+V089 = PLACES[2]
 
 
 def split(data):
     """(the slot's bytes, the fonts' part or nothing)."""
-    return data[:SLOT], data[SLOT:]
+    f = data[SLOT:]
+    i = f.find(PAGES)
+    return data[:SLOT], f if i < 0 else f[:i]
+
+
+def framed(parts):
+    """The pages' parts as a file has them: the table's place, then the further ones' (more_part)."""
+    return PAGES + struct.pack("<II", len(parts[0]), zlib.crc32(parts[0])) + b"".join(parts)
+
+
+def more_part(build, at, body):
+    """A further place's part: its head, and the pages in it. `build`: the image's CRC-32."""
+    return MORE + struct.pack("<4I", build, at, len(body), zlib.crc32(body)) + body
+
+
+def pages_of(data):
+    """The pages' parts of a file: the table's, its frame off, then the further places', their heads on (more_at); none without
+    them. What follows and isn't one, or is cut short, comes last as it is."""
+    i = data.find(PAGES, SLOT)
+    if i < 0:
+        return []
+    n, = struct.unpack_from("<I", data.ljust(i + 16, b"\0"), i + 8)
+    parts, rest = [data[i + 16:i + 16 + n]], data[i + 16 + n:]
+    while rest:
+        n = MORE_HEAD + struct.unpack_from("<I", rest, 16)[0] if rest[:8] == MORE and len(rest) >= MORE_HEAD else len(rest)
+        parts, rest = parts + [rest[:n]], rest[n:]
+    return parts
+
+
+def more_at(part):
+    """Where a further place's part goes."""
+    return struct.unpack_from("<I", part, 12)[0]
+
+
+def pages_problem(data):
+    """Why a file's pages can't go with its image, or None (also without any)."""
+    i = data.find(PAGES, SLOT)
+    if i < 0:
+        return None
+    n, crc = struct.unpack_from("<II", data.ljust(i + 16, b"\0"), i + 8)
+    (first, *more), build = pages_of(data), data[SLOT - 16:SLOT - 12]
+    # (v0.89's file: its table leads there, and it knew no further places)
+    at, room = V089 if not more and len(first) >= 16 and V089[0] <= struct.unpack_from("<I", first, 8)[0] < sum(V089) else PLACES[0]
+    if len(first) != n or not 16 <= n <= room:
+        return f"its pages are {len(first)} bytes, not {n}: cut short"
+    for p in more:
+        if p[:8] != MORE or len(p) < MORE_HEAD or len(p) != MORE_HEAD + struct.unpack_from("<I", p, 16)[0]:
+            return "its pages are cut short, or something else follows them"
+    # each place once, in their order: the last is written last
+    to = [more_at(p) for p in more]
+    if to != [a for a, _ in PLACES[1:] if a in to] or any(len(p) > dict(PLACES)[more_at(p)] for p in more):
+        return "some of its pages go to a place this tool doesn't know: it needs the tools of its own version"
+    if zlib.crc32(first) != crc or any(zlib.crc32(p[MORE_HEAD:]) != struct.unpack_from("<I", p, 20)[0] for p in more):
+        return "its pages are damaged"
+    if any(b != build for b in [first[:4], *(p[8:12] for p in more)]):
+        return "its pages are for another build"
+    # every page the table names is in the file, whole; the table ends where the first of them begins
+    k, end, parts = 0, len(first), {at: first, **{more_at(p): p for p in more}}
+    while k + 16 <= end:
+        st, crc, a, n = struct.unpack_from("<4I", first, k)
+        page = next((p[a - s:a - s + n] for s, p in parts.items() if s <= a and a + n <= s + len(p)), b"")
+        if struct.pack("<I", st) != build or not page or zlib.crc32(page) != crc:
+            return "its pages and their table don't belong together"
+        k, end = k + 16, min(end, a - at) if at <= a < at + room else end
+    return None
 
 
 def wants(img):
@@ -76,10 +156,13 @@ def trailer(body, raw_len, version):
 def check(data):
     """(problems, what it is): no problems, and it can be sent."""
     bad, kind = check_slot(data[:SLOT])
-    part, build = data[SLOT:], wants(data)
+    part, build = split(data)[1], wants(data)
+    bad += [p for p in [pages_problem(data)] if p]
     if part:
         bad += [p for p in [part_problem(part, build)] if p]
         kind += ", with its fonts"
+        if PAGES in data[SLOT:]:
+            kind += " and pages"
     elif build is not None:
         kind += f", WITHOUT its fonts: {PLAIN} unless the radio has them already"
     return bad, kind
@@ -117,10 +200,11 @@ def check_slot(img):
 
 
 def main():
-    if len(sys.argv) not in (3, 4):
+    if len(sys.argv) not in (3, 4, 5):
         sys.exit(__doc__)
     raw = open(sys.argv[1], "rb").read()
-    part = open(sys.argv[3], "rb").read() if len(sys.argv) == 4 else b""
+    part = open(sys.argv[3], "rb").read() if len(sys.argv) > 3 else b""
+    pages = open(sys.argv[4], "rb").read() if len(sys.argv) > 4 else b""
     sp, reset = struct.unpack_from("<II", raw, 0)
     print(f"raw image: {len(raw)} bytes of {SLOT} ({len(raw) * 100 // SLOT}%)")
     print(f"initial SP {sp:#010x}, reset {reset:#010x}")
@@ -137,6 +221,9 @@ def main():
     img = body + trailer(body, len(raw), ver) + part
     if part:
         print(f"fonts: {len(part)} bytes, for build {part[8:24].rstrip(bytes(1)).decode()}")
+    img += pages  # (framed by tools/pages.py)
+    for k, p in enumerate(pages_of(img)):
+        print(f"pages: {len(p)} bytes" + (f" more at {more_at(p):#08x}" if k else ""))
     bad, kind = check(img)
     if bad:
         sys.exit("; ".join(bad))

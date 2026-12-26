@@ -16,6 +16,9 @@
 //! own there, as an install does; with `--no-fonts` added to any of these, what is there stays (a fresh flash has none:
 //! the plain fonts), and `--fonts=FILE` puts that file's bytes there (another build's part, one cut short).
 //! `rt880-sim fonts FILE` writes them to a file, the part tools/build.py puts after the slot image.
+mod gps_shots;
+mod system_shots;
+
 use ferrite_ui::fb::FrameBuffer;
 use ferrite_ui::panel::{H, W};
 use rt880_app::link::{Link, Port};
@@ -27,6 +30,8 @@ use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{channel, Receiver};
 use std::sync::{Arc, Mutex};
+
+mod aprs;
 
 /// The RT-880's 4 MB SPI flash: in a file, written through on every erase and program, or in memory. A new one is
 /// all 0xFF but for stand-in calibration sectors at 0x000000 and 0x001000 (a 0x9A marker and a pattern, not real
@@ -328,6 +333,8 @@ struct Sim {
     script: Option<fn(u32, &mut Live)>,
     /// The callsign on its way out in CW, until then.
     cw_till: Option<u32>,
+    /// The crossband repeater's two chips, made up.
+    xb: rt880_app::xbfake::Pair,
 }
 
 impl Sim {
@@ -338,7 +345,7 @@ impl Sim {
         mount_fonts();
         let fake = Fake::new(&app);
         let trace = std::env::var_os("RT880_TRACE").is_some();
-        let mut s = Sim { app, fb: FrameBuffer::new(), fake, ms: 0, link: Link::new(), cable: None, trace, tin: Vec::new(), scope: rt880_app::model::ScopeLive::new(), script: None, cw_till: None };
+        let mut s = Sim { app, fb: FrameBuffer::new(), fake, ms: 0, link: Link::new(), cable: None, trace, tin: Vec::new(), scope: rt880_app::model::ScopeLive::new(), script: None, cw_till: None, xb: rt880_app::xbfake::Pair::new() };
         s.run(50);
         s
     }
@@ -426,6 +433,8 @@ impl Sim {
             if let Some(f) = self.script {
                 f(self.ms, &mut live);
             }
+            self.app.xb_step(self.ms, &mut self.xb);
+            assert_eq!(self.xb.bad, None, "the crossband repeater");
             self.app.tick(self.ms, &live);
             while let Some(c) = self.app.pop_cmd() {
                 if c == Cmd::Tx(false) && !self.app.cw_id().is_empty() {
@@ -612,6 +621,151 @@ fn log_shots(dir: PathBuf) {
     }
 }
 
+/// The decoders (docs/DECODERS.md): Pager mode, CW decode, ACARS with Ferrite's sample traffic. Everything heard is made up.
+fn decoder_shots(dir: PathBuf) {
+    use ferrite_app::acars::sample::FRAMES;
+    use rt880_app::decoders::Kind;
+    std::fs::create_dir_all(&dir).expect("shots dir");
+    for (t, theme) in ["dark", "daylight"].into_iter().enumerate() {
+        let mut sim = Sim::new(spi_memory());
+        sim.app.set_value(rt880_app::Item::Theme, t as u8);
+        let shot = |sim: &mut Sim, name: &str| {
+            sim.run(200);
+            let p = dir.join(format!("dec-{name}-{theme}.png"));
+            save_png(&sim.fb, &p);
+            println!("{}", p.display());
+        };
+        let menu = |sim: &mut Sim, path: &str| {
+            sim.hold(Key::Exit);
+            while sim.app.screen() != rt880_app::Screen::Home {
+                sim.tap(Key::Exit);
+            }
+            sim.run(1500);
+            sim.tap(Key::Menu);
+            sim.digits(path);
+        };
+        fn quiet(_: u32, l: &mut Live) {
+            l.rx = [false; 3];
+        }
+        sim.script = Some(quiet);
+        menu(&mut sim, "04");
+        shot(&mut sim, "01-group");
+        sim.digits("2");
+        shot(&mut sim, "02-pager");
+        sim.app.set_value(rt880_app::Item::Pocsag, 1);
+        sim.run(500);
+        shot(&mut sim, "03-pager-on");
+        sim.digits("4");
+        sim.digits("1234");
+        shot(&mut sim, "04-capcode");
+        menu(&mut sim, "042");
+        let page = |sim: &mut Sim, cap: u32, f: u8, baud: u8, text: &str| {
+            let mut b = cap.to_le_bytes().to_vec();
+            b.extend([f, baud]);
+            b.extend(text.as_bytes());
+            sim.app.decoded(Kind::Pages, &b);
+            sim.run(20);
+        };
+        sim.tap(Key::Exit);
+        menu(&mut sim, "");
+        sim.tap(Key::Exit);
+        sim.run(3000);
+        shot(&mut sim, "05-home-none");
+        page(&mut sim, 1_234_567, 3, 1, "Test page for the bench: call Q0ABC when you read this");
+        shot(&mut sim, "06-home-page");
+        sim.run(130_000);
+        page(&mut sim, 460_292, 0, 0, "0123456789 24 U");
+        sim.run(65_000);
+        let long = "This one is long: 240 characters is as many as are kept of a page. It goes on over several lines, each as wide as the screen, until there is no more room for it and it ends with three dots, as Ferrite's own does, whatever else was in it...";
+        page(&mut sim, 2_000_001, 1, 2, long);
+        sim.run(4000);
+        shot(&mut sim, "07-home-pages");
+        menu(&mut sim, "0421");
+        shot(&mut sim, "08-pages");
+        sim.tap(Key::Menu);
+        shot(&mut sim, "09-page-long");
+        sim.tap(Key::Down);
+        sim.tap(Key::Down);
+        shot(&mut sim, "10-page");
+        // the same with a name, and Named only
+        sim.app.store_mut().put_pager_name(0, ferrite_app::pager::PagerName::check(1_234_567, b"Fire hall 3").ok()).unwrap();
+        menu(&mut sim, "0421");
+        shot(&mut sim, "10b-pages-named");
+        (0..2).for_each(|_| sim.tap(Key::Down));
+        sim.tap(Key::Menu);
+        shot(&mut sim, "10c-page-named");
+        menu(&mut sim, "0426");
+        shot(&mut sim, "10d-named-only");
+        menu(&mut sim, "");
+        sim.tap(Key::Exit);
+        page(&mut sim, 1_234_567, 3, 1, "Gate open");
+        sim.run(4000);
+        shot(&mut sim, "10e-home-named");
+        // CW decode
+        sim.app.set_value(rt880_app::Item::Pocsag, 0);
+        sim.app.set_value(rt880_app::Item::CwRx, 1);
+        menu(&mut sim, "");
+        sim.tap(Key::Exit);
+        fn open(_: u32, l: &mut Live) {
+            (l.rx, l.rssi[0]) = ([true, false, false], -86);
+        }
+        sim.script = Some(open);
+        for c in "DE Q0ABC".bytes() {
+            sim.app.decoded(Kind::Cw, &[c]);
+            sim.run(400);
+        }
+        shot(&mut sim, "11-cw");
+        sim.script = Some(quiet);
+        sim.run(12_000);
+        menu(&mut sim, "041");
+        shot(&mut sim, "12-log");
+        sim.tap(Key::Menu);
+        shot(&mut sim, "13-log-cw");
+        sim.tap(Key::Exit);
+        sim.tap(Key::Side2);
+        shot(&mut sim, "14-log-pager");
+        // ACARS
+        menu(&mut sim, "03");
+        shot(&mut sim, "20-tools");
+        sim.digits("8");
+        shot(&mut sim, "21-acars-none");
+        let mut order: Vec<_> = FRAMES.iter().collect();
+        order.sort_by_key(|f| std::cmp::Reverse(f.0));
+        let t0 = sim.ms;
+        for (ago, f, bad) in order {
+            let at = t0 + (600 - *ago as u32) * 1000;
+            sim.run(at - sim.ms);
+            let mut b = [0u8; 256];
+            let n = ferrite_core::acars::encode(f, &mut b);
+            b[n - 3] ^= if *bad { 0x5A } else { 0 };
+            sim.app.decoded(Kind::Acars, &b[..n - 1]);
+        }
+        sim.run(10_000);
+        shot(&mut sim, "22-acars");
+        sim.tap(Key::Down); // (only wakes the light)
+        sim.tap(Key::Side2);
+        shot(&mut sim, "23-acars-scan");
+        fn signal(_: u32, l: &mut Live) {
+            l.scope.open = true;
+        }
+        sim.script = Some(signal);
+        (0..9).for_each(|_| sim.tap(Key::Down));
+        shot(&mut sim, "23-acars-signal");
+        sim.tap(Key::Menu);
+        shot(&mut sim, "24-acars-message");
+        sim.tap(Key::Down);
+        shot(&mut sim, "25-acars-squitter");
+        (0..3).for_each(|_| sim.tap(Key::Up));
+        shot(&mut sim, "26-acars-blocks");
+        (0..5).for_each(|_| sim.tap(Key::Up));
+        shot(&mut sim, "27-acars-bad");
+        sim.tap(Key::Exit);
+        sim.tap(Key::Star);
+        sim.script = Some(quiet);
+        shot(&mut sim, "28-acars-text");
+    }
+}
+
 /// APRS (MENU 0 5): the messages, one coming in, one written and sent, in Dark and Daylight.
 fn aprs_shots(dir: PathBuf) {
     use ferrite_app::aprs_live::uaprs::ax25::{Address, Frame};
@@ -710,11 +864,262 @@ fn aprs_shots(dir: PathBuf) {
         }
         shot(&mut sim, "12-list-down");
         sim.tap(Key::Menu);
-        shot(&mut sim, "13-ours");
+        shot(&mut sim, "13-opened");
         sim.tap(Key::Exit);
         sim.tap(Key::Hash);
         shot(&mut sim, "14-to");
         heard_shots(&dir, &set, theme);
+        chat_shots(&dir, &set, theme);
+    }
+}
+
+/// The messages with several stations, a conversation and its options, the contacts, the settings' menus, a beacon sent and heard
+/// back.
+fn chat_shots(dir: &Path, set: &ferrite_app::settings::Settings, theme: &str) {
+    let mut sim = Sim::new(spi_memory());
+    sim.app.set_all(&ferrite_app::settings::Settings { fixed: ferrite_app::data::Pos { lat: 501_000_000, lon: -14_000_000 }, fixed_on: true, aprs_fixed: true, ..*set });
+    sim.app.set_value(rt880_app::Item::AprsMode, 1);
+    sim.app.set_value(rt880_app::Item::Theme, (theme == "daylight") as u8);
+    sim.run(1500);
+    let shot = |sim: &mut Sim, name: &str| {
+        sim.run(200);
+        let p = dir.join(format!("chat-{name}-{theme}.png"));
+        save_png(&sim.fb, &p);
+        println!("{}", p.display());
+    };
+    let menu = |sim: &mut Sim, d: &str| {
+        while sim.app.screen() != rt880_app::Screen::Home {
+            sim.tap(Key::Exit);
+        }
+        sim.tap(Key::Menu);
+        sim.digits(d);
+    };
+    let typed = |sim: &mut Sim, l: &[&str]| {
+        for d in l {
+            sim.digits(d);
+            sim.run(1100);
+        }
+        sim.tap(Key::Menu);
+    };
+    let out = |sim: &mut Sim| {
+        let (mut f, mut last) = ([0u8; rt880_app::packet::FRAME_MAX], vec![]);
+        for _ in 0..4 {
+            if let Some(n) = sim.app.packet_due(&mut f) {
+                last = f[..n].to_vec();
+                sim.app.packet_sent(Ok(900));
+            }
+            sim.run(2500);
+        }
+        last
+    };
+    menu(&mut sim, "0528");
+    menu(&mut sim, "052");
+    sim.hold(Key::Menu);
+    sim.digits("3");
+    shot(&mut sim, "01-no-contacts");
+    sim.tap(Key::Hash);
+    typed(&mut sim, &["77", "*", "22", "222", "2222", "*"]);
+    shot(&mut sim, "02-name");
+    sim.tap(Key::Exit);
+    menu(&mut sim, "052");
+    hear(&mut sim, "Q2VAN-9", "APRS", &[], b"!5046.12N/00118.40W>088/036/A=000361On the road");
+    for (from, text, wait) in [
+        ("Q2VAN-9", "Hello, are you about today?{1", 3_600_000),
+        ("Q2HOME", "Kettle is on{1", 1_200_000),
+        ("Q2VAN-9", "We are parked by the lake, the one with the island. Bring the big flask if you have it{2", 300_000),
+    ] {
+        hear(&mut sim, from, "APRS", &[], format!(":Q0TEST-7 :{text}").as_bytes());
+        sim.run(wait);
+    }
+    out(&mut sim);
+    menu(&mut sim, "052");
+    sim.tap(Key::Menu);
+    sim.tap(Key::Menu);
+    typed(&mut sim, &["9999", "33", "7777", "*", "666", "66", "*", "6", "999", "*", "9", "2", "999"]);
+    out(&mut sim);
+    hear(&mut sim, "Q2VAN-9", "APRS", &[], b":Q0TEST-7 :ack1");
+    sim.run(120_000);
+    hear(&mut sim, "Q2VAN-9", "APRS", &[], b":Q0TEST-7 :Good{3");
+    sim.run(60_000);
+    out(&mut sim);
+    shot(&mut sim, "03-conversation");
+    sim.tap(Key::Menu);
+    typed(&mut sim, &["66", "666", "9"]);
+    out(&mut sim);
+    shot(&mut sim, "04-sending");
+    sim.tap(Key::Up);
+    sim.tap(Key::Up);
+    shot(&mut sim, "05-older");
+    sim.hold(Key::Menu);
+    shot(&mut sim, "06-options");
+    sim.tap(Key::Exit);
+    // a contact from the station's page
+    menu(&mut sim, "051");
+    sim.tap(Key::Menu);
+    sim.hold(Key::Menu);
+    shot(&mut sim, "07-station-options");
+    sim.digits("2");
+    typed(&mut sim, &["7777", "2", "6"]);
+    menu(&mut sim, "052");
+    hear(&mut sim, "Q2NEW-5", "APRS", &[], b":Q0TEST-7 :Anyone on 145.500?{1");
+    hear(&mut sim, "Q2NEW-5", "APRS", &[], b":Q0TEST-7 :Listening there now{2");
+    sim.run(6000);
+    shot(&mut sim, "08-list");
+    sim.hold(Key::Menu);
+    shot(&mut sim, "09-list-options");
+    sim.digits("3");
+    shot(&mut sim, "10-contacts");
+    sim.hold(Key::Menu);
+    shot(&mut sim, "11-contact-options");
+    menu(&mut sim, "052");
+    sim.tap(Key::Down);
+    sim.tap(Key::Menu);
+    shot(&mut sim, "12-by-name");
+    // two beacons, the second repeated
+    for k in 0..2 {
+        menu(&mut sim, "051");
+        sim.hold(Key::Menu);
+        sim.digits("4");
+        sim.run(3000);
+        let f = out(&mut sim);
+        if k == 1 {
+            let i = f.iter().position(|&c| c == 0xF0).map_or(0, |i| i + 1);
+            hear(&mut sim, "Q0TEST-7", "APZ880", &["Q2DIG*", "WIDE2-1"], &f[i..]);
+        }
+        sim.run(180_000);
+    }
+    menu(&mut sim, "051");
+    sim.hold(Key::Menu);
+    sim.digits("3");
+    shot(&mut sim, "13-sent");
+    for (d, name) in [("055", "14-my-station"), ("056", "15-beacon"), ("059", "16-advanced"), ("0599", "17-auto-reply"), ("053", "18-mode")] {
+        menu(&mut sim, d);
+        shot(&mut sim, name);
+    }
+    sim.tap(Key::Up);
+    sim.tap(Key::Menu);
+    menu(&mut sim, "");
+    sim.tap(Key::Exit);
+    while sim.app.active() != 2 {
+        sim.tap(Key::Exit);
+    }
+    sim.run(5000);
+    shot(&mut sim, "19-kiss");
+}
+
+/// The satellites (MENU 0 3 6) with Ferrite's four sample ones, from its sample's place, around a high pass: the same as its own
+/// simulator's pictures of them (sim/src/shots_sat.rs there).
+fn sat_shots(dir: PathBuf) {
+    use ferrite_core::link::{build, msg, what, ADD, MAX_WIRE};
+    use ferrite_core::sat::{look::Observer, pass::Plan, wire, List};
+    std::fs::create_dir_all(&dir).expect("shots dir");
+    struct Quiet;
+    impl rt880_app::link::Port for Quiet {
+        fn write(&mut self, _: &[u8]) {}
+    }
+    fn ask(sim: &mut Sim, ty: u8, p: &[u8]) {
+        let mut w = [0u8; MAX_WIRE];
+        let n = build(ty, 1, p, &mut w).unwrap();
+        let mut l = rt880_app::link::Link::new();
+        for &b in [0].iter().chain(&w[..n]) {
+            l.feed(b);
+        }
+        (0..8).for_each(|_| l.poll(&mut sim.app, &mut Quiet));
+    }
+    let list = ferrite_app::sat::sample();
+    let p = ferrite_app::sample::HERE;
+    let here = (p.lat, p.lon, 70i16);
+    let mut plan = Plan::new();
+    plan.restart(ferrite_app::sat::SIM_T0, 1, Some(Observer::new(here.0, here.1, here.2 as i32)));
+    while !plan.step(&List(&list), 1_000) {}
+    let high = *plan.list().iter().find(|p| p.max_el > 40).expect("a high pass in 24 h");
+    for (t, theme) in ["dark", "daylight"].into_iter().enumerate() {
+        let mut sim = Sim::new(spi_memory());
+        let mut set = ferrite_app::settings::Settings::DEFAULT;
+        (set.theme, set.region, set.tz) = (t as u8, 1, 14);
+        (set.fixed_on, set.fixed, set.fixed_alt) = (true, ferrite_app::data::Pos { lat: here.0, lon: here.1 }, here.2);
+        sim.app.set_all(&set);
+        sim.app.set_value(rt880_app::Item::Theme, t as u8);
+        sim.script = Some(|_, l| (l.rx, l.rssi) = ([true, false, false], [-89, -119, -124]));
+        let shot = |sim: &mut Sim, name: &str| {
+            sim.run(200);
+            let p = dir.join(format!("sat-{name}-{theme}.png"));
+            save_png(&sim.fb, &p);
+            println!("{}", p.display());
+        };
+        sim.run(1500);
+        let open = |sim: &mut Sim| {
+            sim.tap(Key::Menu);
+            sim.digits("036");
+        };
+        open(&mut sim);
+        shot(&mut sim, "01-none");
+        for (k, s) in list.iter().enumerate() {
+            ask(&mut sim, msg::WRITE_MANY, &[&[what::SAT][..], &(k as u16).to_le_bytes(), &[wire::REC_LEN as u8], &wire::encode(s)].concat());
+        }
+        let info = wire::Info { decl: Some(-119), stamp: high.aos, written: high.aos }.encode();
+        ask(&mut sim, msg::WRITE_MANY, &[&[what::SAT_INFO, 0, 0, 16][..], &info].concat());
+        shot(&mut sim, "02-no-clock");
+        let base = high.aos - 600;
+        ask(&mut sim, msg::CLOCK, &base.to_le_bytes());
+        sim.run(1100);
+        shot(&mut sim, "03-passes");
+        let rows = plan.list().iter().filter(|p| p.los() > base && p.aos < high.aos && p.max_el >= 10).count();
+        (0..rows + 2).for_each(|_| sim.tap(Key::Down));
+        shot(&mut sim, "04-passes-down");
+        (0..2).for_each(|_| sim.tap(Key::Up));
+        sim.tap(Key::Menu);
+        sim.run(400);
+        shot(&mut sim, "05-pass-before");
+        sim.tap(Key::Hash);
+        shot(&mut sim, "06-alarm");
+        sim.tap(Key::Menu);
+        ask(&mut sim, msg::CLOCK, &(high.aos - 300).to_le_bytes());
+        sim.run(2200);
+        shot(&mut sim, "07-toast");
+        ask(&mut sim, msg::CLOCK, &(high.aos + high.tmax as u32 - 40).to_le_bytes());
+        sim.run(9000);
+        shot(&mut sim, "08-pass");
+        sim.tap(Key::Digit(0));
+        shot(&mut sim, "09-point");
+        sim.app.key(rt880_app::Ev::Long(Key::Menu));
+        shot(&mut sim, "10-options");
+        (0..2).for_each(|_| sim.tap(Key::Down));
+        sim.tap(Key::Menu);
+        shot(&mut sim, "11-options-duplex");
+        sim.tap(Key::Exit);
+        sim.tap(Key::Digit(0));
+        sim.tap(Key::Digit(2));
+        sim.run(300);
+        shot(&mut sim, "12-receive-only");
+        sim.tap(Key::Digit(1));
+        sim.run(300);
+        sim.app.key(rt880_app::Ev::Down(Key::Ptt));
+        shot(&mut sim, "13-ptt-off");
+        sim.app.key(rt880_app::Ev::Up(Key::Ptt));
+        sim.run(9000);
+        sim.app.set_sat_tx(true);
+        sim.app.key(rt880_app::Ev::Down(Key::Ptt));
+        sim.run(1500);
+        shot(&mut sim, "14-keyed");
+        sim.app.key(rt880_app::Ev::Up(Key::Ptt));
+        sim.run(1500);
+        sim.tap(Key::Exit);
+        sim.tap(Key::Star);
+        shot(&mut sim, "15-one-satellite");
+        sim.app.key(rt880_app::Ev::Long(Key::Exit));
+        sim.run(500);
+        shot(&mut sim, "16-home-with-alarm");
+        ask(&mut sim, msg::WRITE_MANY, &[&[what::SAT][..], &ADD.to_le_bytes(), &[0]].concat());
+        (set.fixed_on, set.sat_min_el) = (false, 2);
+        sim.app.set_all(&set);
+        for (k, s) in list.iter().enumerate() {
+            ask(&mut sim, msg::WRITE_MANY, &[&[what::SAT][..], &(k as u16).to_le_bytes(), &[wire::REC_LEN as u8], &wire::encode(s)].concat());
+        }
+        sim.run(2500);
+        open(&mut sim);
+        sim.run(1100);
+        shot(&mut sim, "17-no-position");
     }
 }
 
@@ -746,7 +1151,8 @@ fn hear(sim: &mut Sim, from: &str, dest: &str, via: &[&str], info: &[u8]) {
 /// The stations heard and one of them, from packets of every kind, with callsigns that are nobody's.
 fn heard_shots(dir: &Path, set: &ferrite_app::settings::Settings, theme: &str) {
     let mut sim = Sim::new(spi_memory());
-    sim.app.set_all(set);
+    // (where the radio is: made up, at sea)
+    sim.app.set_all(&ferrite_app::settings::Settings { fixed: ferrite_app::data::Pos { lat: 501_000_000, lon: -14_000_000 }, fixed_on: true, ..*set });
     sim.app.set_value(rt880_app::Item::AprsMode, 1);
     sim.app.set_value(rt880_app::Item::Theme, (theme == "daylight") as u8);
     sim.run(1500);
@@ -785,6 +1191,17 @@ fn heard_shots(dir: &Path, set: &ferrite_app::settings::Settings, theme: &str) {
     sim.tap(Key::Menu);
     sim.tap(Key::Menu);
     shot(&mut sim, "09-write");
+    // the options, and every packet heard
+    while sim.app.screen() != rt880_app::Screen::Home {
+        sim.tap(Key::Exit);
+    }
+    sim.tap(Key::Menu);
+    sim.digits("051");
+    sim.hold(Key::Menu);
+    shot(&mut sim, "10-options");
+    sim.digits("8");
+    sim.tap(Key::Down);
+    shot(&mut sim, "11-traffic");
 }
 
 /// Add repeater, in Dark and Daylight.
@@ -874,7 +1291,7 @@ fn hello_shots(dir: PathBuf) {
             save_png(&sim.fb, &p);
             println!("{}", p.display());
         };
-        for name in ["callsign", "none", "text", "card", "card-short"] {
+        for name in ["callsign", "none", "text", "card", "card-short", "cut"] {
             let mut sim = Sim::new(spi_memory());
             let mut set = ferrite_app::settings::Settings::DEFAULT;
             set.theme = t as u8;
@@ -889,6 +1306,7 @@ fn hello_shots(dir: PathBuf) {
             set.set_owner_line(1, b"01632 960000");
             sim.app.set_all(&set);
             sim.app.set_value(Item::Theme, t as u8);
+            sim.app.cut = name == "cut";
             sim.app.hello(sim.ms);
             // (nothing heard: the sim's calls would end it)
             sim.app.tick(sim.ms + 100, &rt880_app::model::Live::new());
@@ -1225,6 +1643,147 @@ fn scan_shots(dir: PathBuf) {
     home(&mut sim);
 }
 
+/// v0.90, receiving: a card that receives, the scan's ranges, skip list, options and hits, Local and the browser's views,
+/// the saved stations, fox hunt and HF mode, in Dark and Daylight. The place and the channels' positions are made up.
+fn radio_shots(dir: PathBuf) {
+    use ferrite_app::data::{Pos, RangePreset};
+    use rt880_app::Screen;
+    std::fs::create_dir_all(&dir).expect("shots dir");
+    for (t, theme) in ["dark", "daylight"].into_iter().enumerate() {
+        let mut sim = Sim::new(spi_memory());
+        let (lat, lon) = (471_000_000, 82_000_000);
+        let mut set = ferrite_app::settings::Settings::DEFAULT;
+        (set.fixed, set.fixed_on) = (Pos { lat, lon }, true);
+        sim.app.set_all(&set);
+        sim.app.set_value(rt880_app::Item::Theme, t as u8);
+        sim.app.set_value(rt880_app::Item::Light, 0);
+        for (i, (name, start, end, step, skips)) in [("2 m", 14_400_000, 14_600_000, 10, 2), ("PMR446", 44_600_000, 44_620_000, 7, 0), ("70 cm", 43_000_000, 44_000_000, 10, 0), ("Airband", 11_800_000, 13_700_000, 8, 0)].into_iter().enumerate() {
+            let p = RangePreset { name: ferrite_ui::text::Buf::from(name.as_bytes()), start, end, step, mode: if i == 3 { 2 } else { 1 }, narrow: i != 3, skips, resume: 0 };
+            let _ = sim.app.store_mut().put_preset(i as u8, &p);
+        }
+        for f in [14_480_000, 14_562_500] {
+            let _ = sim.app.store_mut().add_preset_skip(0, f);
+        }
+        let nums: Vec<u16> = sim.app.store().nums().collect();
+        for (k, &n) in nums.iter().enumerate().take(9) {
+            let k = k as i32;
+            let p = Pos { lat: lat + (k * 7 % 5 - 2) * 400_000 + 70_000, lon: lon + (k * 3 % 7 - 3) * 500_000 };
+            let _ = sim.app.store_mut().put_position(n, Some(p));
+        }
+        for (k, (f, name)) in [(8_910_000u32, "Local FM"), (9_350_000, "News"), (9_850_000, "Talk FM"), (607_500, "49 m"), (90_900, "Medium wave"), (710_000, "40 m")].into_iter().enumerate() {
+            let mut c = sim.app.store().get(nums[0]).expect("a channel");
+            (c.num, c.rx, c.flags) = (900 + k as u16, f, 0);
+            (c.cfg.mode, c.cfg.offset, c.cfg.tx_tone, c.cfg.rx_tone) = ([6, 6, 6, 2, 2, 4][k], 0, 0, 0);
+            c.set_name(name.as_bytes());
+            let _ = sim.app.store_mut().put(c);
+        }
+        sim.app.store_mut().more_find();
+        let shot = |sim: &mut Sim, name: &str| {
+            sim.run(300);
+            let p = dir.join(format!("radio-{name}-{theme}.png"));
+            save_png(&sim.fb, &p);
+            println!("{}", p.display());
+        };
+        let home = |sim: &mut Sim| {
+            for _ in 0..8 {
+                if sim.app.screen() != Screen::Home {
+                    sim.hold(Key::Exit);
+                }
+            }
+        };
+        let menu = |sim: &mut Sim, keys: &str| {
+            home(sim);
+            sim.tap(Key::Menu);
+            sim.digits(keys);
+        };
+        sim.run(1500);
+        shot(&mut sim, "01-receiving");
+        menu(&mut sim, "014");
+        shot(&mut sim, "02-presets");
+        sim.tap(Key::Menu);
+        shot(&mut sim, "03-preset");
+        menu(&mut sim, "014");
+        sim.tap(Key::Side2);
+        sim.run(1500);
+        shot(&mut sim, "04-range-scan");
+        sim.tap(Key::Menu);
+        shot(&mut sim, "05-hits");
+        sim.tap(Key::Exit);
+        sim.tap(Key::Star);
+        sim.run(1000);
+        menu(&mut sim, "015");
+        shot(&mut sim, "06-skips");
+        menu(&mut sim, "016");
+        shot(&mut sim, "07-advanced");
+        menu(&mut sim, "025");
+        shot(&mut sim, "08-local-setting");
+        home(&mut sim);
+        sim.run(3000);
+        menu(&mut sim, "021");
+        shot(&mut sim, "09-zones");
+        // Local's preview, and the zone's page (CHAN-34, A12)
+        for _ in 0..sim.app.store().zones() {
+            sim.tap(Key::Down);
+        }
+        shot(&mut sim, "09b-zones-local");
+        for _ in 0..sim.app.store().zones() {
+            sim.tap(Key::Up);
+        }
+        sim.hold(Key::Menu);
+        shot(&mut sim, "09c-zone");
+        sim.tap(Key::Exit);
+        for _ in 0..7 {
+            sim.tap(Key::Up);
+        }
+        shot(&mut sim, "10-views");
+        sim.tap(Key::Up);
+        sim.tap(Key::Menu);
+        shot(&mut sim, "11-local");
+        sim.tap(Key::Menu);
+        home(&mut sim);
+        shot(&mut sim, "12-home-on-local");
+        while sim.app.active() != 2 {
+            sim.run(3000);
+            sim.tap(Key::Exit); // to C, on a broadcast
+        }
+        sim.run(500);
+        sim.tap(Key::Menu);
+        shot(&mut sim, "13-quick-broadcast");
+        sim.digits("5");
+        shot(&mut sim, "14-stations");
+        home(&mut sim);
+        sim.tap(Key::Exit); // A
+        sim.digits("433*5");
+        sim.tap(Key::Menu);
+        sim.run(500);
+        sim.script = Some(|ms, l| {
+            l.rssi = [-124 + (ms / 60 % 1600 / 25) as i16; 3];
+            l.rx = [true; 3];
+        });
+        menu(&mut sim, "047");
+        sim.run(4000);
+        shot(&mut sim, "15-fox");
+        sim.script = None;
+        sim.app.set_ssb_known(made_up_patch());
+        menu(&mut sim, "033");
+        sim.run(1000);
+        shot(&mut sim, "16-hf");
+        sim.digits("6*075");
+        sim.tap(Key::Menu);
+        sim.run(11_000);
+        sim.digits("7*1");
+        sim.tap(Key::Menu);
+        sim.run(11_000);
+        shot(&mut sim, "17-hf-40m");
+        sim.hold(Key::Digit(7));
+        shot(&mut sim, "18-hf-recent");
+        sim.tap(Key::Exit);
+        sim.tap(Key::Menu);
+        shot(&mut sim, "19-hf-memories");
+        home(&mut sim);
+    }
+}
+
 /// FM broadcast: the card by what RDS sends, on a VFO and on channels.
 fn fm_shots(dir: PathBuf) {
     std::fs::create_dir_all(&dir).expect("shots dir");
@@ -1493,6 +2052,84 @@ fn scope_shots(dir: PathBuf) {
     sim.hold(Key::Menu);
     sim.run(200);
     shot(&mut sim, "5-options");
+}
+
+/// The crossband repeater (MENU 0 3 4): as this firmware has it, then with the made-up second chip.
+fn xb_shots(dir: PathBuf) {
+    use rt880_app::xbfake::Signal;
+    use rt880_app::Item;
+    std::fs::create_dir_all(&dir).expect("shots dir");
+    for (t, theme) in ["dark", "daylight"].into_iter().enumerate() {
+        let mut sim = Sim::new(spi_memory());
+        sim.app.set_value(Item::Theme, t as u8);
+        sim.app.set_value(Item::Region, 3);
+        for (s, f) in [(0, 14_550_000), (1, 43_350_000), (2, 14_500_000)] {
+            sim.app.set_freq(s, f);
+            sim.app.set_mode(s, 0);
+        }
+        let mut n = 0;
+        let mut shot = |sim: &mut Sim, name: &str| {
+            sim.run(200);
+            n += 1;
+            let p = dir.join(format!("xb-{n:02}-{name}-{theme}.png"));
+            save_png(&sim.fb, &p);
+            println!("{}", p.display());
+        };
+        let hears = |sim: &mut Sim, f: u32, dbm: i16| sim.xb.world[0] = (f != 0).then_some(Signal { f, tone: 885, dbm });
+        sim.run(1500);
+        sim.tap(Key::Menu);
+        sim.digits("03");
+        shot(&mut sim, "menu");
+        sim.digits("4");
+        shot(&mut sim, "off");
+        sim.tap(Key::Hash);
+        shot(&mut sim, "off-start");
+        // from here on it may, there being nothing real to send with
+        sim.app.xb_allow();
+        sim.run(5000);
+        for _ in 0..3 {
+            sim.ev(Ev::Down(Key::Down));
+        }
+        shot(&mut sim, "start");
+        for _ in 0..5 {
+            sim.ev(Ev::Down(Key::Down));
+        }
+        sim.tap(Key::Menu);
+        shot(&mut sim, "one-way");
+        sim.tap(Key::Menu);
+        sim.tap(Key::Menu);
+        sim.ev(Ev::Down(Key::Down));
+        sim.ev(Ev::Down(Key::Down));
+        sim.tap(Key::Menu);
+        shot(&mut sim, "one-band");
+        sim.tap(Key::Menu);
+        sim.tap(Key::Hash);
+        sim.run(1000);
+        shot(&mut sim, "ready");
+        let mut strip = [0i8; 60];
+        for (i, v) in [(3, 12), (4, 30), (9, -22), (10, -8), (17, 30), (18, 30), (19, 14), (28, -30), (29, -11), (40, 25), (47, -28), (48, -30)] {
+            strip[i] = v;
+        }
+        sim.app.xb_past(strip, 72 * 60, 14, 390);
+        hears(&mut sim, 14_550_000, -74);
+        sim.run(12_000);
+        shot(&mut sim, "passing");
+        hears(&mut sim, 0, 0);
+        sim.run(700);
+        shot(&mut sim, "hang");
+        sim.run(30_000);
+        hears(&mut sim, 43_350_000, -96);
+        sim.run(5_000);
+        shot(&mut sim, "back");
+        hears(&mut sim, 0, 0);
+        sim.run(48_000);
+        shot(&mut sim, "last");
+        hears(&mut sim, 14_550_000, -60);
+        sim.run(182_000);
+        shot(&mut sim, "timed-out");
+        sim.ev(Ev::Down(Key::Exit));
+        shot(&mut sim, "stopped");
+    }
 }
 
 /// Home's other layouts (MENU 0 7 2): what the slots do there, the longest names, both themes.
@@ -1872,19 +2509,26 @@ fn main() {
     match args.get(1).map(|s| s.as_str()) {
         Some("shots") => shots(PathBuf::from(args.get(2).map(|s| s.as_str()).unwrap_or("shots"))),
         Some("tx-shots") => tx_shots(PathBuf::from(args.get(2).map(|s| s.as_str()).unwrap_or("shots"))),
+        Some("gps-shots") => gps_shots::gps_shots(PathBuf::from(args.get(2).map(|s| s.as_str()).unwrap_or("shots"))),
+        Some("system-shots") => system_shots::system_shots(PathBuf::from(args.get(2).map(|s| s.as_str()).unwrap_or("shots"))),
         Some("menu-shots") => menu_shots(PathBuf::from(args.get(2).map(|s| s.as_str()).unwrap_or("shots"))),
+        Some("position-shots") => aprs::position_shots(PathBuf::from(args.get(2).map(|s| s.as_str()).unwrap_or("shots"))),
         Some("edit-shots") => edit_shots(PathBuf::from(args.get(2).map(|s| s.as_str()).unwrap_or("shots"))),
         Some("grey-shots") => grey_shots(PathBuf::from(args.get(2).map(|s| s.as_str()).unwrap_or("shots"))),
         Some("repeater-shots") => repeater_shots(PathBuf::from(args.get(2).map(|s| s.as_str()).unwrap_or("shots"))),
         Some("hello-shots") => hello_shots(PathBuf::from(args.get(2).map(|s| s.as_str()).unwrap_or("shots"))),
         Some("everyday-shots") => everyday_shots(PathBuf::from(args.get(2).map(|s| s.as_str()).unwrap_or("shots"))),
         Some("aprs-shots") => aprs_shots(PathBuf::from(args.get(2).map(|s| s.as_str()).unwrap_or("shots"))),
+        Some("decoder-shots") => decoder_shots(PathBuf::from(args.get(2).map(|s| s.as_str()).unwrap_or("shots"))),
+        Some("sat-shots") => sat_shots(PathBuf::from(args.get(2).map(|s| s.as_str()).unwrap_or("shots"))),
         Some("log-shots") => log_shots(PathBuf::from(args.get(2).map(|s| s.as_str()).unwrap_or("shots"))),
+        Some("radio-shots") => radio_shots(PathBuf::from(args.get(2).map(|s| s.as_str()).unwrap_or("shots"))),
         Some("scan-shots") => scan_shots(PathBuf::from(args.get(2).map(|s| s.as_str()).unwrap_or("shots"))),
         Some("fm-shots") => fm_shots(PathBuf::from(args.get(2).map(|s| s.as_str()).unwrap_or("shots"))),
         Some("hf-shots") => hf_shots(PathBuf::from(args.get(2).map(|s| s.as_str()).unwrap_or("shots"))),
         Some("layout-shots") => layout_shots(PathBuf::from(args.get(2).map(|s| s.as_str()).unwrap_or("shots"))),
         Some("scope-shots") => scope_shots(PathBuf::from(args.get(2).map(|s| s.as_str()).unwrap_or("shots"))),
+        Some("xb-shots") => xb_shots(PathBuf::from(args.get(2).map(|s| s.as_str()).unwrap_or("shots"))),
         Some("fonts") => std::fs::write(args.get(2).expect("rt880-sim fonts FILE"), font_part()).expect("the part's file"),
         Some("serve") => serve(args.get(2).and_then(|p| p.parse().ok()).unwrap_or(CABLE_PORT)),
         _ => window(),

@@ -1,19 +1,29 @@
-//! The stations heard (MENU 0 5 1; Ferrite's C3 and one station, C4; APRS-3 to APRS-5): since the start, the newest first, what
-//! each last said of itself ([`crate::report`]). This radio has no GPS: no distances and no compass; and the list is in RAM
-//! alone.
-use crate::aprs::{call_of, Call};
+//! The stations heard (MENU 0 5 1; Ferrite's C3, APRS-3 to APRS-5; one of them, C4, is [`crate::station`]): the newest first,
+//! what each last said of itself ([`crate::report`]), and how far off it is from where the radio is (App::place). The newest are
+//! in RAM; the rest of the list, and all of it over a power-off, in the SPI flash ([`crate::keep`]).
+use crate::aprs::Call;
+use crate::compass::{arrow, compass};
+use crate::digits::DIG_28;
 use crate::draw::*;
+use crate::geo;
 use crate::keys::{Ev, Key};
-use crate::report::{self, Place, Text};
-use crate::{App, Screen};
-use ferrite_app::aprs_live::uaprs::ax25::{Address, Frame, Tnc2};
+use crate::place::Pos;
+use crate::report::{Place, Text};
+use crate::{keep, App, Screen};
+use ferrite_app::data::AGO_UNKNOWN;
+use ferrite_ui::canvas;
+use ferrite_ui::fonts::{BODY, BODY_B, TITLE};
 use ferrite_ui::gfx::*;
-use ferrite_ui::text::{Buf, Zero};
-use ferrite_ui::widgets::freq3;
+use ferrite_ui::panel::W;
+use ferrite_ui::text::Buf;
+use ferrite_ui::widgets as w;
+use ufmt::uwrite;
 
-/// How many are kept; the one not heard the longest makes room.
-pub const STATIONS: usize = 24;
-const SHOWN: usize = ROWS2;
+/// How many are in RAM. The list goes on with those in the flash, which the ones here have gone out to.
+pub const STATIONS: usize = 12;
+/// [Station::kept]: heard since it was written there.
+pub(crate) const NEWER: u8 = 0x80;
+pub(crate) const SHOWN: usize = ROWS2;
 
 #[derive(Clone, Copy)]
 pub(crate) struct Station {
@@ -22,25 +32,33 @@ pub(crate) struct Station {
     pub at: u32,
     pub times: u16,
     /// Whether it has said where it is, and where. (Not an `Option`: the list is zeros at the start, `App::new_at`.)
-    placed: bool,
-    place: Place,
+    pub placed: bool,
+    pub place: Place,
     /// The last digipeater it came through, or the gateway that passed it on; empty when heard direct.
     pub via: Call,
     pub comment: Text,
+    /// Its row in the flash and 1 (0: none), and [NEWER].
+    pub kept: u8,
 }
 
 impl Station {
-    const NONE: Station = Station { call: Buf::new(), at: 0, times: 0, placed: false, place: Place::NONE, via: Buf::new(), comment: Buf::new() };
+    pub const NONE: Station = Station { call: Buf::new(), at: 0, times: 0, placed: false, place: Place::NONE, via: Buf::new(), comment: Buf::new(), kept: 0 };
 
-    fn place(&self) -> Option<Place> {
+    pub fn place(&self) -> Option<Place> {
         self.placed.then_some(self.place)
+    }
+
+    /// What it is, by its symbol.
+    #[inline(never)]
+    pub fn kind(&self) -> &[u8] {
+        self.place().map_or("HT", |p| p.sym.name()).as_bytes()
     }
 }
 
 pub(crate) struct Heard {
-    /// How many since the start; one that has gone from the end of the list and is heard again counts again.
-    pub n: u16,
-    list: [Station; STATIONS],
+    /// How many are here.
+    pub n: u8,
+    pub list: [Station; STATIONS],
 }
 
 impl Heard {
@@ -54,59 +72,67 @@ impl Heard {
     }
 }
 
-/// A packet that isn't our own: the station it is from, and the one inside when a gateway passed it on (APRS-58.1).
-pub(crate) fn hear(app: &mut App, frame: &[u8]) {
-    let Some(f) = Frame::parse(frame) else { return };
-    let call = call_of(&f.src);
-    let via = f.digis().iter().rev().find(|d| d.repeated).map_or(Buf::new(), call_of);
-    note(app, &call, &via, f.dest.call(), f.info);
-    if let Some(t) = f.info.strip_prefix(b"}").and_then(Tnc2::split) {
-        if let Some(from) = Address::from_text(t.src) {
-            note(app, &call_of(&from), &call, t.dest, t.info);
-        }
+/// How many there are, here and in the flash.
+pub(crate) fn count(app: &App) -> usize {
+    app.msgs.heard.list().len() + app.keep.live.count_ones() as usize
+}
+
+/// The `i`th, the newest first.
+#[inline(never)]
+pub(crate) fn get(app: &App, i: usize) -> Option<Station> {
+    let l = app.msgs.heard.list();
+    match l.get(i) {
+        Some(s) => Some(*s),
+        None => keep::station(app, keep::rows(app).nth(i - l.len())?),
     }
 }
 
-/// `call` to the front, with what the packet says of it; what it doesn't say stays as it was.
+/// Where `call` is.
 #[inline(never)]
-fn note(app: &mut App, call: &Call, via: &Call, dest: &[u8], info: &[u8]) {
-    let h = &mut app.msgs.heard;
-    let was = h.list().iter().position(|s| s.call == *call);
-    h.n = h.n.saturating_add(was.is_none() as u16);
-    let k = was.unwrap_or(STATIONS - 1);
-    let mut s = if h.list[k].call == *call { h.list[k] } else { Station { call: *call, ..Station::NONE } };
-    (s.at, s.times, s.via) = (app.msgs.s, s.times.saturating_add(1), *via);
-    let mut text = Text::new();
-    if let Some(p) = report::read(dest, info, &mut text) {
-        (s.placed, s.place) = (true, p);
+pub(crate) fn find(app: &App, call: &[u8]) -> Option<usize> {
+    let l = app.msgs.heard.list();
+    l.iter().position(|s| s.call.as_bytes() == call).or_else(|| keep::rows(app).position(|r| keep::call(app, r).as_bytes() == call).map(|i| l.len() + i))
+}
+
+/// The top of one's own page: what it is, how far and which way, the compass.
+#[inline(never)]
+pub(crate) fn top(app: &App, lcd: &mut AnyPanel<'_>, d: Draw) {
+    let Some(s) = at(app).filter(|_| d != Draw::Live) else { return };
+    let (p, off) = (s.place(), off(app, &s));
+    let mut t = Buf::<24>::from(s.kind());
+    t.push(match p.and_then(|p| p.course) {
+        Some((_, 1..)) => " \u{b7} moving",
+        Some(_) => " \u{b7} stopped",
+        None => " \u{b7} fixed",
+    }.as_bytes());
+    // the distance's number large, its unit beside it, the way under it
+    let (mut d, mut way, c) = (Buf::<12>::from(b"-"), Buf::<24>::new(), if off.is_some() { TEXT } else { SUB });
+    match off {
+        Some((m, deg)) => {
+            d = geo::dist_text(m, app.set.units);
+            let _ = uwrite!(way, "{} {}\u{b0}", geo::compass_name(deg), deg);
+        }
+        None => way.push(if p.is_none() { b"No position" } else { b"0 6 9: where are you" }),
     }
-    if !text.is_empty() {
-        s.comment = text;
-    }
-    h.list.copy_within(..k, 1);
-    h.list[0] = s;
-    let last = h.list().len() as u16 - 1;
-    // APRS-3.1: the page open stays on its station (on the last one, when its own has gone from the end)
-    let Some(l) = app.nav[..app.depth].iter_mut().find(|n| n.s == Screen::Heard) else { return };
-    let sel = l.sel;
-    if was == Some(sel as usize) {
-        l.sel = 0;
-    } else if sel as usize <= k {
-        l.sel = (sel + 1).min(last);
-    }
-    // a page at the list's top stays there while the station is on it
-    if l.top > 0 || l.sel as usize >= SHOWN {
-        l.top = (l.top + l.sel).saturating_sub(sel);
-    }
-    app.part |= matches!(app.cur().s, Screen::Heard | Screen::Station);
+    let (n, unit) = d.as_bytes().split_at(d.as_bytes().iter().position(|&c| c == b' ').unwrap_or(d.len()));
+    canvas::banded(lcd, 0, 20, W, 102, BG, |b| {
+        b.text4(8, 42, s.call.as_bytes(), &TITLE, TEXT, BG);
+        b.text4(8, 61, t.as_bytes(), &BODY, SUB, BG);
+        let x = 12 + b.text4(8, 98, n, &DIG_28, c, BG);
+        b.text4(x, 98, unit.get(1..).unwrap_or(b""), &BODY_B, TEXT, BG);
+        b.text4(8, 117, way.as_bytes(), if off.is_some() { &BODY_B } else { &BODY }, c, BG);
+        compass(b, 194, 71, 33, off.map(|o| o.1));
+        b.fill(0, 121, W, 1, LINE);
+    });
 }
 
 /// The station the page is on.
-pub(crate) fn at(app: &App) -> Option<&Station> {
-    let l = app.nav[..app.depth].iter().find(|n| n.s == Screen::Heard)?;
-    app.msgs.heard.list().get(l.sel as usize)
+pub(crate) fn at(app: &App) -> Option<Station> {
+    let l = app.nav[..app.depth].iter().rev().find(|n| matches!(n.s, Screen::Heard | Screen::Station))?;
+    get(app, l.sel as usize)
 }
 
+#[inline(never)]
 pub(crate) fn key(app: &mut App, ev: Ev) {
     match ev {
         Ev::Down(Key::Up) | Ev::Repeat(Key::Up) => step(app, -1),
@@ -114,113 +140,89 @@ pub(crate) fn key(app: &mut App, ev: Ev) {
         Ev::Short(Key::Exit) => app.back(),
         Ev::Long(Key::Exit) => app.home(),
         Ev::Short(Key::Menu) => {
-            if let Some(call) = at(app).map(|s| s.call) {
-                if app.cur().s == Screen::Heard {
-                    app.go(Screen::Station);
-                } else {
-                    crate::msgs::compose(app, call.as_bytes());
-                }
+            let sel = app.cur().sel;
+            if at(app).is_some() {
+                open(app, sel);
             }
         }
+        Ev::Long(Key::Menu) => app.go(Screen::Group(crate::menu::OPT_HEARD)),
         _ => {}
     }
 }
 
-fn step(app: &mut App, d: i32) {
-    let n = app.msgs.heard.list().len() as i32;
-    if let Some(l) = app.nav[..app.depth].iter_mut().find(|k| n > 0 && k.s == Screen::Heard) {
+/// The page of the `sel`th.
+pub(crate) fn open(app: &mut App, sel: u16) {
+    app.go(Screen::Station);
+    app.nav[app.depth - 1].sel = sel;
+}
+
+/// To the next; on a station's page the list under it goes along.
+#[inline(never)]
+pub(crate) fn step(app: &mut App, d: i32) {
+    let (n, on) = (count(app) as i32, app.cur().sel);
+    for l in app.nav[..app.depth].iter_mut().filter(|k| n > 0 && matches!(k.s, Screen::Heard | Screen::Station) && k.sel == on) {
         l.sel = (l.sel as i32 + d).rem_euclid(n) as u16;
         l.top = l.top.clamp((l.sel + 1).saturating_sub(SHOWN as u16), l.sel);
         app.part = true;
     }
 }
 
-/// "50\u{b0}46.120'N 1\u{b0}18.400'W".
-fn place(p: &Place) -> Buf<32> {
-    let mut b = Buf::new();
-    for (v, [plus, minus], end) in [(p.lat, [b"N", b"S"], &b" "[..]), (p.lon, [b"E", b"W"], b"")] {
-        let a = v.unsigned_abs();
-        let m = ((a % 1_000_000 * 6 + 50) / 100).min(59_999);
-        let _ = ufmt::uwrite!(b, "{}\u{b0}{}.{}'", a / 1_000_000, Zero(m / 1000, 2), Zero(m % 1000, 3));
-        b.push(if v < 0 { minus } else { plus });
-        b.push(end);
-    }
-    b
+/// How far off it is and which way, when both places are known.
+#[inline(never)]
+pub(crate) fn off(app: &App, s: &Station) -> Option<(u32, u16)> {
+    let (me, p) = (app.place()?.0, s.place()?);
+    Some(geo::dist_bearing(me, Pos { lat: p.lat * 10, lon: p.lon * 10 }))
 }
 
+#[inline(never)]
 pub(crate) fn draw(app: &App, lcd: &mut AnyPanel<'_>, d: Draw) {
     if d == Draw::Live {
         return;
     }
-    if app.cur().s == Screen::Station {
-        if let Some(s) = at(app) {
-            station(app, lcd, s);
-        }
-        return;
-    }
-    let (nav, list) = (app.cur(), app.msgs.heard.list());
-    let (top, n) = (nav.top as usize, list.len());
+    let nav = app.cur();
+    let (top, n) = (nav.top as usize, count(app));
     let mut l = Buf::<16>::new();
-    let _ = ufmt::uwrite!(l, "{} heard", n);
+    let _ = uwrite!(l, "{} heard", n);
     let mut r = Buf::<32>::from(b"newest first");
     if app.aprs_on() {
         r.push(" \u{b7} ".as_bytes());
-        r.push(freq3(app.slots[crate::msgs::C].f).as_bytes());
+        r.push(w::freq3(app.slots[crate::msgs::C].f).as_bytes());
     }
     header(lcd, l.as_bytes(), r.as_bytes());
     let mut y = LIST_Y;
-    for (i, s) in list.iter().enumerate().skip(top).take(SHOWN) {
-        let (mut b, mut t) = (Buf::<32>::new(), Buf::<16>::new());
-        age(&mut t, app.msgs.s.wrapping_sub(s.at));
-        let (how, by): (&[u8], &[u8]) = match () {
-            _ if !s.placed => (b"no position", b""),
-            _ if s.via.is_empty() => (b"direct", b""),
-            _ => (b"via ", s.via.as_bytes()),
-        };
-        for v in [t.as_bytes(), " \u{b7} ".as_bytes(), how, by] {
-            b.push(v);
+    for i in top..n.min(top + SHOWN) {
+        let Some(s) = get(app, i) else { break };
+        let mut b = Buf::<40>::new();
+        match app.msgs.s.wrapping_sub(s.at) {
+            AGO_UNKNOWN => b.push(b"before restart"),
+            t => age(&mut b, t),
         }
-        row2(lcd, y, &Row2 { sub: b.as_bytes(), selected: i == nav.sel as usize, ..top_row(s) }, cue2(top, n));
+        b.push(" \u{b7} ".as_bytes());
+        b.push(if !s.placed { b"no position" } else if s.via.is_empty() { b"direct" } else { b"via " });
+        if s.placed {
+            b.push(s.via.as_bytes());
+        }
+        // (the arrow's room is at the right end, the dash's too when it has no position: APRS-5)
+        let (off, sel) = (off(app, &s), i == nav.sel as usize);
+        let right = off.map_or(Buf::new(), |o| geo::dist_text(o.0, app.set.units));
+        let room = if off.is_some() || !s.placed { 18 } else { 0 };
+        row2(lcd, y, &Row2 { tag: s.kind(), title: s.call.as_bytes(), big: true, sub: b.as_bytes(), right: right.as_bytes(), room, selected: sel, ..Row2::default() }, cue2(top, n));
+        let (fg, bg) = if sel { (BLUE_FG, BLUE) } else { (TEXT, BG) };
+        match off {
+            Some((_, deg)) => canvas::banded(lcd, W - 22, y + 6, 13, 13, bg, |b| arrow(b, W - 16, y + 12, 6, deg, fg, bg)),
+            None if !s.placed => lcd.fill(W - 21, y + 12, 9, 2, fg),
+            None => {}
+        }
         y += ROW2_H;
     }
     end2(lcd, y, if app.aprs_on() { b"No stations heard yet" } else { b"APRS mode is off: MENU 0 5 3" });
-}
-
-/// A station's first line.
-fn top_row(s: &Station) -> Row2<'_> {
-    Row2 { tag: s.place().map_or("HT", |p| p.sym.name()).as_bytes(), title: s.call.as_bytes(), big: true, ..Row2::default() }
-}
-
-/// One station: Ferrite's rows without the distance, the weather and what it wrote to others.
-fn station(app: &App, lcd: &mut AnyPanel<'_>, s: &Station) {
-    let dash = Buf::<32>::from(b"-");
-    let (p, pos) = (s.place(), s.place().as_ref().map_or(dash, place));
-    let (mut course, mut alt) = (dash, dash);
-    if let Some((c, v)) = p.and_then(|p| p.course) {
-        course = Buf::new();
-        let _ = ufmt::uwrite!(course, "{}\u{b0} \u{b7} {} km/h", c, v);
-    }
-    if let Some(m) = p.and_then(|p| p.alt) {
-        alt = Buf::new();
-        let _ = ufmt::uwrite!(alt, "{} m", m);
-    }
-    let path: &[u8] = if s.via.is_empty() { b"direct" } else { s.via.as_bytes() };
-    let mut heard = Buf::<32>::from(ago_text(app.msgs.s.wrapping_sub(s.at)).as_bytes());
-    let _ = ufmt::uwrite!(heard, " \u{b7} {} time{}", s.times, if s.times == 1 { "" } else { "s" });
-    let sub: &[u8] = match p.map(|p| p.course) {
-        None => b"no position",
-        Some(Some((_, 1..))) => b"moving",
-        Some(Some(_)) => b"stopped",
-        Some(None) => b"fixed",
-    };
-    page2(lcd, &Row2 { sub, ..top_row(s) }, &[("Position", pos.as_bytes(), TEXT), ("Course", course.as_bytes(), TEXT), ("Altitude", alt.as_bytes(), TEXT), ("Path", path, TEXT), ("Heard", heard.as_bytes(), TEXT)], s.comment.as_bytes());
 }
 
 impl App {
     /// How many stations the list has, and a station's record (the tests).
     #[cfg(not(target_os = "none"))]
     pub fn heard(&self) -> u16 {
-        self.msgs.heard.list().len() as u16
+        count(self) as u16
     }
 
     /// The one the page is on.
@@ -232,7 +234,7 @@ impl App {
     #[cfg(not(target_os = "none"))]
     pub fn heard_record(&self, i: u16) -> Option<Buf<128>> {
         let mut b = Buf::new();
-        record(self, self.msgs.heard.list().get(i as usize)?, &mut b);
+        record(self, &get(self, i as usize)?, &mut b);
         Some(b)
     }
 }

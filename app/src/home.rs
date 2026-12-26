@@ -2,9 +2,10 @@
 use crate::digits::{DIG_26, DIG_28, DIG_46};
 use crate::draw::*;
 use crate::keys::{Ev, Key};
+use crate::local::LOCAL;
 use crate::model::*;
 use crate::scope::{all_dirty, dirty, hash};
-use crate::{chans, entry, fm, scan, App, Screen};
+use crate::{chans, entry, fm, labels, scan, App, Screen};
 use ferrite_ui::assets::{DIG_17, NAME_22, NAME_26};
 use ferrite_ui::canvas;
 use ferrite_ui::font4::Font4;
@@ -25,11 +26,9 @@ const BESIDE_W: i32 = 140;
 /// hold \* is V/M, in the place of Ferrite's quick menu, whose other rows (GPS, Bluetooth, the knob) the RT-880 has none
 /// of. ALARM, a key the RT-950 doesn't have, is the antenna connector, and held that menu's reverse. The digits held are
 /// Ferrite's ten shortcuts (KEY-11).
+#[inline(never)]
 pub(crate) fn key(app: &mut App, ev: Ev) {
     let scanning = app.scan.on;
-    if hf_vfo(app) && hf_key(app, ev) {
-        return;
-    }
     match ev {
         // SQL-10: SIDE1 + ▲▼ the squelch; KEY-22: SIDE2 + ▲▼ big steps
         Ev::Down(Key::Up) | Ev::Repeat(Key::Up) if app.side_down[0] => squelch(app, 1),
@@ -49,6 +48,12 @@ pub(crate) fn key(app: &mut App, ev: Ev) {
         Ev::Down(Key::Down) | Ev::Repeat(Key::Down) => {
             let big = big(app);
             step(app, -1, big)
+        }
+        // CHAN-11: SIDE2 + EXIT the next zone, SIDE1 + EXIT the one before (Ferrite's ◀▶ on a channel); EXIT let go does nothing then
+        Ev::Down(Key::Exit) if app.side_down != [false; 2] && !scanning && app.slots[app.active as usize].chan.is_some() => {
+            let d = if app.side_down[1] { 1 } else { -1 };
+            (app.side_used, app.down_on[Key::Exit.index()]) = ([true; 2], Some(Screen::Zones));
+            let _ = app.serve(Screen::Zones, crate::ranges::Job::Zone(d));
         }
         // SCAN-1.1 (Ferrite 0.9.18): a running scan's screen again; the next slot would stop it
         Ev::Short(Key::Exit) if scanning => app.go(Screen::Scan),
@@ -73,8 +78,11 @@ pub(crate) fn key(app: &mut App, ev: Ev) {
             app.note("Watch on", "");
         }
         Ev::Short(Key::Hash) if app.watched_rx() => {
-            (app.paused_until, app.tx_pause, app.part) = (Some(app.now.wrapping_add(PAUSE_MS)), false, true);
-            app.note("Watch paused", "for 1 min");
+            // WATCH-6: as long as 0 1 6 1 says
+            (app.paused_until, app.tx_pause, app.part) = (Some(app.now.wrapping_add(app.set.pause_s() as u32 * 1000)), false, true);
+            let mut b = Buf::<16>::from(b"for ");
+            b.push(app.set.pause_name().as_bytes());
+            app.note_buf("Watch paused", b.as_bytes());
         }
         Ev::Short(Key::Hash) => app.go(Screen::Help),
         // SCOPE-1: hold 1, the band scope
@@ -108,47 +116,6 @@ pub(crate) fn hf_vfo(app: &App) -> bool {
     sl.hf() && sl.chan.is_none()
 }
 
-/// Ferrite's HF keys, where there is no squelch to monitor or scan by: SIDE1 the next band (held: the one before),
-/// SIDE2 the SI4732's next mode, and SIDE1 + ▲▼ the step (its ◀▶), to its ends. Whether `ev` was one of them.
-fn hf_key(app: &mut App, ev: Ev) -> bool {
-    let a = app.active as usize;
-    let sl = app.slots[a];
-    let patch = app.ssb_patch() == crate::ssb::State::Verified;
-    let set = |app: &mut App, f, mode| {
-        app.slots[a].f = f;
-        app.put(Item::Mode, MODE_IDS.iter().position(|&m| m == mode).unwrap_or(2) as u8);
-    };
-    match ev {
-        Ev::Short(Key::Side1) | Ev::Long(Key::Side1) if !app.side_used[0] => {
-            let (f, mode) = crate::hf::next_band(sl.f, sl.mode, matches!(ev, Ev::Short(_)), patch);
-            set(app, f, mode);
-        }
-        Ev::Short(Key::Side2) if !app.side_used[1] => {
-            let mut v = app.get(Item::Mode);
-            loop {
-                v = crate::edit::next_of(sl.modes(patch), v, 1);
-                if si_receives(sl.f, MODE_IDS[v as usize]) {
-                    break;
-                }
-            }
-            set(app, sl.f, MODE_IDS[v as usize]);
-        }
-        Ev::Down(k @ (Key::Up | Key::Down)) | Ev::Repeat(k @ (Key::Up | Key::Down)) if app.side_down[0] => {
-            app.side_used[0] = true;
-            let l = sl.steps();
-            let at = l.iter().position(|&x| x == sl.step_now()).unwrap_or(0);
-            let v = l[if k == Key::Up { (at + 1).min(l.len() - 1) } else { at.saturating_sub(1) }];
-            app.put(Item::Step, v);
-            app.note("Step", STEPS[v as usize]);
-        }
-        _ => return false,
-    }
-    app.part = true;
-    true
-}
-
-/// WATCH-6: how long # pauses the watch (Ferrite's 0 1 6 1, here its 1 min).
-const PAUSE_MS: u32 = 60_000;
 /// HOME-15.1: how quickly a second \* must follow the first to turn the slot off.
 const STAR_OFF_MS: u32 = 1000;
 
@@ -204,6 +171,9 @@ fn hold(app: &mut App, d: u8) {
     let a = app.active;
     let on_channel = app.slots[a as usize].chan.is_some();
     app.toast = None;
+    if app.chan_only() {
+        return;
+    }
     match d {
         0 => home_channel(app),
         // HOME-4.2: where PTT can't transmit, why, instead of changing a power that isn't used
@@ -215,9 +185,12 @@ fn hold(app: &mut App, d: u8) {
         3 => crate::edit::open(app, Item::Squelch),
         // WATCH-7: off, or back on as it was
         4 => {
+            if app.low_refuse() {
+                return;
+            }
             let v = if app.vals[Item::Watch as usize] == 0 { app.watch_on } else { 0 };
             app.put(Item::Watch, v);
-            app.note("Watch", if v == 0 { "off" } else { WATCH[v as usize] });
+            app.note("Watch", if v == 0 { "off" } else { labels::choice(Item::Watch, v) });
         }
         5 => crate::tones::open(app),
         6 if on_channel => app.note("Step", "VFO only"),
@@ -230,7 +203,8 @@ fn hold(app: &mut App, d: u8) {
         _ => {
             scan::leave(app, a);
             if on_channel {
-                toggle_vfo(app)
+                toggle_vfo(app);
+                app.slots[a as usize].take_step();
             } else {
                 crate::save::open(app, false)
             }
@@ -260,11 +234,11 @@ fn home_channel(app: &mut App) {
 
 /// Hold 2 and 6: the setting's next value, said; on a channel, into the channel too.
 fn cycle(app: &mut App, it: Item) {
-    let Opts::List(l) = it.opts() else { return };
-    let v = crate::edit::choices(app, it).map_or((app.get(it) + 1) % l.len() as u8, |c| crate::edit::next_of(c, app.get(it), 1));
+    let labels::Pick::List(n) = labels::opts(it) else { return };
+    let v = crate::edit::choices(app, it).map_or((app.get(it) + 1) % n, |c| crate::edit::next_of(c, app.get(it), 1));
     app.put(it, v);
     if chans::keep(app, it) {
-        app.note(it.name(), l[v as usize]);
+        app.note(labels::name(it), labels::choice(it, v));
     }
 }
 
@@ -287,20 +261,23 @@ pub(crate) fn to_slot(app: &mut App, s: u8) {
 
 /// HOME-15, HOME-15.1: \* cycles the active slot Normal, Muted, Off: muted it still receives (state, meter) but is
 /// never heard and never holds the watch; off it isn't received at all; \* \* within a second turns a muted slot
-/// off, a later \* only unmutes; \* on an off slot turns it on. RAM only.
+/// off, a later \* only unmutes; \* on an off slot turns it on. RAM only, but for the APRS slot (HOME-15.3): \* there is
+/// MENU 0 5 9 6, Mute speaker (APRS-2), kept over a power-off (ferrite#832), and \* \* from muted or not turns it off, its
+/// mute as it was before the first.
 fn quick_mute(app: &mut App) {
     let a = app.active;
     let bit = 1 << a;
     let quick = app.star_at.is_some_and(|t| app.now.wrapping_sub(t) < STAR_OFF_MS);
     app.star_at = None;
+    let aprs = a as usize == crate::msgs::C && app.holder().is_some();
     let mut head = Buf::<20>::from(b"Slot ");
     head.push(&[b'A' + a]);
     let body: &str = if app.off & bit != 0 {
         app.off &= !bit;
         head.push(b" on");
         ""
-    } else if quick && app.mute & bit != 0 {
-        app.mute &= !bit;
+    } else if quick && (app.mute & bit != 0 || aprs) {
+        app.mute ^= bit;
         app.off |= bit;
         app.monitor &= !bit;
         if app.mon_held == a + 1 {
@@ -310,15 +287,14 @@ fn quick_mute(app: &mut App) {
         "* turns it back on"
     } else {
         app.mute ^= bit;
-        if app.mute & bit != 0 {
-            app.star_at = Some(app.now);
-            head.push(b" muted");
-            "* * turns it off"
-        } else {
-            head.push(b" unmuted");
-            ""
-        }
+        let muted = app.mute & bit != 0;
+        app.star_at = (muted || aprs).then_some(app.now);
+        head.push(if muted { b" muted" } else { b" unmuted" });
+        if muted || aprs { "* * turns it off" } else { "" }
     };
+    if aprs {
+        (app.set.aprs_mute, app.dirty) = (app.mute & bit != 0, true);
+    }
     app.toast = Some(crate::Note { head, body: Buf::from(body.as_bytes()), until: app.now.wrapping_add(crate::TOAST_MS) });
     app.toast_drawn = false;
     app.part = true;
@@ -327,6 +303,9 @@ fn quick_mute(app: &mut App) {
 /// V/M (Ferrite's toggle_vfo): a channel slot to its VFO, on the channel's frequency; a VFO back to the channel it
 /// was last on, else the first channel there is.
 fn toggle_vfo(app: &mut App) {
+    if app.chan_only() {
+        return;
+    }
     let a = app.active as usize;
     match app.slots[a].chan {
         Some(n) => {
@@ -375,19 +354,20 @@ pub(crate) fn step(app: &mut App, dir: i32, big: bool) {
     match sl.chan {
         Some(num) => {
             // the next channel in its zone (or among all, for one with no zone)
-            let z = app.store.get(num).map(|c| c.zone).unwrap_or(u16::MAX);
-            let n = app.store.zone_len(z) as i32;
+            let z = if sl.local { LOCAL } else { app.store.get(num).map(|c| c.zone).unwrap_or(u16::MAX) };
+            let n = app.zlen(z) as i32;
             let d = if big { dir * 10 } else { dir };
-            let next = app.store.place_of(z, num).and_then(|k| {
-                let t = (k as i32 + d).rem_euclid(n.max(1)) as usize;
-                app.store.zone_nums(z).nth(t)
-            });
-            if let Some(next) = next {
+            // (one that Local has lost since: from its nearest)
+            let t = (app.zpos(z, num).unwrap_or(0) as i32 + d).rem_euclid(n.max(1)) as usize;
+            if let Some(next) = app.znum(z, t) {
                 chans::tune(app, a, next);
+                app.slots[a as usize].local = sl.local;
+            } else if sl.local {
+                crate::local::refuse(app);
             }
         }
         None => {
-            let f = stepped(sl.f, if big { 100_000 } else if fm::vfo(app) { fm::step(app) } else { STEP_F[sl.step_now() as usize] }, dir);
+            let f = over_gap(stepped(sl.f, if big { 100_000 } else if fm::vfo(app) { fm::step(app) } else { STEP_F[sl.step_now() as usize] }, dir), dir > 0);
             if in_range(a, f) {
                 app.slots[a as usize].to(f);
                 app.push(Cmd::Tune { slot: a, f, mode: app.slots[a as usize].mode });
@@ -397,6 +377,7 @@ pub(crate) fn step(app: &mut App, dir: i32, big: bool) {
     app.part = true;
 }
 
+#[inline(never)]
 pub(crate) fn draw(app: &App, lcd: &mut AnyPanel<'_>, d: Draw) {
     if d == Draw::Full {
         all_dirty(app);
@@ -415,10 +396,13 @@ pub(crate) fn draw(app: &App, lcd: &mut AnyPanel<'_>, d: Draw) {
 /// The SSB patch on its way into the SI4732 (a second or two).
 const LOADING: &str = "loading";
 
+/// HOME-15.3: a muted slot that receives, drawn as "Muted" beside the RX.
+const RX_MUTED: &str = "RX muted";
+
 /// The card's state word at the top right, and its colour.
 pub(crate) fn state(app: &App, s: u8) -> (&'static str, u16) {
     if app.scan.on && s == app.active {
-        return if app.scan.hit { ("hit", GREEN) } else if app.scan.held { ("held", AMBER) } else { ("scanning", AMBER) };
+        return if app.live.rx[s as usize] { ("RX", GREEN) } else if app.scan.hit { ("hit", GREEN) } else if app.scan.held { ("held", AMBER) } else { ("scanning", AMBER) };
     }
     let bit = 1 << s;
     // HOME-15: off and muted; SQL-9: MON; WATCH-6: the watch paused
@@ -439,7 +423,7 @@ pub(crate) fn state(app: &App, s: u8) -> (&'static str, u16) {
         return ("seeking", AMBER);
     }
     if app.mute & bit != 0 {
-        return (if app.live.rx[s as usize] { "muted rx" } else { "muted" }, AMBER);
+        return (if app.live.rx[s as usize] { RX_MUTED } else { "Muted" }, AMBER);
     }
     match app.slots[s as usize].mode {
         // FM broadcast (the SI4732's): it has no squelch
@@ -452,7 +436,7 @@ pub(crate) fn state(app: &App, s: u8) -> (&'static str, u16) {
         _ => {}
     }
     if app.live.rx[s as usize] {
-        ("busy", GREEN)
+        ("RX", GREEN)
     } else if app.zones_on() {
         ("zone", SUB) // v0.60: its zone's channels looked at in turn
     } else {
@@ -470,6 +454,13 @@ pub(crate) fn state_words(app: &App, s: u8) -> (Buf<20>, u16) {
         for i in 0..heard.len() {
             b.push(&[heard.char(i)]);
         }
+        return (b, GREEN);
+    }
+    // DEC-25.1: CW heard, "CW QB3ABC"
+    let cw = &app.cw.of[s as usize].text;
+    if !cw.is_empty() {
+        let mut b = Buf::from(b"CW ");
+        b.push(cw.as_bytes());
         return (b, GREEN);
     }
     let mut b = Buf::from(st.as_bytes());
@@ -533,7 +524,7 @@ pub(crate) fn rds_under<'a>(app: &'a App, name: &Option<[u8; 16]>) -> (&'a [u8],
 
 /// The shift, or on the SI4732 below 30 MHz the step in its place.
 pub(crate) fn shift_or_step(sl: &Slot) -> Buf<12> {
-    if sl.hf() { Buf::from(STEPS[sl.step_now() as usize].as_bytes()) } else { sl.shift_chip() }
+    if sl.hf() { Buf::from(labels::choice(Item::Step, sl.step_now()).as_bytes()) } else { sl.shift_chip() }
 }
 
 /// A small card's middle, in the band `y` to `y + h`: the name (HOME-4: in 22 px when it fits 150 px, else the title font;
@@ -565,12 +556,31 @@ pub(crate) fn line(app: &App, lcd: &mut AnyPanel<'_>, r: usize, y: i32, card: bo
     let (x, end, bg) = if card { (14, 226, SURFACE) } else { (8, 232, BG) };
     let lf = if lc == VIOLET { &BODY_B } else { &BODY }; // (who has the APRS slot)
     canvas::banded(lcd, 8, y - 12, 224, 16, bg, |b| {
+        // HOME-4, SQL-9: receiving (or the monitor) in a frame on the active card, bold on the others (HOME-15.3: "Muted"
+        // left of it)
+        let muted = right == RX_MUTED.as_bytes();
+        let (mut end, mut right, mut c) = (end, right, c);
+        if muted {
+            (right, c) = (b"RX", GREEN);
+        }
+        if slot == Some(app.active) && core::ptr::eq(font, &BODY_B) && matches!(right, b"RX" | b"MON") {
+            end -= w::tag(b, end, y - 12, right, c, bg) + 8;
+            right = b"";
+        }
+        if muted {
+            if !right.is_empty() {
+                b.text4_aligned(end, y, Align::Right, right, font, c, bg);
+                end -= text4_width(right, font) + 8;
+            }
+            (right, c) = (b"Muted", AMBER);
+        }
+        let font = if muted { &BODY } else { font };
         let mut x = x;
         if let Some(s) = slot {
             w::badge(b, x, y - 11, s, s == app.active, bg);
             x += 20;
         }
-        b.text4(x, y, w::fit(left, lf, end - 6 - x - text4_width(right, font)), lf, lc, bg);
+        b.text4(x, y, w::fit_name(left, lf, end - 6 - x - text4_width(right, font)), lf, lc, bg);
         b.text4_aligned(end, y, Align::Right, right, font, c, bg);
     });
 }
@@ -581,26 +591,68 @@ pub(crate) fn level(app: &App, rssi: i16) -> Buf<12> {
 }
 
 /// A slot's first line: its letter, where it is, and its state at the right, with `level` the signal while it receives
-/// ("busy S9").
+/// ("RX S9").
 pub(crate) fn head(app: &App, lcd: &mut AnyPanel<'_>, r: usize, y: i32, card: bool, s: u8, level: bool) {
     let mut head = Buf::<28>::new();
     head_text(&app.store, &app.slots[s as usize], &mut head);
     let (mut st, sc) = state_words(app, s);
-    let mut font = &BODY;
-    if level && st.as_bytes() == b"busy" {
+    let rx = st.as_bytes() == b"RX";
+    let font = if rx || !level && matches!(st.as_bytes(), b"MON" | b"RX muted") { &BODY_B } else { &BODY };
+    if level && rx {
         st.push(b" ");
         st.push(self::level(app, app.live.rssi[s as usize]).as_bytes());
-        font = &BODY_B;
     }
     // APRS-17: who has slot C, in its colour
     let aprs = aprs_slot(app, s);
-    let left: (&[u8], u16) = if aprs { (b"APRS Mode", VIOLET) } else { (head.as_bytes(), if s == app.active { TEXT } else { SUB }) };
+    let whose: &[u8] = if app.kiss_set() { b"APRS KISS" } else if app.aprs_on() { b"APRS Mode" } else { b"Pager" };
+    let left: (&[u8], u16) = if aprs { (whose, VIOLET) } else { (head.as_bytes(), if s == app.active { TEXT } else { SUB }) };
     line(app, lcd, r, y, card, Some(s), left, st.as_bytes(), (font, sc));
 }
 
-/// Slot `s` is C, and APRS mode has it.
+/// Slot `s` is C, and APRS mode or Pager mode has it.
 fn aprs_slot(app: &App, s: u8) -> bool {
-    s as usize == crate::msgs::C && app.aprs_on()
+    s as usize == crate::msgs::C && app.holder().is_some()
+}
+
+/// Slot C in Pager mode: Ferrite's pager card (DEC-20.1), the pages shown since the start, the newest one, and whose are let
+/// through. (No power: nothing is ever sent there.)
+fn pager_card(app: &App, lcd: &mut AnyPanel<'_>, r: usize, y: i32, big: bool) {
+    let (p, f, cap) = (&app.pager, app.set.pocsag_freq, app.set.pocsag_cap);
+    // how many, the newest, how many weren't shown, whose: each under the other, but the count, and the small card's hidden
+    let mut t = [Buf::<32>::new(); 4];
+    if p.boot == 0 {
+        (t[0], t[1]) = (Buf::from(b"No pages yet"), Buf::from(b"Listening for pages"));
+    } else {
+        let _ = ufmt::uwrite!(t[0], "{} page{}", p.boot, if p.boot == 1 { "" } else { "s" });
+        // DEC-24.1: a named capcode's name in its place
+        t[1].push(p.name.as_bytes());
+        if p.name.is_empty() {
+            let _ = ufmt::uwrite!(t[1], "{}", p.last.0);
+        }
+        t[1].push(" \u{b7} ".as_bytes());
+        let s = app.now.wrapping_sub(p.last.1) / 1000;
+        age(&mut t[1], if s < 60 { s / 10 * 10 } else { s });
+    }
+    if p.hidden > 0 {
+        let _ = ufmt::uwrite!(t[2], "{} hidden{}", p.hidden, if big { ": empty or repeats" } else { "" });
+    }
+    if cap == 0 {
+        t[3] = Buf::from(if app.set.pocsag_named { b"Named capcodes" as &[u8] } else { b"Every capcode" });
+    } else {
+        let _ = ufmt::uwrite!(t[3], "Capcode {}", cap);
+    }
+    if !dirty(app, r, t.iter().fold(f, |h, t| h.rotate_left(5) ^ hash(&[t.as_bytes()]))) {
+        return;
+    }
+    let (top, h, l, at) = if big { (24, 96, 47, [65, 82, 116]) } else { (20, 46, 45, [60, 60, 0]) };
+    canvas::banded(lcd, 8, y + top, 224, h, SURFACE, |b| {
+        w::freq(b, 14, 130, y + l, f, &DIG_26, &DIG_17, FREQ, SUB, SURFACE);
+        b.text4_aligned(226, y + l, Align::Right, t[0].as_bytes(), &BODY_B, TEXT, SURFACE);
+        for (k, dy) in at.into_iter().enumerate().filter(|x| x.1 > 0) {
+            let (x, to) = if !big && k == 1 { (226, Align::Right) } else { (15, Align::Left) };
+            b.text4_aligned(x, y + dy, to, t[k + 1].as_bytes(), &BODY, SUB, SURFACE);
+        }
+    });
 }
 
 /// Slot C while APRS mode has it: Ferrite's APRS card (APRS-17) under its first line, without the beacon's lines (this radio
@@ -617,11 +669,17 @@ fn aprs_card(app: &App, lcd: &mut AnyPanel<'_>, r: usize, y: i32, big: bool) {
         age(b, if s < 60 { s / 10 * 10 } else { s });
     }
     let mut heard = Buf::<16>::new();
-    let _ = ufmt::uwrite!(heard, "{} heard", m.heard.n);
+    let _ = ufmt::uwrite!(heard, "{} heard", crate::heard::count(app));
     let mut hour = Buf::<16>::new();
-    let _ = ufmt::uwrite!(hour, " \u{b7} {} /hr", m.heard.list().iter().filter(|s| now.wrapping_sub(s.at) < 3600).count());
-    let me = app.me();
-    if !dirty(app, r, hash(&[&f.to_le_bytes(), heard.as_bytes(), hour.as_bytes(), rows[0].as_bytes(), rows[1].as_bytes(), rows[2].as_bytes(), &[m.unread], me.as_bytes()])) {
+    let _ = ufmt::uwrite!(hour, " \u{b7} {} /hr", m.heard.list().iter().filter(|s| now.wrapping_sub(s.at) < 3600).count() + crate::keep::hour(app));
+    // the last line: why nothing is sent; KISS's frames
+    let mut last = Buf::<32>::new();
+    if app.call().is_empty() || app.me().is_empty() && !app.kiss_set() {
+        last.push(b"No callsign: not answering");
+    } else if app.kiss_set() {
+        let _ = ufmt::uwrite!(last, "Sent {} \u{b7} Heard {}", m.kiss[0], m.kiss[1]);
+    }
+    if !dirty(app, r, hash(&[&f.to_le_bytes(), heard.as_bytes(), hour.as_bytes(), rows[0].as_bytes(), rows[1].as_bytes(), rows[2].as_bytes(), &[m.unread], last.as_bytes()])) {
         return;
     }
     let parts = |k: usize| {
@@ -672,9 +730,7 @@ fn aprs_card(app: &App, lcd: &mut AnyPanel<'_>, r: usize, y: i32, big: bool) {
             }
             k += 1;
         }
-        if me.is_empty() {
-            b.text4(15, y + 116, b"No callsign: not answering", &BODY, AMBER, SURFACE);
-        }
+        b.text4(15, y + 116, last.as_bytes(), &BODY, if last.as_bytes().starts_with(b"No") { AMBER } else { SUB }, SURFACE);
         b.text4_aligned(226, y + 116, Align::Right, b"LOW", &BODY, SUB, SURFACE);
     });
 }
@@ -697,7 +753,8 @@ pub(crate) fn card(app: &App, lcd: &mut AnyPanel<'_>, s: u8, y: i32, d: Draw) ->
     let r = 2 * s as usize;
     head(app, lcd, r, y + 15, true, s, false);
     if aprs_slot(app, s) {
-        aprs_card(app, lcd, r + 1, y, big);
+        let card = if app.aprs_on() { aprs_card } else { pager_card };
+        card(app, lcd, r + 1, y, big);
         return h;
     }
     let name = if d != Draw::Live { slot_name(app, s) } else { None };
@@ -707,6 +764,8 @@ pub(crate) fn card(app: &App, lcd: &mut AnyPanel<'_>, s: u8, y: i32, d: Draw) ->
         // for its text under them, as Ferrite's; two under a longer channel name
         let beside = bcast && name.as_ref().is_some_and(|n| text4_width(crate::store::trim(n), &NAME_26) <= BESIDE_W);
         if d != Draw::Live {
+            // HOME-19: how far the channel is, and which way
+            let near = sl.chan.filter(|_| !app.scan.on).map(|n| app.near(n)).unwrap_or_default();
             canvas::banded(lcd, 8, y + 20, 224, if beside { 38 } else { 58 }, SURFACE, |b| match &name {
                 Some(name) if beside => {
                     w::field(b, 14, BESIDE_W, y + 20, y + 56, y + 48, crate::store::trim(name), &w::st(&NAME_26, TEXT, SURFACE, Align::Left));
@@ -719,6 +778,7 @@ pub(crate) fn card(app: &App, lcd: &mut AnyPanel<'_>, s: u8, y: i32, d: Draw) ->
                     let (font, base) = if text4_width(nb, &NAME_26) <= 212 { (&NAME_26, y + 48) } else { (&NAME_22, y + 46) };
                     w::field(b, 14, 212, y + 20, y + 56, base, w::fit(nb, font, 212), &w::st(font, TEXT, SURFACE, Align::Left));
                     w::freq(b, 14, 226, y + if bcast { 72 } else { 74 }, f, &DIG_17, &DIG_17, SUB, SUB, SURFACE);
+                    b.text4_aligned(226, y + 72, Align::Right, near.as_bytes(), &BODY, SUB, SURFACE);
                 }
                 None => {
                     w::freq(b, 14, 226, y + 72, f, &DIG_46, &DIG_28, FREQ, SUB, SURFACE);
@@ -742,15 +802,17 @@ pub(crate) fn card(app: &App, lcd: &mut AnyPanel<'_>, s: u8, y: i32, d: Draw) ->
             w::chip_slot(lcd, w::SLOT_SHIFT, y + 82, shift.as_bytes(), TEXT, LINE, SURFACE);
             w::chip_slot(lcd, w::SLOT_POWER, y + 82, power.as_bytes(), TEXT, LINE, SURFACE);
         }
-        if dirty(app, r + 1, hash(&[&rssi.to_le_bytes()])) {
+        // HOME-6, SQL-12.3: green while the squelch is open (what has none is always heard)
+        let open = app.live.rx[s as usize] || bcast || sl.hf();
+        if dirty(app, r + 1, hash(&[&rssi.to_le_bytes(), &[open as u8]])) {
             // the number in the bars' place
-            let (x, al) = if app.set.smeter_dbm {
-                (15, Align::Left)
+            let (x, al, c) = if app.set.smeter_dbm {
+                (15, Align::Left, if open { GREEN } else { TEXT })
             } else {
-                meter(lcd, 15, y + 108, w::meter_level(rssi), SURFACE);
-                (198, Align::Right)
+                meter(lcd, 15, y + 108, w::meter_level(rssi), open, SURFACE);
+                (198, Align::Right, TEXT)
             };
-            w::field(lcd, x, 226 - x, y + 103, y + 119, y + 114, level(app, rssi).as_bytes(), &w::st(&BODY_B, TEXT, SURFACE, al));
+            w::field(lcd, x, 226 - x, y + 103, y + 119, y + 114, level(app, rssi).as_bytes(), &w::st(&BODY_B, c, SURFACE, al));
         }
     } else {
         if d != Draw::Live {

@@ -93,3 +93,17 @@ fn am_and_an_open_squelch_are_the_chips() {
     assert_eq!(g.step(0, 0x0480 | NEAR, Some(42), || panic!("not read")), 0x0480 | NEAR);
     assert_eq!(g.step(5, 0x0480 | NEAR | OPEN, Some(42), || 70), 0x0480 | NEAR);
 }
+
+/// An over begun while the scan's quick squelch is set: the radio chip is set up again after it, not reset, and what is read back then
+/// is the scan's delay, no slot's. Until v0.90 every slot kept it from there on, and its squelch opened with no delay.
+#[test]
+fn the_scans_delay_is_never_taken_for_the_chips() {
+    use rt880_app::gate::{own_delay, SCAN_OPEN_DELAY};
+    let fresh = own_delay(0x4A3C, 0x4A00); // the start: as the chip has it
+    assert_eq!(fresh, 0x4A3C);
+    // the level's own number is in the lower byte
+    for go in [0x00, 0x32, 0x3C, 0xFF] {
+        assert_eq!(own_delay(SCAN_OPEN_DELAY | go, fresh), fresh);
+        assert_eq!(own_delay(0x4A00 | go, fresh), 0x4A00 | go);
+    }
+}

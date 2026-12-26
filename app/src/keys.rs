@@ -73,9 +73,8 @@ impl Key {
     }
 
     pub fn name(self) -> &'static str {
-        const D: [&str; 10] = ["0", "1", "2", "3", "4", "5", "6", "7", "8", "9"];
         match self {
-            Key::Digit(d) => D[(d % 10) as usize],
+            Key::Digit(d) => "0123456789".get((d % 10) as usize..(d % 10) as usize + 1).unwrap_or(""),
             Key::Menu => "MENU",
             Key::Exit => "EXIT",
             Key::Up => "UP",

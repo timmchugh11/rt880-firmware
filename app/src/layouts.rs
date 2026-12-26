@@ -11,7 +11,7 @@ use crate::draw::*;
 use crate::home::{card, head, line, middle, rds_under, shift_or_step, slot_name, state_words};
 use crate::model::*;
 use crate::scope::{dirty, graph, hash, Graph};
-use crate::{App, Screen};
+use crate::{labels, App, Screen};
 use ferrite_ui::canvas;
 use ferrite_ui::fonts::BODY;
 use ferrite_ui::gfx::*;
@@ -82,7 +82,7 @@ fn sweep(app: &App) -> Result<ScopeReq, &'static str> {
 
 /// The strip's sweep, for the radio side to do while the receiver rests; None while the strip isn't to be seen.
 pub(crate) fn strip(app: &App) -> Option<ScopeReq> {
-    if app.cur().s == Screen::Home && app.vals[Item::Layout as usize] == 1 && !app.dark() { sweep(app).ok() } else { None }
+    if app.cur().s == Screen::Home && app.vals[Item::Layout as usize] == 1 && !app.dark() && !app.low_power() { sweep(app).ok() } else { None }
 }
 
 /// Single + scope: home's own large card for the active slot, its step and squelch under it (Ferrite's layout has them
@@ -101,7 +101,7 @@ pub(crate) fn single(app: &App, lcd: &mut AnyPanel<'_>, d: Draw) {
         right.push(if app.live.stereo { b"STEREO" } else { b"" });
     } else {
         left.push(b"Step ");
-        left.push(STEPS[sl.step_now() as usize].as_bytes());
+        left.push(labels::choice(Item::Step, sl.step_now()).as_bytes());
         if !sl.hf() {
             let _ = ufmt::uwrite!(right, "Squelch {}", sl.sq);
         }
@@ -164,7 +164,7 @@ pub(crate) fn activity(app: &App, lcd: &mut AnyPanel<'_>, d: Draw) {
             let mut right = Buf::<12>::new();
             // the mode, then in Ferrite's column (HOME-4) the tone, the shift after it; a scan's last hit; a broadcast's text
             let mut sub = Buf::<80>::new();
-            let mut end = if sl.hf() { "RX" } else { POWER[sl.power as usize] };
+            let mut end = if sl.hf() { "RX" } else { labels::choice(Item::Power, sl.power) };
             sub.push(mode_name(sl.mode).as_bytes());
             while sub.len() < 5 {
                 sub.push(b" ");
@@ -172,9 +172,9 @@ pub(crate) fn activity(app: &App, lcd: &mut AnyPanel<'_>, d: Draw) {
             if active && app.scan.on {
                 let _ = ufmt::uwrite!(right, "{} hits", app.scan.hits);
                 end = "";
-                if app.scan.hits > 0 && app.scan.last[0] != sl.f {
+                if let Some(h) = crate::scan::hit_at(app, 0).filter(|h| h.f != sl.f) {
                     sub.push(b"last ");
-                    sub.push(w::freq3(app.scan.last[0]).as_bytes());
+                    sub.push(w::freq3(h.f).as_bytes());
                 }
             } else {
                 if name.is_some() {

@@ -2,7 +2,8 @@
 use crate::draw::*;
 use crate::keys::{Ev, Key};
 use crate::model::*;
-use crate::{helptext, App, Screen};
+use crate::{helptext, labels, App, Screen};
+use ferrite_core::msg::GpsState;
 use ferrite_ui::canvas;
 use ferrite_ui::fonts::{BODY, SBAR_H, TITLE};
 use ferrite_ui::gfx::*;
@@ -20,9 +21,10 @@ const HELP_ROWS: usize = 15;
 
 const LICENCE: &[u8] = b"Experimental. Built from Ferrite, not supported by it. PolyForm Noncommercial 1.0.0. Required Notice: Copyright 2026 Alex Harvey (https://ferritefw.dev)";
 
+#[inline(never)]
 pub(crate) fn key(app: &mut App, ev: Ev) {
     let n = match app.cur().s {
-        Screen::Status => STATUS_N,
+        Screen::Status => rows(app),
         Screen::Help => helptext::KEYS_N,
         _ => ABOUT_N,
     };
@@ -35,6 +37,11 @@ pub(crate) fn key(app: &mut App, ev: Ev) {
     }
 }
 
+/// (with a GPS receiver there is its row too)
+fn rows(app: &App) -> usize {
+    STATUS_N + app.gps.seen as usize
+}
+
 fn status_row(app: &App, i: usize) -> (&'static str, Buf<24>) {
     let mut v = Buf::<24>::new();
     let l = match i {
@@ -44,11 +51,11 @@ fn status_row(app: &App, i: usize) -> (&'static str, Buf<24>) {
             "Transmit"
         }
         1 => {
-            v.push(REGIONS[(app.vals[Item::Region as usize] as usize).min(REGIONS.len() - 1)].as_bytes());
+            v.push(labels::choice(Item::Region, app.vals[Item::Region as usize]).as_bytes());
             "Region"
         }
         2 => {
-            v.push(WATCH[app.vals[Item::Watch as usize] as usize].as_bytes());
+            v.push(labels::choice(Item::Watch, app.vals[Item::Watch as usize]).as_bytes());
             "Watch"
         }
         3 => {
@@ -56,7 +63,7 @@ fn status_row(app: &App, i: usize) -> (&'static str, Buf<24>) {
             "Scan"
         }
         4 => {
-            v.push(BATT_SAVE[app.vals[Item::BattSave as usize] as usize].as_bytes());
+            v.push(if app.low_power() { "Low Power Mode" } else { labels::choice(Item::BattSave, app.vals[Item::BattSave as usize]) }.as_bytes());
             "Battery Save"
         }
         5 => {
@@ -73,13 +80,16 @@ fn status_row(app: &App, i: usize) -> (&'static str, Buf<24>) {
                 Some(m) => {
                     let (h, mm) = (m / 60, m % 60);
                     v.push(&[b'0' + (h / 10) as u8, b'0' + (h % 10) as u8, b':', b'0' + (mm / 10) as u8, b'0' + (mm % 10) as u8]);
+                    if app.gps.clock {
+                        v.push(b", from the GPS");
+                    }
                 }
                 None => v.push(b"not set (Console sets it)"),
             }
             "Clock"
         }
         8 => {
-            v.push(THEMES[app.vals[Item::Theme as usize] as usize].as_bytes());
+            v.push(labels::choice(Item::Theme, app.vals[Item::Theme as usize]).as_bytes());
             "Theme"
         }
         9 => {
@@ -93,6 +103,17 @@ fn status_row(app: &App, i: usize) -> (&'static str, Buf<24>) {
         SSB_ROW => {
             v.push(crate::ssb::text(app.ssb.state).as_bytes());
             "SSB patch"
+        }
+        STATUS_N => {
+            let (s, n) = app.gps_state();
+            match s {
+                GpsState::Off => v.push(b"Off"),
+                GpsState::Searching => v.push(b"Searching"),
+                GpsState::Fix => {
+                    let _ = ufmt::uwrite!(v, "Fix \u{b7} {} sats", n);
+                }
+            }
+            "GPS"
         }
         // v0.44: the stack's high-water mark (SBAR-23's measurement), of its room
         _ => {
@@ -126,12 +147,14 @@ fn about_row(app: &App, i: usize) -> (&'static str, Buf<24>) {
         5 if no_fonts => ("SPI flash", "Fonts missing"), // names or digits draw in a plain one (fonts.rs)
         5 => ("SPI flash", "4 MB"),
         6 => ("Calibration", "Factory, read only"),
-        _ => ("UI", "ferrite-ui 0.9.17"),
+        // (its release and the commits since: Cargo.toml's pin)
+        _ => ("UI", "ferrite-ui 0.9.18+312"),
     };
     v.push(s.as_bytes());
     (l, v)
 }
 
+#[inline(never)]
 pub(crate) fn draw(app: &App, lcd: &mut AnyPanel<'_>, d: Draw) {
     match app.cur().s {
         Screen::KeyTest => keytest(app, lcd, d),
@@ -145,7 +168,7 @@ fn list(app: &App, lcd: &mut AnyPanel<'_>, d: Draw, about: bool) {
     if d == Draw::Live && about {
         return;
     }
-    let n = if about { ABOUT_N } else { STATUS_N };
+    let n = if about { ABOUT_N } else { rows(app) };
     let sel = app.cur().sel as usize;
     for i in 0..n {
         let (l, v) = if about { about_row(app, i) } else { status_row(app, i) };

@@ -1,22 +1,29 @@
 [workspace]
 resolver = "2"
-members = ["app", "sim", "radio"]
+members = ["app", "sim", "radio", "ferrite-ui"]
 # The Console link tests are a workspace of their own (linktest/Cargo.toml): they build against Console's Ferrite.
 exclude = ["linktest"]
 # The radio's build is for its own target only: `python tools/build.py` tests, builds and checks it.
 default-members = ["app", "sim"]
 
 [workspace.dependencies]
-# Ferrite's UI libraries, unchanged, pinned to a release tag. Bump the tag to follow Ferrite.
-ferrite-ui = { git = "https://github.com/FerriteFW/ferrite", tag = "v0.9.17" }
+# Ferrite's libraries, pinned to a release tag. Bump the tag to follow Ferrite. ferrite-ui is a copy with a few changes for
+# the RT-880's small flash (ferrite-ui/README.md), for every crate here, Ferrite's own too; the others are unchanged.
+ferrite-ui = { git = "https://github.com/FerriteFW/ferrite", rev = "311d29e20f885c1f85a536abcf5fffda45d5f94f" }
 # The link codec (ferrite-core) and the records' types and byte order (ferrite-app: Settings, Channel, ZoneCfg and
 # their Persist), the same code Console decodes them with.
-ferrite-core = { git = "https://github.com/FerriteFW/ferrite", tag = "v0.9.17" }
-ferrite-app = { git = "https://github.com/FerriteFW/ferrite", tag = "v0.9.17", default-features = false }
+ferrite-core = { git = "https://github.com/FerriteFW/ferrite", rev = "311d29e20f885c1f85a536abcf5fffda45d5f94f" }
+ferrite-app = { git = "https://github.com/FerriteFW/ferrite", rev = "311d29e20f885c1f85a536abcf5fffda45d5f94f", default-features = false }
 ufmt = "0.2"
+# The decoders' own crates: CW decode, POCSAG.
+udsp = { git = "https://github.com/FerriteFW/ferrite", rev = "311d29e20f885c1f85a536abcf5fffda45d5f94f" }
+upocsag = { git = "https://github.com/FerriteFW/ferrite", rev = "311d29e20f885c1f85a536abcf5fffda45d5f94f" }
 # The SI4732 driver and its bus traits (v0.25), from the same release.
-si4732 = { git = "https://github.com/FerriteFW/ferrite", tag = "v0.9.17" }
-uradio-bus = { git = "https://github.com/FerriteFW/ferrite", tag = "v0.9.17" }
+si4732 = { git = "https://github.com/FerriteFW/ferrite", rev = "311d29e20f885c1f85a536abcf5fffda45d5f94f" }
+uradio-bus = { git = "https://github.com/FerriteFW/ferrite", rev = "311d29e20f885c1f85a536abcf5fffda45d5f94f" }
+
+[patch."https://github.com/FerriteFW/ferrite"]
+ferrite-ui = { path = "ferrite-ui" }
 
 [profile.release]
 opt-level = "z"

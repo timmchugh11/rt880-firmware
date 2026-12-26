@@ -24,14 +24,20 @@
 //! The stock bootloader runs before this on every power-on: holding PTT at power-on enters it, and Radtel's own
 //! updater puts any other application back.
 use core::mem::MaybeUninit;
-use core::ptr::{addr_of_mut, read_volatile, write_volatile};
-use core::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering::{Acquire, Relaxed, Release}};
+use core::ptr::{addr_of, addr_of_mut, read_volatile, write_volatile};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU8, AtomicUsize, Ordering::{Acquire, Relaxed, Release}};
 use cortex_m_rt::{entry, exception, ExceptionFrame};
 use ferrite_ui::panel::Panel;
+use rt880_app::decoders::{Decoder, Kind};
 use rt880_app::link::{Link, Port};
 use rt880_app::model::bk_receives;
 use rt880_app::store::{owned, Done, Flash, FAULT};
 use rt880_app::{fonts, App, Ev, Key, Live};
+
+mod gps;
+mod whole;
+mod xb;
+use rt880_app::model::XB_TX_ENABLED;
 
 #[inline(always)]
 fn rd(a: u32) -> u32 {
@@ -117,7 +123,7 @@ fn clocks_135() -> bool {
 }
 
 // Before the runtime starts (cortex-m-rt's __pre_init): no interrupts (the bootloader's could still be live),
-// SysTick stopped, and this image's vector table (APP_BASE at VTOR).
+// SysTick stopped, this image's vector table (APP_BASE at VTOR), then whole.rs's first check.
 core::arch::global_asm!(
     ".section .text.__pre_init,\"ax\",%progbits",
     ".global __pre_init",
@@ -131,8 +137,9 @@ core::arch::global_asm!(
     "ldr r0, =0xE000ED08",
     "ldr r1, =0x08002800",
     "str r1, [r0]",
-    "bx lr",
+    "b {first}",
     ".ltorg",
+    first = sym whole::first,
 );
 const _: () = assert!(APP_BASE == 0x0800_2800 && SYST_CSR == 0xE000_E010 && VTOR == 0xE000_ED08);
 
@@ -191,28 +198,42 @@ fn now() -> u32 {
     unsafe { (*addr_of_mut!(CLOCK)).now() }
 }
 
-/// v0.53: the core asleep until something needs it: a byte on the cable, or SysTick, 10 ms at the most. The clocks and
-/// every peripheral run on. SysTick counts while the core sleeps, so it says how long that was.
+/// v0.53: the core asleep until something needs it: a byte on the cable, a packet heard, or SysTick, 10 ms at the most. The
+/// clocks and every peripheral run on. SysTick counts while the core sleeps, so it says how long that was.
+///
+/// v0.90: asleep again after an interrupt that brings none of those. The audio's samples come 24,000 times a second: with APRS
+/// mode on each one ended the sleep and started a pass of the main loop, so the core was busy 93 % of the time, nearly all of
+/// it with those passes.
 fn idle() {
     const PERIOD_MS: u32 = TICK_MS;
     if rd(SYST_CSR) & 1 == 0 {
         return; // nothing to wake it
     }
     let period = hz() / 1000 * PERIOD_MS;
-    // SAFETY: interrupts held off so that a byte that comes now still ends the wait (WFI wakes on a pending one)
-    unsafe { core::arch::asm!("cpsid i") };
-    if RX_HEAD.load(Relaxed) == RX_TAIL.load(Relaxed) {
+    let mut was = rd(SYST_CVR);
+    loop {
+        // SAFETY: interrupts held off so that a byte that comes now still ends the wait (WFI wakes on a pending one)
+        unsafe { core::arch::asm!("cpsid i") };
         let (c0, v0) = (rd(CYCCNT), rd(SYST_CVR));
-        unsafe { core::arch::asm!("dsb", "wfi", "isb") };
-        let (v1, c1) = (rd(SYST_CVR), rd(CYCCNT));
-        let real = if v0 >= v1 { v0 - v1 } else { v0 + period - v1 };
-        // on this chip the cycle counter counts on in sleep (measured: nothing lost); made up for should it ever not
-        let lost = real.saturating_sub(c1.wrapping_sub(c0));
-        IDLE_CYCLES.fetch_add(real, Relaxed);
-        // SAFETY: one thread; interrupts don't touch the clock
-        unsafe { (*addr_of_mut!(CLOCK)).slept += lost };
+        // (it counts down: up again is a tick, while the interrupt before was served)
+        let more = v0 <= was && RX_HEAD.load(Relaxed) == RX_TAIL.load(Relaxed) && PACKET_HEAD.load(Relaxed) == PACKET_TAIL.load(Relaxed);
+        was = v0;
+        if more {
+            unsafe { core::arch::asm!("dsb", "wfi", "isb") };
+            let c1 = rd(CYCCNT);
+            was = rd(SYST_CVR);
+            let real = if v0 >= was { v0 - was } else { v0 + period - was };
+            // on this chip the cycle counter counts on in sleep (measured: nothing lost); made up for should it ever not
+            let lost = real.saturating_sub(c1.wrapping_sub(c0));
+            IDLE_CYCLES.fetch_add(real, Relaxed);
+            // SAFETY: one thread; interrupts don't touch the clock
+            unsafe { (*addr_of_mut!(CLOCK)).slept += lost };
+        }
+        unsafe { core::arch::asm!("cpsie i", "isb") };
+        if !more || was > v0 {
+            break;
+        }
     }
-    unsafe { core::arch::asm!("cpsie i") };
     let _ = now(); // taken in at once
     let c = IDLE_CYCLES.load(Relaxed);
     IDLE_MS.fetch_add(c / (hz() / 1000), Relaxed);
@@ -490,6 +511,7 @@ extern "C" {
 #[no_mangle]
 pub static __INTERRUPTS: [Vector; 104] = {
     let mut v = [Vector { handler: DefaultHandler }; 104];
+    v[gps::IRQ as usize] = Vector { handler: gps::irq };
     v[54] = Vector { handler: tmr6_irq };
     v[71] = Vector { handler: usart6_irq };
     v
@@ -514,6 +536,7 @@ fn irq_on() {
         write_volatile(0xE000_ED23 as *mut u8, 0);
         write_volatile((0xE000_E400u32 + 54) as *mut u8, 0x40);
         write_volatile((0xE000_E400u32 + 71) as *mut u8, 0x80);
+        write_volatile((0xE000_E400u32 + gps::IRQ) as *mut u8, 0x80);
         write_volatile(0xE000_ED22 as *mut u8, PENDSV_PRIO);
     }
     TX_LIVE.store(true, Relaxed);
@@ -687,6 +710,16 @@ impl Panel for Lcd {
 
 /// The green LED (PA13; also SWDIO, unused here).
 const LED_GREEN: Pin = Pin(PA, 13);
+/// The red LED (PA14; also SWCLK), and the key light (PA9 through R531: the schematic's, not tried on the radio yet).
+const LED_RED: Pin = Pin(PA, 14);
+const KEY_LIGHT: Pin = Pin(PA, 9);
+
+/// The LEDs (0 7 6) and the key light (0 7 4 5), `App::lamps`'s bits. The key light is never on while keyed.
+fn lamps(b: u8) {
+    LED_GREEN.set(b & 1 != 0);
+    LED_RED.set(b & 2 != 0);
+    KEY_LIGHT.set(b & 4 != 0);
+}
 
 fn say(parts: &[&[u8]]) {
     let mut u = Uart;
@@ -724,9 +757,9 @@ fn delay_us(us: u32) {
     while rd(CYCCNT).wrapping_sub(c0) < n {}
 }
 
-/// What may be erased and programmed: the store's, and the name fonts' area.
+/// What may be erased and programmed: the store's, the name fonts' area and the pages' (overlay.rs).
 fn may_write(a: u32, len: u32) -> bool {
-    owned(a, len) || fonts::ours(a, len)
+    owned(a, len) || fonts::ours(a, len) || rt880_app::overlay::ours(a, len)
 }
 
 impl SpiFlash {
@@ -856,6 +889,11 @@ fn font_read(a: u32, b: &mut [u8]) -> bool {
     fonts::at(a, b.len()).map(|a| SpiFlash.read(a, b)).is_some()
 }
 
+/// The text fonts' reader (overlay.rs), the same way.
+fn text_read(n: u32, off: u32, b: &mut [u8]) -> bool {
+    rt880_app::overlay::font_at(n, off).map(|a| SpiFlash.read(a, b)).is_some()
+}
+
 // ---- The keys ----
 
 const MAP: [Key; 16] = [
@@ -905,13 +943,7 @@ fn scan() -> u32 {
     if !PTT.high() {
         bits |= 1 << 16;
     }
-    match adc_keyin() {
-        2000..=2700 => bits |= 1 << 17, // SIDE1 (2453)
-        700..=1999 => bits |= 1 << 18, // SIDE2 (1307)
-        2701..=3500 => bits |= 1 << 19, // ALARM (2988); at rest about 4087
-        _ => {}
-    }
-    bits
+    bits | rt880_app::model::side_keys(adc_keyin()) << 17
 }
 
 /// A wait while the dialler sends: false as soon as EXIT is down.
@@ -1063,11 +1095,18 @@ const SLOT_AT: u32 = 0x0800_2800;
 const PTT_PIN: u32 = 6;
 
 fn enter_loader() -> ! {
-    listen_on(false, false);
+    listen_on(false, Kind::Off);
     uart_rate(rt880_app::link::REST_BAUD);
     TX_LIVE.store(false, Relaxed);
     tx_kill();
     AF_MUTE.set(false);
+    rt880_app::overlay::off(); // the bootloader starts the image it wrote by a jump: no protection of ours goes along
+    start_loader()
+}
+
+/// The bootloader, with PTT held for it: no static of this firmware is used here (whole.rs).
+#[inline(never)]
+fn start_loader() -> ! {
     PTT.output(false);
     let wpr = PTT.base() + 0x1C;
     wr(wpr, 0x1_0000 | 1 << PTT_PIN);
@@ -1181,21 +1220,23 @@ const TX_A2_FIRST_LIMIT_MS: u32 = 10_000;
 
 /// v0.38, the transmitted sub-tone, as the BK4819's sub-tone block sends it (the receive set-up's values, REG_51 bit
 /// 15 on): CTCSS mode, gain 74, REG_07 the tone's word; DCS 23-bit with auto bandwidths, gain 51, REG_07 the 134.4
-/// Hz bit rate, REG_08 the codeword in two halves, an inverted code as the codeword's complement. 0: none.
-fn tx_subtone(t: u16) -> bool {
+/// Hz bit rate, REG_08 the codeword in two halves, an inverted code as the codeword's complement. 0: none. `c`: which chip.
+/// `level`: Subtone level (0 8 8 1), a place in `SUB_GAIN`.
+fn tx_subtone(c: usize, t: u16, level: u8) -> bool {
+    let (ctcss, dcs) = rt880_app::model::SUB_GAIN[(level as usize).min(2)];
     match t {
-        0 => bk_write(0, 0x51, 0x0000),
+        0 => bk_write(c, 0x51, 0x0000),
         t if t & 0x8000 != 0 => {
             let mut w = dcs_codeword(t & 0x1FF);
             if t & 0x4000 != 0 {
                 w ^= 0x7F_FFFF;
             }
-            bk_write(0, 0x51, 0x8000 | 0x0333)
-                && bk_write(0, 0x07, 0x0AD7)
-                && bk_write(0, 0x08, (w & 0xFFF) as u16)
-                && bk_write(0, 0x08, 0x8000 | (w >> 12 & 0xFFF) as u16)
+            bk_write(c, 0x51, 0x8000 | 0x0300 | dcs)
+                && bk_write(c, 0x07, 0x0AD7)
+                && bk_write(c, 0x08, (w & 0xFFF) as u16)
+                && bk_write(c, 0x08, 0x8000 | (w >> 12 & 0xFFF) as u16)
         }
-        t => bk_write(0, 0x51, 0x8000 | 1 << 12 | 74) && bk_write(0, 0x07, ctc_word(t)),
+        t => bk_write(c, 0x51, 0x8000 | 1 << 12 | ctcss) && bk_write(c, 0x07, ctc_word(t)),
     }
 }
 
@@ -1303,24 +1344,52 @@ fn wait_us(us: u32) {
     }
 }
 
-/// SND-3 (Ferrite's key beep): `hz_` for `ms` on the tone line. The amp must be on and awake (`Rx::beep`).
-fn tone(hz_: u32, ms: u32) {
-    let half = 500_000 / hz_.max(1);
+/// The sound `s` (`App::sound`) on the speaker's tone line, its notes against the clock so that what a wait takes doesn't add
+/// up. The amp must be on and awake. False: a key pressed meanwhile ended it, or, with `ptt` (talk permit), PTT let go.
+fn play(app: &App, s: u8, ptt: bool) -> bool {
     let listening = LISTENING.load(Relaxed);
     if listening {
-        BEEPING.store(u32::MAX, Relaxed); // the line is the beep's: silence to the PC
+        BEEPING.store(u32::MAX, Relaxed); // the line is the sound's: silence to the PC
         TONE.output(false);
     }
-    for _ in 0..ms * 1000 / (2 * half) {
-        TONE.set(true);
-        wait_us(half);
-        TONE.set(false);
-        wait_us(half);
+    let (us, down) = (hz() / 1_000_000, scan());
+    let until = |t: u32| {
+        // (bounded, should the counter stop)
+        let mut k = 0u32;
+        while (t.wrapping_sub(rd(CYCCNT)) as i32) > 0 && k < hz() / 16 {
+            uart_poll();
+            k += 1;
+        }
+    };
+    let (mut at, mut look, mut i, mut whole) = (rd(CYCCNT), 0, 0, true);
+    let mut end = at;
+    while let Some((f, long, pulse)) = app.sound(s, i).filter(|_| whole) {
+        end = end.wrapping_add(long * us);
+        // (a silence in steps of 5 ms)
+        let period = if f == 0 { 5000 * us } else { hz() / f as u32 };
+        while whole && (end.wrapping_sub(at) as i32) > 0 {
+            if f != 0 {
+                TONE.set(true);
+                until(at.wrapping_add(period / 1000 * pulse as u32));
+                TONE.set(false);
+            }
+            at = at.wrapping_add(period);
+            look += period / us;
+            if look >= 10_000 {
+                look = 0;
+                beat();
+                let k = scan();
+                whole = if ptt { k & 1 << 16 != 0 && TX_ARMED.load(Relaxed) } else { k & !down == 0 };
+            }
+            until(at);
+        }
+        i += 1;
     }
     if listening {
         analog(TONE);
         BEEPING.store(10, Relaxed); // and 20 ms for the line to settle
     }
+    whole
 }
 
 // ---- Listen (v0.59, LINK-13): the receive audio to Console ----
@@ -1351,12 +1420,21 @@ fn analog(p: Pin) {
     modify(b, 3 << (2 * n), 3 << (2 * n));
 }
 
-fn listen_on(console: bool, packets: bool) {
-    let who = console as u32 | (packets as u32) << 1;
-    if who == LISTENERS.load(Relaxed) {
+fn listen_on(console: bool, decoder: Kind) {
+    let who = console as u32 | (decoder as u32) << 1;
+    let was = LISTENERS.load(Relaxed);
+    if who == was {
         return;
     }
-    // one more or one fewer: stopped, and started again for those there are
+    if who ^ was == 1 && decoder != Kind::Off {
+        // Console beside a decoder: that one goes on (a page being received isn't cut)
+        if console {
+            // SAFETY: PendSV looks at it only while LISTENERS says so
+            unsafe { (*addr_of_mut!(LISTEN)).write(rt880_app::listen::Listen::new()) };
+        }
+        return LISTENERS.store(who, Release);
+    }
+    // another decoder: stopped, and started again for those there are
     if LISTENING.load(Relaxed) {
         wr(TMR6, 0);
         wr(TMR6 + 0x0C, 0);
@@ -1377,8 +1455,11 @@ fn listen_on(console: bool, packets: bool) {
         // SAFETY: the timer is off and PendSV has run dry: nothing else has them
         unsafe {
             (*addr_of_mut!(LISTEN)).write(rt880_app::listen::Listen::new());
-            (*addr_of_mut!(MODEM)).write(rt880_app::packet::Modem::new());
+            (&mut *addr_of_mut!(DECODER)).set(decoder);
         }
+        // what the last one found that nobody took: another decoder's
+        PACKET_TAIL.store(PACKET_HEAD.load(Relaxed), Relaxed);
+        MORSE_TAIL.store(MORSE_HEAD.load(Relaxed), Relaxed);
         wr(TMR6 + 0x28, 0);
         wr(TMR6 + 0x2C, hz() / 2 / rt880_app::listen::SAMPLE_HZ - 1); // the timer clock: half the core's
         wr(TMR6 + 0x14, 1);
@@ -1393,10 +1474,10 @@ fn listen_on(console: bool, packets: bool) {
     }
 }
 
-// ---- APRS (docs/APRS.md): packets out of the same samples ----
+// ---- The decoders (docs/DECODERS.md, docs/APRS.md): out of the same samples, one at a time ----
 
-static mut MODEM: MaybeUninit<rt880_app::packet::Modem> = MaybeUninit::uninit();
-/// The line has the APRS slot's audio on it now, squelch or not; packet tones are on the channel.
+static mut DECODER: Decoder = Decoder::Off;
+/// The line has the decoder's audio on it now (APRS mode's: squelch or not); packet tones are on the channel.
 static TAP: AtomicBool = AtomicBool::new(false);
 static PACKET_TONES: AtomicBool = AtomicBool::new(false);
 /// Frames heard, from PendSV to the main loop: their length first. (One that finds it full is lost: its sender tries again.)
@@ -1406,6 +1487,33 @@ static PACKET_HEAD: AtomicUsize = AtomicUsize::new(0);
 #[cfg(feature = "tx-bench")]
 static PACKET_AT: AtomicU32 = AtomicU32::new(0);
 static PACKET_TAIL: AtomicUsize = AtomicUsize::new(0);
+/// Morse characters, the same way: a second's worth at 40 words a minute.
+static MORSE: [AtomicU8; 16] = [const { AtomicU8::new(0) }; 16];
+static MORSE_HEAD: AtomicUsize = AtomicUsize::new(0);
+static MORSE_TAIL: AtomicUsize = AtomicUsize::new(0);
+
+/// What the decoder found, from PendSV.
+fn found_put(f: &[u8]) {
+    if LISTENERS.load(Relaxed) >> 1 != Kind::Cw as u32 {
+        return packet_put(f);
+    }
+    let h = MORSE_HEAD.load(Relaxed);
+    let next = (h + 1) % MORSE.len();
+    if next != MORSE_TAIL.load(Acquire) {
+        MORSE[h].store(f[0], Relaxed);
+        MORSE_HEAD.store(next, Release);
+    }
+}
+
+/// The Morse character heard next.
+fn morse_take() -> Option<u8> {
+    let t = MORSE_TAIL.load(Relaxed);
+    (t != MORSE_HEAD.load(Acquire)).then(|| {
+        let c = MORSE[t].load(Relaxed);
+        MORSE_TAIL.store((t + 1) % MORSE.len(), Release);
+        c
+    })
+}
 
 fn packet_put(f: &[u8]) {
     let (h, n) = (PACKET_HEAD.load(Relaxed), f.len().min(rt880_app::packet::FRAME_MAX));
@@ -1452,30 +1560,33 @@ fn PendSV() {
         if (RAW_HEAD.load(Acquire) + RAW - t) % RAW < CHUNK {
             break;
         }
-        // SAFETY: a whole chunk the timer has left; LISTEN is made before the timer runs, and PendSV's alone while it does
-        let (raw, l, m) = unsafe { (&*(addr_of_mut!(RAW_BUF) as *const u16).add(t).cast::<[u16; CHUNK]>(), (*addr_of_mut!(LISTEN)).assume_init_mut(), (*addr_of_mut!(MODEM)).assume_init_mut()) };
+        // SAFETY: a whole chunk the timer has left; LISTEN and DECODER are made before the timer runs, and PendSV's alone while
+        // it does
+        let (raw, d) = unsafe { (&*(addr_of_mut!(RAW_BUF) as *const u16).add(t).cast::<[u16; CHUNK]>(), &mut *addr_of_mut!(DECODER)) };
         let b = BEEPING.load(Relaxed);
         if b != 0 && b != u32::MAX {
             BEEPING.store(b - 1, Relaxed);
         }
         if LISTENERS.load(Relaxed) & 1 != 0 {
+            // SAFETY: as above
+            let l = unsafe { (*addr_of_mut!(LISTEN)).assume_init_mut() };
             l.chunk(raw, AUDIO_SRC.load(Relaxed) as u16, b != 0, &mut |w| !TX_HOLD.load(Relaxed) && tx_put(w, TX_RING - 1));
         }
         let tap = b == 0 && TAP.load(Relaxed);
         if tap {
-            m.chunk(raw, &mut packet_put);
+            d.chunk(raw, &mut found_put);
+        } else {
+            d.rest(&mut found_put);
         }
-        PACKET_TONES.store(tap && m.busy(), Relaxed);
+        PACKET_TONES.store(tap && d.busy(), Relaxed);
         RAW_TAIL.store((t + CHUNK) % RAW, Release);
     }
 }
 
-/// v0.35: the speaker amp (AF MUTE, PF8, powering U510 through Q506/Q507: fagci's notes) takes more than 25 ms to
+/// The speaker amp (AF MUTE, PF8, powering U510 through Q506/Q507: fagci's notes) takes more than 25 ms to
 /// open: a beep from a sleeping amp waits this long for it (v0.34's 20 ms left only a click; with the amp already
 /// on, the beep was heard), the keys not held up meanwhile.
 const BEEP_LEAD_MS: u32 = 40;
-const BEEP_HZ: u32 = 1000;
-const BEEP_MS: u32 = 30;
 const BEEP_TAIL_MS: u32 = 10;
 
 /// One conversion of ADC1 channel `ch` (0-4095; 4095 if it doesn't finish).
@@ -1592,6 +1703,9 @@ impl Bat {
 /// The cable: what came in, and the answers.
 #[inline(never)]
 fn cable(link: &mut Link, app: &mut App) {
+    if link.overrun(app, RX_LOST.load(Relaxed)) {
+        RX_TAIL.store(RX_HEAD.load(Acquire), Release);
+    }
     for _ in 0..64 {
         if !link.ready() {
             break;
@@ -1631,10 +1745,16 @@ fn main() -> ! {
     tx_kill(); // v0.37: a reset of the MCU alone (a watchdog) would leave BK-A as it was
     uart_init();
     LED_GREEN.output(true);
+    LED_RED.output(false);
+    KEY_LIGHT.output(false);
     #[cfg(feature = "transmit")]
     say(&[concat!("rt880-radio v", rt880_app::build!(), ": A started").as_bytes()]);
     #[cfg(not(feature = "transmit"))]
     say(&[concat!("rt880-radio v", rt880_app::build!(), " receive only: A started").as_bytes()]);
+    whole::check();
+    if !whole::whole() {
+        say(&[b"B1 the image isn't whole: nothing is transmitted"]);
+    }
     if !fast {
         say(&[b"B2 the PLL did not start: 8 MHz"]);
     }
@@ -1670,10 +1790,14 @@ fn main() -> ! {
     if SpiFlash::id() >> 8 != 0 {
         app.mount(unsafe { &mut *addr_of_mut!(FLASH) });
         fonts::mount(font_read);
+        ferrite_ui::textpix::set_reader(text_read);
+        rt880_app::overlay::mount(app);
     }
     say(&[b"E store mounted, channels=", &hex(app.store().count() as u32), b" flash faults=", &hex(FL_FAULTS.load(Relaxed))]);
     let mut rx = Rx::new();
     rx.init();
+    let mut xb_side = xb::Side::new();
+    let mut gps = gps::Gps::new();
     rt880_app::link::set_debug(debug);
     let mut paused = false;
     let mut keys = Keys::new(now());
@@ -1693,8 +1817,10 @@ fn main() -> ! {
     if let Some((why, at)) = crash_last() {
         START_WHY.fetch_or(why << 12, Relaxed);
         say(&[b"H restarted after a crash: cause=", &hex(why), b" at=", &hex(at)]);
-        app.restarted(if why == CRASH_STOPPED { "the main loop stopped" } else { "a fault at" }, at);
+        app.restarted(match why { CRASH_STOPPED => "the main loop stopped", CRASH_STACK => "out of stack", _ => "a fault at" }, at);
     }
+    app.power_on();
+    app.cut = !whole::whole();
     app.hello(now());
     let (started, mut steady) = (now(), false);
     tick_on();
@@ -1718,9 +1844,10 @@ fn main() -> ! {
             (extras, extras_at) = (app.tx_extras(), t);
         }
         let tone_scan = app.tone_searching();
-        let ctl = Ctl { aprs: app.aprs_home() && !tone_scan, watch: if tone_scan { 0 } else { app.watch_mask() }, monitor: app.monitor(), mute: app.muted(), off: app.off(), tail_rx: extras.tail_rx, bass: extras.rx_bass, tone_scan, save: app.value(rt880_app::Item::BattSave), input: app.last_input(), scan: app.scanning(), zones: app.zones_on() && !tone_scan };
+        let ctl = Ctl { aprs: app.aprs_home() && !tone_scan && !app.hunting(), mark: app.aprs_mark() && !tone_scan, dec: app.decoder(), watch: if tone_scan { 0 } else { app.watch_mask() }, monitor: app.monitor(), mute: app.muted(), off: app.off(), tail_rx: extras.tail_rx, bass: extras.rx_bass, tone_scan, save: if app.hunting() { 0 } else { app.save_level() }, input: app.last_input(), scan: app.scanning(), zones: app.zones_on() && !tone_scan };
         rx.si.ask = app.seeking();
         rx.si.gain.want = app.fm_gain();
+        rx.si.hf.want = app.hf_opts();
         let mut slots = slots;
         // SCAN-12: a scan's look at a priority channel, the slot staying where it is
         if let Some(sl) = app.scan_look() {
@@ -1735,32 +1862,47 @@ fn main() -> ! {
             slots[app.active()].rx_tone = 0;
         } else if rx.search != ferrite_core::tonesearch::Search::new() {
             rx.search = ferrite_core::tonesearch::Search::new();
+            rx.detect = rt880_app::Detect::NEW;
         }
         live.counted = None;
         let mut sweep = None;
+        let scope = app.scoping();
+        // v0.41: the band scope listening at one of its bars; or the ACARS screen
+        let (one, acars) = match ctl.dec {
+            Kind::Acars => (app.acars_rx().map(|f| (f, 2)), true),
+            _ => (scope.and_then(|q| q.listen), false),
+        };
         let on = if rx.txing {
             app.active()
         } else if paused {
             rx.wake(); // the cable's to drive
-            app.active()
-        } else if let Some(q) = app.scoping() {
-            // v0.41: the band scope: a sweep, or a listen at one of its bars (the active slot as that frequency and
-            // mode, no watch)
-            match q.listen {
-                None => {
-                    sweep = Some((q, false));
-                    rx.speaker(t);
-                }
-                Some((f, mode)) => {
-                    rx.sweep_off();
-                    let mut sl = slots[app.active()];
-                    (sl.f, sl.mode, sl.rx_tone, sl.chan) = (f, mode, 0, None);
-                    let one = [sl; rt880_app::SLOTS];
-                    let quiet = Ctl { aprs: false, watch: 0, monitor: 0, mute: 0, off: 0, tail_rx: false, bass: false, tone_scan: false, save: 0, input: 0, scan: false, zones: false };
-                    rx.poll(t, &one, app.active(), quiet);
-                    live.scope.open = rx.open;
-                }
+            if XB_TX_ENABLED {
+                xb::Pair { rx: &mut rx, side: &mut xb_side, on: 0 }.paused();
             }
+            app.active()
+        } else if XB_TX_ENABLED && app.xb_on() {
+            // before the app's own commands: PTT takes BK-B off the air, then BK-A sends
+            let mut p = xb::Pair { rx: &mut rx, side: &mut xb_side, on: app.active() };
+            app.xb_step(t, &mut p);
+            let on = p.on;
+            xb::HUSH.store(app.xb_on() && xb::HUSH.load(Relaxed), Relaxed);
+            on
+        } else if let Some((f, mode)) = one {
+            // the active slot as that frequency and mode, no watch
+            rx.sweep_off();
+            let mut sl = slots[app.active()];
+            (sl.f, sl.mode, sl.rx_tone, sl.chan) = (f, mode, 0, None);
+            if acars && sl.sq == 0 {
+                sl.sq = 4; // (its squelch says whether there is a signal)
+            }
+            let one = [sl; rt880_app::SLOTS];
+            let quiet = Ctl { aprs: false, mark: false, dec: if acars { ctl.dec } else { Kind::Off }, watch: 0, monitor: if acars { ctl.monitor } else { 0 }, mute: 0, off: 0, tail_rx: false, bass: false, tone_scan: false, save: 0, input: 0, scan: false, zones: false };
+            rx.poll(t, &one, app.active(), quiet);
+            live.scope.open = rx.open;
+            app.active()
+        } else if let Some(q) = scope {
+            sweep = Some((q, false));
+            rx.speaker(t);
             app.active()
         } else if let Some(band) = app.counting() {
             rx.sweep_off();
@@ -1845,20 +1987,32 @@ fn main() -> ! {
             (live.stack_peak, live.stack_room) = (peak as u16, room as u16);
         }
         bat.poll(t, &mut live);
+        gps.poll(app, t);
         app.tick(t, &live);
         // v0.79: PTT's commands before the screen is drawn. A whole screen takes 0.3 s: after it, the voice went out that
         // much late, and the transmitter's own clock (0.3 s from PTT let go) had it off before its end tone, callsign or
         // tail. The beep and the dialler's sending wait for the drawing, as ever
         // (v0.80) the dialler's slot as it was checked: Console may tune it before the sending
-        let (mut beep, mut dial) = (false, None);
+        let (mut sound, mut dial) = (None, None);
         while let Some(c) = app.pop_cmd() {
             match c {
-                rt880_app::Cmd::Beep => beep = true,
+                rt880_app::Cmd::Beep => sound = sound.or(Some(rt880_app::sounds::KEY)),
+                rt880_app::Cmd::Sound(s) => sound = Some(s),
+                // (the store wiped just before: nothing of it is saved again)
+                rt880_app::Cmd::Restart => {
+                    say(&[b"G reset"]);
+                    delay_ms(30);
+                    system_reset()
+                }
+                rt880_app::Cmd::Off => rx.switch_off(),
                 // v0.37: keyed (Low, 2 m or 70 cm), or why not
                 rt880_app::Cmd::Tx(true) | rt880_app::Cmd::TxEmergency => {
                     let confirmed = matches!(c, rt880_app::Cmd::TxEmergency);
                     match rx.tx_on(&app.slot(app.active()).air(), now(), confirmed, !by_cable(), app.tx_extras()) {
-                        Ok(cal) => (tx_dry, tx_state) = (Some(cal), (1, "")),
+                        Ok(cal) => {
+                            (tx_dry, tx_state) = (Some(cal), (1, ""));
+                            rx.permit(app);
+                        }
                         Err(why) => (tx_dry, tx_state) = (None, (2, why)),
                     }
                 }
@@ -1891,13 +2045,20 @@ fn main() -> ! {
             drawn = true;
         }
         cable(link, app);
-        packet_take(|f| {
-            #[cfg(feature = "tx-bench")]
-            PACKET_AT.store(now(), Relaxed);
-            app.packet(f)
-        });
-        rx.aprs(app, ctl.aprs);
-        listen_on(link.listening(), app.aprs_on());
+        // (not when the decoder is another than the one this pass knows of: a frame of one is nothing to the other)
+        if !rx.txing && app.takes(ctl.dec) && LISTENERS.load(Relaxed) >> 1 == ctl.dec as u32 {
+            packet_take(|f| {
+                #[cfg(feature = "tx-bench")]
+                PACKET_AT.store(now(), Relaxed);
+                // (APRS's go to KISS's app too)
+                if ctl.dec == Kind::Packets { link.packet(app, f, &mut Uart) } else { app.decoded(ctl.dec, f) }
+            });
+        }
+        while let Some(c) = morse_take() {
+            app.decoded(Kind::Cw, &[c]);
+        }
+        rx.aprs(app, link, ctl.aprs && ctl.dec == Kind::Packets);
+        listen_on(link.listening(), app.decoder());
         live.listening = link.listening();
         // a bench tool that paused the receiver and went away: receiving again (v0.80: whatever else talks on the cable)
         if now().wrapping_sub(DEBUG_AT.load(Relaxed)) > 30_000 {
@@ -1909,8 +2070,8 @@ fn main() -> ! {
             delay_ms(30);
             enter_loader();
         }
-        if beep {
-            rx.beep(now()); // SND-3: Ferrite's 1000 Hz for 30 ms
+        if let Some(s) = sound {
+            rx.beep(now(), s);
         }
         // the dialler's digits, keyed and sent (not while PTT already has it keyed); its result counted
         if let Some((d, sl)) = dial.filter(|_| !rx.txing) {
@@ -1927,6 +2088,9 @@ fn main() -> ! {
         match TX_CUT.swap(0, Relaxed) {
             0 => {}
             why => {
+                if XB_TX_ENABLED && app.xb_on() {
+                    xb_side.cut("the radio's own limit");
+                }
                 if rx.txing {
                     rx.tx_off();
                     rx.tx_cut = why != CUT_PTT;
@@ -1966,7 +2130,8 @@ fn main() -> ! {
         live.tone_found = rx.search.found;
         (live.tx_state, live.tx_why) = tx_state;
         app.chips(CHIPS_OK.load(Relaxed));
-        rx.beep_due(now());
+        rx.beep_due(app);
+        lamps(app.lamps(rx.open, rx.txing));
         // DISP-16: the brightness, live as it is edited
         if drawn && app.backlight_duty() != bl_duty {
             bl_duty = app.backlight_duty();
@@ -1986,6 +2151,9 @@ fn main() -> ! {
             || app.scoping().is_some()
             || rx.sweeping
             || app.counting().is_some()
+            || XB_TX_ENABLED && app.xb_on()
+            // v0.96: nor while pages are listened for: the rest spoils them (docs/DECODERS.md)
+            || LISTENERS.load(Relaxed) >> 1 == Kind::Pages as u32
             || link.busy()
             || link.quiet_ms(app) < 200;
         if !hurry {
@@ -2047,7 +2215,8 @@ fn bk_bits(p: &BkPins, v: u32, n: u32, half: u32) {
 /// v0.37: set inside `Rx::tx_on` (and cleared first thing in `tx_off` and `tx_kill`): while it is, the guard lets the
 /// transmit values through, the PA's drive no higher than TX_CODE_MAX (the calibration's code for the power chosen, at the
 /// frequency being keyed). Besides `tx_on` only DEBUG 1B sets it, for 4 s at most, to time SysTick: nothing is keyed then.
-static TX_ARMED: AtomicBool = AtomicBool::new(false);
+/// The interface asks it too (App::on_air): whatever keyed, no page loads or runs and nothing is written to the flash.
+use rt880_app::overlay::TX_ARMED;
 static TX_CODE_MAX: AtomicU32 = AtomicU32::new(0);
 
 /// REG_7D with the microphone's gain (its low 5 bits, 0.5 dB each) at 0: fagci's value.
@@ -2061,22 +2230,26 @@ const MIC_7D: u16 = 0xE940;
 /// most TX_CODE_MAX (the calibration's code for the power chosen); REG_51's transmit sub-tone (v0.38).
 /// REG_7D: the microphone's gain alone (bits 4-0), the rest as fagci has it.
 ///
+/// The crossband repeater's own, with `XB_TX_ENABLED`: `xb::guard`.
+///
 /// The tx-bench build: `dry_ok` first, armed or not.
 fn bk_write_ok(c: usize, reg: u8, v: u16) -> bool {
     #[cfg(feature = "tx-bench")]
     if !dry_ok(reg, v) {
         return false;
     }
+    if let Some(may) = xb::guard(c, reg, v) {
+        return may;
+    }
     if c == 1 {
         return (reg == 0x30 && v == 0) || (reg == 0x37 && v == 0x1D00);
     }
+    // what is always right on receive; a transmit value: only while keyed, and never in a receive-only build
     if rx_ok(reg, v) {
         return true;
     }
-    // a transmit value: only while keyed, and never in a receive-only build
     rt880_app::TRANSMITS
-        && TX_ARMED.load(Relaxed)
-        && CHIPS_OK.load(Relaxed)
+        && xb::a_armed()
         && match reg {
             0x30 | 0x51 => true,
             0x33 => v == 0x0004 || v == 0x0008,
@@ -2166,6 +2339,7 @@ fn tx_kill() {
     bk_write(0, 0x33, 0x0000);
     bk_write(0, 0x36, 0x0000);
     bk_write(0, 0x30, 0x0000);
+    xb::kill();
 }
 
 /// A guarded write: false (and nothing sent) when the guard refuses it.
@@ -2181,7 +2355,7 @@ fn bk_write(c: usize, reg: u8, v: u16) -> bool {
     ok
 }
 
-/// v0.91: the chips read right after their last start (`Rx::chips_start`). No transmit value is written without it: `bk_write_ok`.
+/// v0.91: the chips read right after their last start (`Rx::chips_start`). Nothing is armed without it: see `xb::a_armed`.
 static CHIPS_OK: AtomicBool = AtomicBool::new(false);
 /// How they started (DEBUG 23): for each, what was wrong before its first reset (255: no ID) and the resets it took; then
 /// how often they had to be started again before a transmission.
@@ -2267,10 +2441,13 @@ const AF_MUTE: Pin = Pin(PF, 8);
 /// (docs/HARDWARE.md, Audio). Chosen by ear. The other filters: `rx_af`, `TX_AF`.
 #[cfg(feature = "transmit")]
 use rt880_app::model::TX_AF;
-use rt880_app::model::{rx_af, FM_AF};
+use rt880_app::model::{rx_af, ACARS_AF, AM_AF, FLAT_AF, FM_AF};
 /// REG_48, the receive audio's gains: Gain2 (bits 9-4, 0.5 dB each), then the AF DAC (bits 3-0). FM and NFM (v0.63): what
 /// the de-emphasis gave made up here, Gain2 at its most and the DAC at 11: a voice about as loud as v0.62's.
 const FM_GAIN: u16 = 0xB000 | 0x3F << 4 | 11;
+/// While pages are listened for: 12 dB less. The line rests 515 counts under the ADC's top, and a page is some 1,300 high: its tops
+/// were cut off, which costs pages (docs/DECODERS.md).
+const PAGES_GAIN: u16 = FM_GAIN - (24 << 4);
 /// AM and NAM, their de-emphasis as it was: v0.62's gains.
 const AM_GAIN: u16 = 0xB000 | 0x22 << 4 | 4;
 
@@ -2418,7 +2595,7 @@ const FM_REGS: [(u8, u16); 13] = [
 ];
 const AM_REGS: [(u8, u16); 13] = [
     (0x48, AM_GAIN),
-    (0x47, 0x6742), (0x31, 0x0001), (0x42, 0x6F5C), (0x2A, 0x7434), (0x2B, 0x0400), (0x2F, 0x9990),
+    (0x47, 0x6742), (0x31, 0x0001), (0x42, 0x6F5C), (0x2A, 0x7434), (0x2B, AM_AF), (0x2F, 0x9990),
     (0x28, 0x0B40), (0x2C, 0x1822), (0x4A, 0x547F), (0x13, 0x03DF), (0x14, 0x0000), (0x49, 0x1032),
 ];
 
@@ -2431,6 +2608,17 @@ const AM_REGS: [(u8, u16); 13] = [
 const SI_SCL: Pin = Pin(PC, 0);
 const SI_SDA: Pin = Pin(PC, 1);
 const SI_RST: Pin = Pin(PB, 9);
+/// PB9 is also what stock and nicFW drive high while the RT-880G's GPS is on (docs/GPS.md): high while either wants it so. An
+/// SI4732 that is off with the line held high has been powered down by command.
+const PB9_SI: u32 = 1;
+pub(crate) const PB9_GPS: u32 = 2;
+static PB9: AtomicU32 = AtomicU32::new(0);
+
+pub(crate) fn pb9(who: u32, on: bool) {
+    let v = PB9.load(Relaxed) & !who | if on { who } else { 0 };
+    PB9.store(v, Relaxed);
+    SI_RST.set(v != 0);
+}
 
 fn si_bus_init() {
     for p in [SI_SCL, SI_SDA] {
@@ -2663,12 +2851,14 @@ impl Si {
         SI_DIAG.store(st | (self.last_err as u32) << 8 | (self.errors as u32) << 16 | (self.part as u32) << 24, Relaxed);
     }
 
-    /// Off: powered down and held in reset.
+    /// Off: powered down and held in reset, unless the GPS wants that line high. A chip that didn't take the command has its reset pulsed
+    /// then: it would play on, on the slots' own speaker.
     fn off(&mut self) {
-        if self.state != SiState::Off {
-            let _ = self.chip.power_down(&mut Wait);
+        if self.state == SiState::Off || self.chip.power_down(&mut Wait).is_err() {
+            SI_RST.set(false);
+            delay_ms(1);
         }
-        SI_RST.set(false);
+        pb9(PB9_SI, false);
         (self.state, self.mode, self.tuned, self.tuning, self.rssi, self.snr, self.stereo, self.muted) = (SiState::Off, None, None, false, -127, 0, false, false);
         (self.station, self.hf) = (rt880_app::fm::Station::NEW, rt880_app::hf::Hf::NEW);
         self.seek.off();
@@ -2738,9 +2928,10 @@ impl Si {
         match self.state {
             SiState::Off => {
                 if (now.wrapping_sub(self.retry_at) as i32) >= 0 {
+                    // (its reset is pulsed whatever the GPS wants of the line: as it always was)
                     SI_RST.set(false);
                     delay_ms(1);
-                    SI_RST.set(true);
+                    pb9(PB9_SI, true);
                     delay_ms(10);
                     match self.chip.power_up_start(mode) {
                         Ok(()) => {
@@ -2788,7 +2979,7 @@ impl Si {
                         Ok(None) => {}
                         Err(e) => self.fail(now, e),
                     }
-                } else if !self.seek.running() && (self.tuned != Some(f) || mode != si4732::Mode::Fm && self.hf.id != id) {
+                } else if !self.seek.running() && (self.tuned != Some(f) || mode != si4732::Mode::Fm && self.hf.stale(id)) {
                     let r = match mode {
                         si4732::Mode::Fm => self.chip.tune_start((f / 1000) as u16, si4732::Sideband::Usb, &mut Wait).map(|()| true),
                         _ => self.hf.go(&mut self.chip, f, id, &mut Wait),
@@ -2801,12 +2992,12 @@ impl Si {
                         }
                         Err(e) => self.fail(now, e),
                     }
-                } else if mode == si4732::Mode::Fm && (self.ask.is_some() || self.seek.running()) {
+                } else if mode != si4732::Mode::Ssb && (self.ask.is_some() || self.seek.running()) {
                     use rt880_app::fm::At;
                     match self.seek.step(&mut self.chip, now, self.ask, &mut Wait) {
                         Ok(At::Begun) => (self.muted, self.station, self.stereo) = (true, rt880_app::fm::Station::NEW, false),
                         // the UI takes the station over before the next pass
-                        Ok(At::Landed(t)) => (self.tuned, self.rssi, self.snr) = (Some(t.freq as u32 * 1000), t.rssi as i16 - 107, t.snr),
+                        Ok(At::Landed(t)) => (self.tuned, self.rssi, self.snr) = (Some(t.freq as u32 * if mode == si4732::Mode::Fm { 1000 } else { 100 }), t.rssi as i16 - 107, t.snr),
                         Ok(At::Lost) => self.tuned = None,
                         Ok(_) => {}
                         Err(e) => self.fail(now, e),
@@ -2846,20 +3037,12 @@ impl Si {
 /// Watch (v0.22): the one receiver shared by the slots, as nicFW's dual watch. On the active slot, quiet this long,
 /// before a look at another watched slot; a look's settle; a carrier there, its tone given this long; a watched slot
 /// held this long after it closes (a reply isn't missed).
-const APRS_DWELL_MS: u32 = 400;
+use rt880_app::packet::{APRS_DWELL_MS, SCAN_FAST_SQ, SCAN_LISTEN_MS, WATCH_LISTEN_MS};
 /// The channel heard clear this long before one of ours.
 const APRS_CLEAR_MS: u32 = 300;
 const WATCH_DWELL_MS: u32 = 300;
 const WATCH_SETTLE_MS: u32 = 40;
-/// v0.28: a look listens this long after its retune (the chip's squelch needs it to measure and open: one read
-/// at the settle missed most carriers), and a toned slot with a carrier this long for its tone.
-const WATCH_LISTEN_MS: u32 = 120;
-/// v0.52, a scan's step with REG_4E's open delay short (bits 13-11 at 0): a carrier opens the squelch 36-45 ms after
-/// the retune (63-105 with the delay as the chip starts). Measured on the radio: at squelch 4 and 5 none of 20 quiet
-/// channels opened in 300 ms like that; at 2, 19 did, so below 4 a scan listens as Watch does.
-const SCAN_LISTEN_MS: u32 = 70;
-const SCAN_FAST_SQ: u8 = 4;
-const SCAN_OPEN_DELAY: u16 = 0x4200;
+/// A toned slot with a carrier is given this long for its tone.
 const WATCH_TONE_MS: u32 = 1000;
 const WATCH_HANG_MS: u32 = 2000;
 
@@ -2877,8 +3060,12 @@ enum Look {
 /// (SIDE1's monitor), muted (received, never heard) and off (not received).
 #[derive(Clone, Copy, PartialEq)]
 struct Ctl {
-    /// The receiver's home is the APRS slot, and the active one is among those looked at (`App::aprs_home`).
+    /// The receiver's home is slot C, APRS mode's or Pager mode's, and the active one is among those looked at (`App::aprs_home`).
     aprs: bool,
+    /// APRS-22: the active slot is on a channel with the APRS mark, and its packets are decoded (`App::aprs_mark`).
+    mark: bool,
+    /// Who has the decoder slot (`App::decoder`): CW hears whatever FM slot is open.
+    dec: Kind,
     watch: u8,
     monitor: u8,
     mute: u8,
@@ -2922,6 +3109,10 @@ struct Rx {
     tone: Option<u16>,
     /// REG_2B as set for FM and NFM.
     af: u16,
+    /// What the decoder's slot needs instead.
+    own_af: Option<u16>,
+    /// REG_48 at PAGES_GAIN.
+    low: bool,
     /// REG_4D and REG_4E as the chip started (their open and close delays are kept).
     r4d: u16,
     r4e: u16,
@@ -2960,6 +3151,7 @@ struct Rx {
     /// v0.42, tone search: Ferrite's search, and when the detectors were last read.
     search: ferrite_core::tonesearch::Search,
     search_at: u32,
+    detect: rt880_app::Detect,
     /// v0.41, the band scope's sweep: running, what it sweeps (centre, step, bars, mode), the next bar, and the band
     /// filter set.
     sweeping: bool,
@@ -2969,8 +3161,11 @@ struct Rx {
     tx_ant: bool,
     ptt_up_at: Option<u32>,
     /// The key beep (v0.35): when its tone plays (the amp woken for it), and the amp held on until.
-    beep_at: Option<u32>,
+    beep_at: Option<(u32, u8)>,
     amp_hold: u32,
+    /// PTT was let go during talk permit: the key-up ends without a release's own sounds. And the digits sent are heard.
+    cut: bool,
+    side: bool,
     /// The frequency counter (v0.34): running, its band, the signal it is on (0: none) and when that was last looked
     /// at; the way there from the chip's rough reading (v0.78).
     counting: bool,
@@ -3010,6 +3205,8 @@ impl Rx {
             fast: false,
             tone: None,
             af: FM_AF,
+            own_af: None,
+            low: false,
             r4d: 0xA000,
             r4e: 0x4A00,
             gate: rt880_app::gate::Gate::NEW,
@@ -3032,6 +3229,7 @@ impl Rx {
             tx_limit: TX_LIMIT_MS,
             search: ferrite_core::tonesearch::Search::new(),
             search_at: 0,
+            detect: rt880_app::Detect::NEW,
             sweeping: false,
             sweep_cfg: (0, 0, 0, 0),
             sweep_i: 0,
@@ -3040,13 +3238,15 @@ impl Rx {
             ptt_up_at: None,
             beep_at: None,
             amp_hold: 0,
+            cut: false,
+            side: false,
             counting: false,
             cnt_band: 0,
             cnt_on: 0,
             cnt_at: 0,
             cnt_seek: None,
             look: Look::Home,
-            probe: rt880_app::Slot { f: 0, mode: 0, sq: 0, power: 0, tone: 0, rx_tone: 0, offset: 0, split: false, reverse: false, step: 0, chan: None },
+            probe: rt880_app::Slot { f: 0, mode: 0, sq: 0, power: 0, tone: 0, rx_tone: 0, offset: 0, split: false, reverse: false, step: 0, chan: None, local: false, marks: 0 },
             landed: false,
             more: None,
             zones: false,
@@ -3110,11 +3310,11 @@ impl Rx {
         bk_write(0, 0x24, 0x8C7E);
         bk_write(0, 0x3F, 1 << 11);
         self.r4d = bk_read(0, 0x4D);
-        self.r4e = bk_read(0, 0x4E);
+        self.r4e = rt880_app::gate::own_delay(bk_read(0, 0x4E), self.r4e);
     }
 
     fn squelch(&mut self, level: u8) {
-        squelch_set(level, self.r4d, if self.fast { SCAN_OPEN_DELAY } else { self.r4e });
+        squelch_set(level, self.r4d, if self.fast { rt880_app::gate::SCAN_OPEN_DELAY } else { self.r4e });
         self.sq = Some(level);
     }
 
@@ -3165,14 +3365,48 @@ impl Rx {
         if self.tuned {
             bk_write(0, 0x30, if play || tap && !self.hush { RX_ON | AF_DAC } else { RX_ON });
         }
-        LED_GREEN.set(open);
         (self.open, self.play) = (open, play);
+    }
+
+    /// MENU 0 7 8: everything the firmware can turn off, off, until a key (not PTT) or a byte on the cable, then a start as
+    /// from power on: the supply has a switch of its own, and nothing is known to cut it from here. Not run while keyed, and
+    /// nothing here transmits.
+    fn switch_off(&mut self) -> ! {
+        say(&[b"G off"]);
+        self.audio(false, false);
+        AF_MUTE.set(false);
+        self.si.off();
+        gps::off(); // (the main loop, which does it otherwise, doesn't come round again)
+        bk_sleep();
+        lamps(0);
+        bl_set(0);
+        let heard = RX_HEAD.load(Relaxed);
+        RX_TAIL.store(heard, Relaxed);
+        // a key down now is not a press; one is when two scans have it
+        let (mut was, mut last) = (!0, 0);
+        loop {
+            beat();
+            idle();
+            let k = scan() & !(1 << 16);
+            if k & last & !was != 0 || RX_HEAD.load(Relaxed) != heard {
+                break;
+            }
+            (was, last) = (was & (k | last), k);
+        }
+        // (a key held at a start is ignored, but PTT held is the bootloader's)
+        let mut up = 0;
+        while up < 5 {
+            delay_ms(10);
+            up = if scan() == 0 { up + 1 } else { 0 };
+        }
+        system_reset()
     }
 
     /// The speaker amp: on while BK-A plays or the broadcast does (unmuted), or for a key beep.
     fn speaker(&mut self, now: u32) {
-        let beeping = (self.amp_hold.wrapping_sub(now) as i32) > 0;
-        AF_MUTE.set(self.play || self.si.playing() && !self.si.muted || beeping);
+        let beeping = self.beep_at.is_some() || (self.amp_hold.wrapping_sub(now) as i32) > 0;
+        let play = self.play && !(XB_TX_ENABLED && xb::HUSH.load(Relaxed));
+        AF_MUTE.set(play || self.si.playing() && !self.si.muted || beeping);
         if self.hush && !beeping {
             self.hush = false;
             self.sound(self.open, self.play, self.tap);
@@ -3213,15 +3447,22 @@ impl Rx {
             self.gate.retuned();
             self.sq = None;
             self.tone = None;
-            self.af = FM_AF; // the set-up's
+            self.af = if matches!(sl.mode, 2 | 7) { AM_AF } else { FM_AF }; // the set-up's
+            self.low = false;
         }
         if !self.tuned {
             return;
         }
         // SND-15: live, with no retune, and only when it is another
-        if let Some(af) = rx_af(sl, tail || tone_scan, c.bass).filter(|&af| af != self.af) {
+        let af = self.own_af.or_else(|| rx_af(sl, tail || tone_scan, c.bass)).unwrap_or(AM_AF);
+        if af != self.af {
             bk_write(0, 0x2B, af);
             self.af = af;
+        }
+        let low = self.own_af == Some(FLAT_AF);
+        if low != self.low {
+            bk_write(0, 0x48, if low { PAGES_GAIN } else { FM_GAIN });
+            self.low = low;
         }
         // v0.52: a scan listens with the chip's squelch opening sooner, from a level noise doesn't open like that; once
         // it has opened, as always
@@ -3230,12 +3471,12 @@ impl Rx {
             self.fast = fast;
             self.squelch(sl.sq);
         }
-        // v0.42, tone search: the detectors in scan (REG_51 0x0300, REG_07 the 134.4 Hz rate: fagci's facts for the
-        // BK4819), marked as a tone no slot has
+        // v0.42, tone search: the detectors in scan, marked as a tone no slot has
         if tone_scan {
             if self.tone != Some(TONE_SCAN) {
-                bk_write(0, 0x51, 0x0300);
-                bk_write(0, 0x07, 0x0AD7);
+                for (r, v) in self.detect.regs() {
+                    bk_write(0, r, v);
+                }
                 self.tone = Some(TONE_SCAN);
                 self.tuned_at = now;
             }
@@ -3266,7 +3507,7 @@ impl Rx {
             open: self.open,
             // the broadcast's looks at the watched slots go on as they are
             // somebody listens at the other end of the cable (Console, or a recorder): no call is heard late or missed
-            busy: LISTENERS.load(Relaxed) & 1 != 0 || c.aprs || c.scan || c.zones || c.tone_scan || c.monitor & 1 << active != 0 || si_mode(&slots[active]).is_some() || !bk_receives(slots[active].f, slots[active].mode),
+            busy: LISTENERS.load(Relaxed) & 1 != 0 || c.aprs || c.mark || c.scan || c.zones || c.tone_scan || c.monitor & 1 << active != 0 || si_mode(&slots[active]).is_some() || !bk_receives(slots[active].f, slots[active].mode),
             looking: !matches!(self.look, Look::Home),
             listened: now.wrapping_sub(self.tuned_at) >= WATCH_LISTEN_MS && !self.tone_wait,
             others: (0..rt880_app::SLOTS).filter(|&k| k != active && c.watch & 1 << k != 0 && bk_receives(slots[k].f, slots[k].mode)).count() as u8,
@@ -3387,7 +3628,13 @@ impl Rx {
             }
             return active;
         }
-        self.set(&sl, now, &c, c.tone_scan && s == active, c.scan || c.zones);
+        // what the decoder needs, while its audio is what is heard
+        self.own_af = match c.dec {
+            Kind::Pages if c.aprs && s == home => Some(FLAT_AF),
+            Kind::Acars => Some(ACARS_AF),
+            _ => None,
+        };
+        self.set(&sl, now, &c, c.tone_scan && s == active, c.scan || c.zones || c.aprs && s != home);
         if !self.tuned {
             if c.zones {
                 self.more = Some(false);
@@ -3426,6 +3673,9 @@ impl Rx {
             let avg = self.search.average(carrier, dhz);
             let word = heard_tone(avg, dcs);
             self.search.step(carrier, word);
+            if self.detect.step(now, carrier, self.search.found != 0) {
+                self.tone = None;
+            }
         }
         // TONE-6: on an untoned slot with tail elimination, the 55 Hz tail (the CTCSS detector's bit 10) mutes
         let tail = sl.rx_tone == 0 && self.tail_set && st & 1 << 10 != 0;
@@ -3454,8 +3704,8 @@ impl Rx {
             bk_write(0, 0x02, 0);
             if bk_read(0, 0x02) & 1 << 11 != 0 {
                 let code = (bk_read(0, 0x0B) >> 8 & 0xF) as u8;
-                // with a carrier, and not the last frequency's: the BK4819 finds digits in noise too
-                if !settling && st >> 1 & 1 != 0 {
+                // with a carrier, and not the last frequency's: the BK4819 finds digits in noise too, and in pages
+                if !settling && st >> 1 & 1 != 0 && !(c.dec == Kind::Pages && s == home) {
                     self.dtmf[s].digit(code, now);
                     self.digits.digit(s, code, sl.f, now); // the event log's
                 }
@@ -3464,12 +3714,15 @@ impl Rx {
         for (k, t) in self.dtmf.iter_mut().enumerate() {
             t.tick(now, open && k == s);
         }
-        let tap = c.aprs && s == home;
+        let packets = (c.aprs || c.mark) && s == home;
+        let tap = packets || c.dec == Kind::Acars || c.dec == Kind::Cw && open && !matches!(sl.mode, 2 | 7);
         if open != self.open || (open && !muted) != self.play || tap != self.tap {
             self.sound(open, !muted, tap);
         }
-        // APRS-21: nothing else is looked at while packet tones are on the channel, nor right after one of ours
-        if tap && (PACKET_TONES.load(Relaxed) || self.stay.is_some_and(|u| (u.wrapping_sub(now) as i32) > 0)) {
+        // APRS-21: nothing else is looked at while packet tones are on the channel, nor right after one of ours; nor while there
+        // is a signal on the pagers' (a look would cut a page in two), which their squelch takes for noise: static reads 75 to 80
+        // in REG_65, a page 44 to 51
+        if packets && (PACKET_TONES.load(Relaxed) || c.dec == Kind::Pages && (sq || !settling && bk_read(0, 0x65) & 0x7F < 62) || self.stay.is_some_and(|u| (u.wrapping_sub(now) as i32) > 0)) {
             self.quiet_since = now;
         } else {
             self.stay = None;
@@ -3520,7 +3773,7 @@ impl Rx {
             Look::Look { s, .. } if hold => Look::Hold { s, last: now },
             Look::Look { s, since } if settling => Look::Look { s, since },
             // listening a while after the retune: the chip's squelch takes time to open
-            Look::Look { s, since } if now.wrapping_sub(self.tuned_at) < WATCH_LISTEN_MS => Look::Look { s, since },
+            Look::Look { s, since } if now.wrapping_sub(self.tuned_at) < if self.fast { SCAN_LISTEN_MS } else { WATCH_LISTEN_MS } => Look::Look { s, since },
             // a carrier on a toned slot: its tone given time to be heard (from the retune)
             Look::Look { s, since } if st >> 1 & 1 != 0 && sl.rx_tone != 0 && now.wrapping_sub(self.tuned_at) < WATCH_TONE_MS => {
                 Look::Look { s, since }
@@ -3539,10 +3792,10 @@ impl Rx {
         s
     }
 
-    /// A key beep: at once with the amp on (its sound playing), else the amp woken now and the tone after
-    /// BEEP_LEAD_MS (`beep_due`). One at a time.
-    fn beep(&mut self, now: u32) {
-        if self.beep_at.is_some() {
+    /// A sound (`sounds`): at once with the amp on (its sound playing), else the amp woken now and the sound after
+    /// BEEP_LEAD_MS (`beep_due`). One at a time, any other before a key's. None while keyed.
+    fn beep(&mut self, now: u32, s: u8) {
+        if self.txing || self.beep_at.is_some_and(|b| b.1 != rt880_app::sounds::KEY || s == b.1) {
             return;
         }
         let on = self.play || self.si.playing() && !self.si.muted;
@@ -3551,18 +3804,43 @@ impl Rx {
             self.hush = true;
             self.sound(self.open, false, true);
         }
-        self.beep_at = Some(now.wrapping_add(lead));
-        self.amp_hold = now.wrapping_add(lead + BEEP_MS + BEEP_TAIL_MS);
+        self.beep_at = Some((now.wrapping_add(lead), s));
         AF_MUTE.set(true);
     }
 
-    /// The beep's tone once the amp has had its time.
-    fn beep_due(&mut self, now: u32) {
-        if let Some(at) = self.beep_at {
-            if (now.wrapping_sub(at) as i32) >= 0 {
-                self.beep_at = None;
-                tone(BEEP_HZ, BEEP_MS);
+    /// The sound itself, once the amp has had its time.
+    fn beep_due(&mut self, app: &App) {
+        if let Some((_, s)) = self.beep_at.filter(|b| (now().wrapping_sub(b.0) as i32) >= 0) {
+            play(app, s, false);
+            self.beep_at = None;
+            self.amp_hold = now().wrapping_add(BEEP_TAIL_MS);
+        }
+    }
+
+    /// TONE-21, talk permit: just keyed by PTT with the microphone off (`tx_on`, `TxExtras::permit`): the sequence on the
+    /// speaker, the amp off again and Ferrite's 30 ms of quiet, then the microphone. PTT let go meanwhile leaves it off, and
+    /// the release's own sounds aren't sent: the pass that sees it goes straight to off.
+    fn permit(&mut self, app: &App) {
+        if !self.txing || by_cable() || !app.permit() {
+            return;
+        }
+        // (the chip's own sound output shut: only the tone line may be heard)
+        bk_write(0, 0x47, 0x6040);
+        AF_MUTE.set(true);
+        delay_ms(BEEP_LEAD_MS);
+        if !play(app, rt880_app::sounds::PERMIT, true) {
+            // (one look with its line up may be the contact bouncing: let go is 20 ms of it, as for the keys)
+            let t0 = now();
+            while ptt_up() && now().wrapping_sub(t0) < 20 {
+                delay_ms(1);
             }
+            self.cut = ptt_up() || !TX_ARMED.load(Relaxed);
+        }
+        AF_MUTE.set(false);
+        if !self.cut {
+            delay_ms(ferrite_core::permit::GUARD_MS as u32);
+            bk_write(0, 0x47, 0x6140);
+            bk_write(0, 0x30, 0xC1FE);
         }
     }
 
@@ -3657,13 +3935,16 @@ impl Rx {
     /// `by_ptt`: PTT holds it, so its release ends it (the dialler's: false). `x`: the microphone's gain and the audio filters.
     #[cfg(feature = "transmit")]
     fn tx_on(&mut self, sl: &rt880_app::Slot, now: u32, confirmed: bool, by_ptt: bool, x: rt880_app::model::TxExtras) -> Result<rt880_app::model::TxCal, &'static str> {
-        if self.txing {
+        if self.txing || XB_TX_ENABLED && xb::SENDS.load(Relaxed) {
             return Err("already transmitting");
         }
         if !known_radio() {
             return Err("an untried bootloader");
         }
         KEYED_REGS.iter().for_each(|r| r.store(0, Relaxed)); // a key-up refused leaves nothing to read back
+        if !whole::whole() {
+            return Err("the firmware isn't whole");
+        }
         if self.tx_cut {
             return Err("let PTT go first");
         }
@@ -3699,8 +3980,9 @@ impl Rx {
             self.count_off();
         }
         self.audio(false, false);
-        (self.beep_at, self.amp_hold) = (None, now);
+        (self.beep_at, self.amp_hold, self.cut, self.side) = (None, now, false, x.sidetone);
         AF_MUTE.set(false);
+        lamps((x.led as u8) << 1);
         TX_HF.set(false);
         TX_29.set(false);
         // the antenna the path needs: A1 for the VHF and UHF PAs, A2 for HF and 800 MHz; the relay at most every
@@ -3729,7 +4011,7 @@ impl Rx {
         w(0x47, 0x6140);
         w(0x38, f as u16);
         w(0x39, (f >> 16) as u16);
-        ok &= tx_subtone(sl.tone);
+        ok &= tx_subtone(0, sl.tone, x.sub);
         let mut w = |r: u8, v: u16| ok &= bk_write(0, r, v);
         w(0x71, 0x68DC);
         let r31 = bk_read(0, 0x31);
@@ -3748,7 +4030,11 @@ impl Rx {
         let mut w = |r: u8, v: u16| ok &= bk_write(0, r, v);
         w(0x52, 0x028F);
         w(0x30, 0x0200);
-        w(0x30, if by_cable() { 0xC3FA } else { 0xC1FE }); // FM TX DSP and the mic ADC (or the tone generators alone)
+        // FM TX DSP and the mic ADC (or the tone generators alone, made silent: the microphone off while talk permit plays)
+        if by_ptt && x.permit {
+            w(0x70, 0x0000);
+        }
+        w(0x30, if by_cable() || by_ptt && x.permit { 0xC3FA } else { 0xC1FE });
         // the PA: VHF (route 3), UHF (4, and 800 MHz, 5); HF (1) through the HF gate instead (fagci's facts)
         #[cfg(feature = "tx-bench")]
         {
@@ -3796,6 +4082,7 @@ impl Rx {
     fn send_dtmf(&mut self, sl: &rt880_app::Slot, digits: &[u8], now: u32, x: rt880_app::model::TxExtras) -> Result<(), &'static str> {
         let cal = self.tx_on(sl, now, false, false, x)?;
         let mut ok = bk_write(0, 0x40, (cal.dev & 0xF000) | 0x043C) && bk_write(0, 0x30, 0xC3FA);
+        self.heard(true);
         // DTMF-3: Ferrite's first digit delay and speed (0 8 5 5, 0 8 5 3); v0.47: EXIT stops it
         let mut go = dial_wait((x.dtmf_delay_ms as u32).min(1000));
         let ms = (x.dtmf_ms as u32).clamp(50, 200);
@@ -3841,12 +4128,22 @@ impl Rx {
             bk_write(0, 0x40, self.tx_dev);
             bk_write(0, 0x30, 0xC1FE);
         }
+        self.heard(on);
+    }
+
+    /// DTMF-9 (0 8 5 4, off by default: not tried on the radio yet): the digits sent on the speaker, the chip's sound output
+    /// set to its tone generator (REG_47's AF route 3, Ferrite's for it) and the amp on. The microphone is off meanwhile.
+    fn heard(&self, on: bool) {
+        if self.side {
+            bk_write(0, 0x47, if on { 0x6340 } else { 0x6140 });
+            AF_MUTE.set(on);
+        }
     }
 
     /// APRS: one frame of ours, if one is due (`App::packet_due` asks what PTT asks) and the channel is clear: heard for a
     /// while with no packet and its squelch shut, nobody at PTT. The one transmission no hand holds: at Low, FM, on the APRS
     /// slot, its length known before it starts, and the transmitter's own clock set to 5 s for it.
-    fn aprs(&mut self, app: &mut App, home: bool) {
+    fn aprs(&mut self, app: &mut App, link: &mut Link, home: bool) {
         let t = now();
         let clear = home && self.tap && !self.open && matches!(self.look, Look::Home) && !PACKET_TONES.load(Relaxed);
         if !clear || self.txing || self.beep_at.is_some() || !ptt_up() || t.wrapping_sub(self.tuned_at) < APRS_CLEAR_MS || t.wrapping_sub(self.quiet_since) < APRS_CLEAR_MS {
@@ -3857,30 +4154,30 @@ impl Rx {
             return; // the SDR that sent it turns round to listen
         }
         let mut f = [0u8; rt880_app::packet::FRAME_MAX];
-        let Some(n) = app.packet_due(&mut f) else { return };
-        let r = self.tx_on(&app.slot(rt880_app::APRS_SLOT).air(), t, false, false, Default::default()).and_then(|cal| {
+        let Some((n, way)) = link.packet_due(app, &mut f) else { return };
+        let x = rt880_app::model::TxExtras { led: app.tx_extras().led, ..Default::default() };
+        let r = self.tx_on(&app.slot(rt880_app::APRS_SLOT).air(), t, false, false, x).and_then(|cal| {
             TX_LEFT.store(5000 / TICK_MS, Relaxed);
             #[cfg(feature = "tx-bench")]
             bk_write(0, 0x36, 0x007F); // the chip's own output at its most: what the SDR hears of a dry one
-            let whole = bk_write(0, 0x40, (cal.dev & 0xF000) | 0x043C) && bk_write(0, 0x30, 0xC3FA) && self.bell(&f[..n]);
+            let whole = bk_write(0, 0x40, (cal.dev & 0xF000) | 0x043C) && bk_write(0, 0x30, 0xC3FA) && self.bell(&f[..n], way);
             let ms = now().wrapping_sub(self.tx_at);
             let cut = TX_CUT.swap(0, Relaxed) != 0;
             self.tx_off();
             if whole && !cut { Ok(ms) } else { Err("cut off") }
         });
         self.stay = Some(now().wrapping_add(1000));
-        app.packet_sent(r);
+        link.packet_sent(app, r);
     }
 
     /// A frame as Bell 202 from the tone generator (the chip has no audio input the MCU could play into): told the next
     /// bit's tone every 833 us. The level and this way of it: 49 of 49 read back (docs/APRS.md).
-    fn bell(&mut self, frame: &[u8]) -> bool {
-        const FLAGS: u16 = 45; // 300 ms before the frame (APRS-48)
+    fn bell(&mut self, frame: &[u8], (flags, gain): (u16, u16)) -> bool {
         let word = |hz: u32| ((hz as u64 * 1_032_444 + 50_000) / 100_000) as u16;
         let bit = hz() / 1200;
         let (mut at, mut mark, mut was) = (rd(CYCCNT), true, None);
-        bk_write(0, 0x70, 0x8000 | 90 << 8);
-        for b in ferrite_core::audio::uafsk::hdlc::Framer::new(frame, FLAGS, 3) {
+        bk_write(0, 0x70, 0x8000 | gain << 8);
+        for b in ferrite_core::audio::uafsk::hdlc::Framer::new(frame, flags, 3) {
             // NRZI: a 0 changes the tone
             mark ^= b == 0;
             while rd(CYCCNT).wrapping_sub(at) < bit {}
@@ -3952,7 +4249,7 @@ impl Rx {
         // PTT is up from here on: the clock gives the end tone and tail 3 s, whatever PTT does. Already cut: nothing left
         TX_BY_PTT.store(false, Relaxed);
         TX_LEFT.store(3000 / TICK_MS, Relaxed);
-        if !self.txing || !TX_ARMED.load(Relaxed) {
+        if !self.txing || self.cut || !TX_ARMED.load(Relaxed) {
             return false;
         }
         // the bench's tone ends where a voice would
@@ -4037,6 +4334,7 @@ impl Rx {
         bk_write(0, 0x47, 0x6040);
         bk_write(0, 0x70, 0x0000); // the tone generators off (DTMF)
         bk_write(0, 0x51, 0x0000); // the transmitted sub-tone off
+        LED_RED.set(false);
         self.txing = false;
         // the antenna back as it was
         if self.tx_ant != self.ant {
@@ -4275,6 +4573,16 @@ fn debug(p: &[u8], out: &mut [u8]) -> (ferrite_core::link::Status, usize) {
         }
         [0x23] => debug_chips(out),
         [0x24] => debug_seen(out),
+        // 25 (v0.93): the last 96 samples of the speaker's line as the ADC read them (u16 each), 24,000 a second; zeros: nobody listens
+        [0x25] => {
+            let t = RAW_TAIL.load(Relaxed);
+            for (k, o) in out.chunks_exact_mut(2).take(96).enumerate() {
+                // SAFETY: a reader of its own; a sample the timer writes meanwhile is the newer one, whole
+                let v = unsafe { (addr_of_mut!(RAW_BUF) as *const u16).add((t + RAW - 96 + k) % RAW).read_volatile() };
+                o.copy_from_slice(&v.to_le_bytes());
+            }
+            (Status::Ok, 192)
+        }
         // 1F k (v0.54): the firmware stopped on purpose, to see it start again (tools/rt880_crash.py): 1 a fault, 2 the
         // main loop standing still. Never while keyed
         [0x1F, k @ (1 | 2)] if !TX_ARMED.load(Relaxed) => {
@@ -4436,6 +4744,10 @@ fn tx_clock(by_ptt: bool, limit_ms: u32) {
 fn SysTick() {
     let quiet = QUIET.load(Relaxed) + 1;
     QUIET.store(quiet, Relaxed);
+    // v0.89: the stack in its last 4 KB (four words of its paint, 1 KB apart: the drawing's band alone is 4 KB)
+    if (0..4).any(|k| rd(((stack_bounds().0 + 3) & !3) + STACK_GUARD + k * 1024) != STACK_PAINT) {
+        crash(CRASH_STACK, 0);
+    }
     if quiet >= 30_000 / TICK_MS {
         crash(CRASH_STOPPED, 0);
     }
@@ -4469,6 +4781,9 @@ fn SysTick() {
 
 const CRASH_FAULT: u32 = 1;
 const CRASH_STOPPED: u32 = 2;
+const CRASH_STACK: u32 = 3;
+/// The lowest of the words looked at: so far above the statics.
+const STACK_GUARD: u32 = 256;
 const CRASH_MAGIC: u32 = 0x5254_3838;
 /// The last crash, in RAM that start-up code leaves alone (the stock bootloader's own RAM ends well below it): the
 /// magic, the cause (0 told already), where, and how many in a row.

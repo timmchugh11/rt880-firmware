@@ -1,5 +1,5 @@
 //! What a packet says of its station (rt880-app's report.rs) against Ferrite's own parser (uaprs) and heard list.
-use ferrite_app_c::aprs::AprsCfg;
+use ferrite_app_c::aprs::{mic_e_code, AprsCfg};
 use ferrite_app_c::aprs_live::uaprs::ax25::{Address, Frame};
 use ferrite_app_c::aprs_live::uaprs::parse::{parse, Packet};
 use ferrite_app_c::aprs_live::{AprsLive, FRAME_MAX};
@@ -8,7 +8,7 @@ use rt880_app::report::{read, Place, Text};
 /// Ferrite's: the same fields as its heard list takes from a packet. The last: it has weather.
 fn theirs(dest: &[u8], info: &[u8]) -> Option<(Option<Place>, Vec<u8>, bool)> {
     Some(match parse(dest, info).ok()? {
-        Packet::Position { pos, comment, weather, .. } => (Some(place(&pos)), comment.bytes().take(40).collect(), weather.is_some() || pos.code == b'_'),
+        Packet::Position { pos, comment, weather, mic_e, .. } => (Some(Place { mic_e: mic_e.map_or(0, |m| mic_e_code(m.bits, m.custom)), device: mic_e.and_then(|m| m.device).map_or(0, |d| d + 1), ..place(&pos) }), comment.bytes().take(40).collect(), weather.is_some() || pos.code == b'_'),
         Packet::Object { pos, comment, .. } | Packet::Item { pos, comment, .. } => (Some(place(&pos)), comment.bytes().take(40).collect(), pos.code == b'_'),
         Packet::Status { text, .. } => (None, text[..text.len().min(40)].to_vec(), false),
         _ => (None, vec![], false),
@@ -22,6 +22,8 @@ fn place(p: &ferrite_app_c::aprs_live::uaprs::parse::Position) -> Place {
         sym: ferrite_app_c::data::Sym::new(p.table, p.code),
         course: p.course.map(|c| (c, (p.speed.unwrap_or(0) as u32 * 1852 / 1000) as u16)),
         alt: p.altitude.map(|ft| (ft as i64 * 3048 / 10_000) as i32),
+        mic_e: 0,
+        device: 0,
     }
 }
 
@@ -42,7 +44,7 @@ fn same(dest: &[u8], info: &[u8], near: i32) {
     assert_eq!(o.is_some(), t.is_some(), "{what}: {o:?} {t:?}");
     if let (Some(o), Some(t)) = (o, t) {
         assert!((o.lat - t.lat).abs() <= near && (o.lon - t.lon).abs() <= near, "{what}: {o:?} {t:?}");
-        assert_eq!((o.sym, o.course), (t.sym, t.course), "{what}");
+        assert_eq!((o.sym, o.course, o.mic_e, o.device), (t.sym, t.course, t.mic_e, t.device), "{what}");
         match (o.alt, t.alt) {
             (Some(a), Some(b)) => assert!((a - b).abs() <= 1 + b.abs() / 1000, "{what}: {a} {b}"),
             (a, b) => assert_eq!(a, b, "{what}"),

@@ -35,7 +35,7 @@ impl Station {
 }
 
 /// A seek asked for: its number (1 to 255; another one is another seek), up or down, the band and the channels' spacing
-/// (10 kHz).
+/// (10 kHz; below 30 MHz kHz).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Ask {
     pub n: u8,
@@ -53,7 +53,7 @@ pub struct Seek {
     /// The one running (its number, 1 up; 0 none).
     on: u8,
     polled: u32,
-    /// The last one that ended by itself: its number, and the station it landed on (10 kHz; 0 none).
+    /// The last one that ended by itself: its number, and the station it landed on (as its band; 0 none).
     pub done: (u8, u16),
 }
 
@@ -88,6 +88,14 @@ impl Seek {
                 Some(a) if self.done.0 != a.n => {
                     // quiet, as between stations; its volume comes back once it has landed
                     chip.volume(0, d)?;
+                    if chip.mode() == Some(si4732::Mode::Am) {
+                        // HF-31: in kHz, to the band's ends and not round them
+                        chip.am_seek_band(a.lo, a.hi, d)?;
+                        chip.set_property(prop::AM_SEEK_FREQ_SPACING, a.spacing, d)?;
+                        chip.seek_start(a.up, false, d)?;
+                        (self.on, self.polled) = (a.n, now);
+                        return Ok(At::Begun);
+                    }
                     // the band and the spacing are Ferrite's; what makes a station stays the chip's own (AN332's defaults:
                     // SNR 3 dB, 20 dBuV and up, properties 0x1403 and 0x1404), as Ferrite leaves it
                     chip.set_property(prop::FM_SEEK_BAND_BOTTOM, a.lo, d)?;
@@ -173,7 +181,7 @@ pub(crate) fn on(app: &App) -> bool {
 /// That slot is where the seek was, or landed.
 fn there(app: &App) -> bool {
     let s = &app.seek;
-    vfo(app) && on(app) && app.active == s.slot && app.slots[s.slot as usize].f == s.f
+    (app.hf.on || vfo(app) && on(app)) && app.active == s.slot && app.slots[s.slot as usize].f == s.f
 }
 
 /// UP and DOWN are the seek's: while it runs, and shortly after a landing.
@@ -193,6 +201,12 @@ pub(crate) fn start(app: &mut App, up: bool) {
     if app.seek.on && app.seek.up == up {
         return;
     }
+    seek(app, up);
+}
+
+/// A seek begun on the active slot (HF mode's too: HF-31).
+pub(crate) fn seek(app: &mut App, up: bool) {
+    let a = app.active;
     app.seek = Seeking { on: true, up, n: app.seek.n % 255 + 1, slot: a, f: app.slots[a as usize].f, t: app.now };
     app.part = true;
 }
@@ -209,6 +223,11 @@ pub(crate) fn ask(app: &App) -> Option<Ask> {
     let s = &app.seek;
     if !s.on || !there(app) {
         return None;
+    }
+    if app.hf.on {
+        // HF-31, HF-34: the SI4732's AM, by the band's channels: 9 or 10 kHz on medium wave, 9 below, 5 above
+        let am = ferrite_core::msg::SiOpts { flags: if app.set.region().is_none_or(|r| r.americas()) { 0 } else { ferrite_core::msg::SiOpts::MW_9K }, ..Default::default() };
+        return Some(Ask { n: s.n, up: s.up, lo: 150, hi: 18_000, spacing: am.am_space((s.f / 100) as u16) });
     }
     let (lo, hi) = ferrite_app::bcast::band(app.set.region());
     let (lo, hi) = if (lo..=hi).contains(&s.f) { (lo, hi) } else { ferrite_app::bcast::WFM_BAND };
@@ -289,15 +308,16 @@ pub(crate) fn tick(app: &mut App) {
         return stop(app); // tuned elsewhere meanwhile: typed, from Console, another slot
     }
     let (n, f) = app.live.sought;
+    let unit = if app.hf.on { 100 } else { 1000 };
     let to = if n == s.n {
-        f as Freq10 * 1000
+        f as Freq10 * unit
     } else if app.now.wrapping_sub(s.t) >= GIVE_UP_MS {
         0
     } else {
         return;
     };
     stop(app);
-    if to == 0 || to / 1000 == s.f / 1000 {
+    if to == 0 || to / unit == s.f / unit {
         app.note("No station found", "");
     } else {
         app.slots[s.slot as usize].f = to;

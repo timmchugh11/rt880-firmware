@@ -1,15 +1,15 @@
 # Building
 
-You need [Rust through rustup](https://rustup.rs) and Python 3. The pinned Rust installs itself (`rust-toolchain.toml`). On Windows without Visual Studio's C libraries, rustup's
+You need [Rust through rustup](https://rustup.rs), Python 3, and two packages of its: `pip install pyelftools capstone`. The pinned Rust installs itself (`rust-toolchain.toml`). On Windows without Visual Studio's C libraries, rustup's
 `x86_64-pc-windows-gnu` host works.
 
 ```sh
 git clone https://github.com/timmchugh11/rt880-firmware firmware
 cd firmware
-python tools/build.py --quick              # dist/rt880-ui-v0.92-receive-only-slot.bin
+python tools/build.py --quick              # dist/rt880-ui-v0.96-receive-only-slot.bin
 ```
 
-That is the firmware. Ferrite's libraries are fetched from its own repository at the tag v0.9.17.
+That is the firmware. Ferrite's libraries are fetched from its own repository, at one commit (311d29e2).
 
 | Flag | |
 |---|---|
@@ -31,7 +31,7 @@ They check the firmware against RT880 Console's and Ferrite's own code, which ha
 somewhere/
   firmware/     this repository
   console/      RT880 Console
-  ferrite/      Ferrite v0.9.17 with Console's patches/ferrite-radio-rt880.patch
+  ferrite/      Ferrite's commit 311d29e2 with Console's patches/ferrite-radio-rt880.patch
 ```
 
 ```sh
@@ -42,7 +42,7 @@ node console/tools/setup-ferrite.mjs                   # makes ferrite/
 ```sh
 cd firmware/linktest
 cargo test                                             # the build that transmits: every test
-cargo test --no-default-features --test rxonly         # the receive-only one: nothing transmits
+cargo test --no-default-features --test rxonly --test sends   # the receive-only one: nothing transmits
 ```
 
 `python tools/build.py` runs both, and then builds.

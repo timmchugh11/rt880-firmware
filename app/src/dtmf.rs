@@ -80,6 +80,7 @@ pub(crate) fn rename(app: &mut App, i: u8, name: &[u8]) {
     }
 }
 
+#[inline(never)]
 pub(crate) fn list_key(app: &mut App, ev: Ev) {
     let i = app.cur().sel as u8;
     match ev {
@@ -120,6 +121,7 @@ pub(crate) fn row_text(app: &App, i: u8) -> (Buf<16>, Buf<16>) {
     }
 }
 
+#[inline(never)]
 pub(crate) fn list_draw(app: &App, lcd: &mut AnyPanel<'_>, d: Draw) {
     if d == Draw::Live {
         return;
@@ -138,6 +140,7 @@ pub(crate) fn list_draw(app: &App, lcd: &mut AnyPanel<'_>, d: Draw) {
     help_at(lcd, words::MEMORIES, b"MENU 0 8 5 2");
 }
 
+#[inline(never)]
 pub(crate) fn key(app: &mut App, ev: Ev) {
     match ev {
         Ev::Long(Key::Menu) => keep(app),
@@ -206,6 +209,7 @@ pub(crate) fn head(app: &App) -> Buf<24> {
     b
 }
 
+#[inline(never)]
 pub(crate) fn draw(app: &App, lcd: &mut AnyPanel<'_>, d: Draw) {
     if d == Draw::Live {
         return;

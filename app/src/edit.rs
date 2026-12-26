@@ -3,9 +3,10 @@
 use crate::digits::DIG_46;
 use crate::draw::*;
 use crate::keys::{Ev, Key};
+use crate::labels::Pick;
 use crate::menu;
 use crate::model::*;
-use crate::{helptext, App, Screen};
+use crate::{helptext, labels, App, Screen, SLOTS};
 use ferrite_ui::canvas;
 use ferrite_ui::fonts::{BODY, BODY_B, TITLE};
 use ferrite_ui::gfx::*;
@@ -27,28 +28,49 @@ pub(crate) fn open(app: &mut App, it: Item) {
 }
 
 fn bounds(it: Item) -> (u8, u8) {
-    match it.opts() {
-        Opts::List(l) => (0, l.len() as u8 - 1),
-        Opts::Range(lo, hi) => (lo, hi),
+    match labels::opts(it) {
+        Pick::List(n) => (0, n - 1),
+        Pick::Range(lo, hi) => (lo, hi),
     }
 }
 
+#[inline(never)]
 pub(crate) fn key(app: &mut App, it: Item, ev: Ev) {
     match ev {
         Ev::Down(Key::Up) | Ev::Repeat(Key::Up) => change(app, it, 1),
         Ev::Down(Key::Down) | Ev::Repeat(Key::Down) => change(app, it, -1),
         Ev::Short(Key::Digit(d)) => {
             let (lo, hi) = bounds(it);
-            if matches!(it.opts(), Opts::Range(..)) && d >= lo && d <= hi {
+            if matches!(labels::opts(it), Pick::Range(..)) && d >= lo && d <= hi {
                 set(app, it, d);
             }
         }
+        // GPS-23: the date and time by hand
+        Ev::Short(Key::Hash) if it == Item::Clock => crate::text::open(app, crate::text::TextFor::Clock, b""),
         Ev::Short(Key::Menu) => {
             app.back();
             if it == Item::Offset && app.edit_val == SPLIT {
                 return crate::entry::open(app, crate::entry::For::Split, None);
             }
             crate::chans::keep(app, it);
+            let (v, new) = (app.edit_val, app.edit_val != app.edit_orig);
+            match it {
+                Item::PinMode if new && v == 0 => crate::pin::open(app, crate::pin::OFF),
+                Item::PinMode if app.set.pin_len == 0 && v != 0 => crate::pin::open(app, crate::pin::SET + v),
+                Item::ChanOnly if new && v != 0 => {
+                    app.put(it, v);
+                    for s in 0..SLOTS {
+                        // (a VFO back to the channel it left)
+                        if let (None, Some(n)) = (app.slots[s].chan, app.last_chan[s].filter(|&n| app.store.has(n))) {
+                            crate::chans::tune(app, s as u8, n);
+                        }
+                    }
+                    app.home();
+                    app.note("Channel-only", "hold # to leave");
+                }
+                Item::PinMode => app.put(it, v),
+                _ => {}
+            }
             if it == Item::PowerOn && app.edit_val == 2 {
                 let t = app.set.pon_text;
                 crate::text::open(app, crate::text::TextFor::PowerOn, t.as_bytes());
@@ -87,6 +109,11 @@ pub(crate) fn choices(app: &App, it: Item) -> Option<&'static [u8]> {
     match it {
         Item::Mode => Some(sl.modes(app.ssb_patch() == crate::ssb::State::Verified)),
         Item::Step => Some(sl.steps()),
+        // Ferrite's order with GPS; 24 h and 12 h alone without a receiver
+        Item::Clock => Some(if app.gps.seen { &[2, 0, 3, 1] } else { &[0, 1] }),
+        // (0 5 9 1 has Custom once there is one, 0 5 6 1 Smart with a receiver)
+        Item::AprsPath if app.acfg.custom_text().is_empty() => Some(&[0, 1, 2, 4, 5]),
+        Item::Beacon if !app.gps.seen => Some(&[0, 1, 2, 3, 4, 5, 6, 7, 8, 9]),
         _ => None,
     }
 }
@@ -109,10 +136,23 @@ fn change(app: &mut App, it: Item, d: i32) {
 
 fn set(app: &mut App, it: Item, v: u8) {
     app.edit_val = v;
-    app.put(it, v);
     app.part = true;
+    // these two only at MENU: nothing here is off without its PIN
+    if matches!(it, Item::PinMode | Item::ChanOnly) {
+        return;
+    }
+    app.put(it, v);
+    // a sound's own settings play it (as Ferrite's)
+    let s = match it {
+        Item::BeepVol => crate::sounds::KEY,
+        Item::MsgSound | Item::MsgVol => crate::sounds::MESSAGE,
+        Item::PermitVol => crate::sounds::PERMIT,
+        _ => return,
+    };
+    app.push(Cmd::Sound(s));
 }
 
+#[inline(never)]
 pub(crate) fn draw(app: &App, lcd: &mut AnyPanel<'_>, it: Item, d: Draw) {
     if d == Draw::Live {
         return;
@@ -120,7 +160,7 @@ pub(crate) fn draw(app: &App, lcd: &mut AnyPanel<'_>, it: Item, d: Draw) {
     let mut parent = app.nav[app.depth - 2];
     // opened by a held digit on home: its place in Quick
     if parent.s == Screen::Home {
-        (parent.s, parent.sel) = (Screen::Quick, menu::QUICK.iter().position(|e| matches!(e.act, menu::Act::Set(i) if i == it)).unwrap_or(0) as u16);
+        (parent.s, parent.sel) = (Screen::Quick, menu::QUICK.get().iter().position(|e| matches!(e.act, menu::Act::Set(i) if i == it)).unwrap_or(0) as u16);
     }
     let n = menu::num(parent.s, parent.sel as usize, menu::list(app, parent.s).len());
     if d == Draw::Full {
@@ -143,7 +183,7 @@ fn card(app: &App, lcd: &mut AnyPanel<'_>, it: Item, n: u8) {
     let mut title = Buf::<24>::new();
     title.push(&[b'0' + n]);
     title.push(b" ");
-    title.push(it.name().as_bytes());
+    title.push(labels::name(it).as_bytes());
     let mut right = Buf::<24>::new();
     right.push(b"default ");
     let first = match (it, choices(app, it)) {
@@ -162,7 +202,7 @@ fn card(app: &App, lcd: &mut AnyPanel<'_>, it: Item, n: u8) {
         (Item::Mode, true) => Buf::from(mode_name(app.edit_slot.mode).as_bytes()),
         _ => value_text(it, v),
     };
-    let opts = it.opts();
+    let opts = labels::opts(it);
     let (y, h) = (CARD_Y, CARD_H);
     // below 30 MHz without the patch: why three modes are missing
     let no_ssb = it == Item::Mode && app.slots[app.active as usize].f < crate::ssb::TOP && app.ssb_patch() == crate::ssb::State::Missing;
@@ -173,7 +213,7 @@ fn card(app: &App, lcd: &mut AnyPanel<'_>, it: Item, n: u8) {
         b.text4(16, y + 18, title.as_bytes(), &BODY_B, TEXT, SURFACE);
         b.text4_aligned(224, y + 18, Align::Right, right.as_bytes(), &BODY, SUB, SURFACE);
         match opts {
-            Opts::Range(lo, hi) => {
+            Pick::Range(lo, hi) if it != Item::Tz => {
                 b.text4_aligned(W / 2, y + 74, Align::Center, val.as_bytes(), &DIG_46, FREQ, SURFACE);
                 let vw = text4_width(val.as_bytes(), &DIG_46);
                 b.tri(W / 2 - vw / 2 - 22, y + 44, 9, 2, SUB);
@@ -189,23 +229,40 @@ fn card(app: &App, lcd: &mut AnyPanel<'_>, it: Item, n: u8) {
                     b.text4_aligned(x + (pitch - 5) / 2, y + 104, Align::Center, lab.as_bytes(), &BODY, c, SURFACE);
                 }
             }
-            Opts::List(l) => {
+            Pick::List(n) | Pick::Range(_, n) => {
                 b.text4_aligned(W / 2, y + 62, Align::Center, val.as_bytes(), &TITLE, FREQ, SURFACE);
                 let vw = text4_width(val.as_bytes(), &TITLE);
                 b.tri(W / 2 - vw / 2 - 20, y + 50, 9, 2, SUB);
                 b.tri(W / 2 + vw / 2 + 11, y + 50, 9, 3, SUB);
-                let mut items: [&[u8]; 8] = [b""; 8];
                 let own = choices(app, it);
-                let k = own.map_or(l.len(), |c| c.len()).min(8);
-                for (i, s) in items[..k].iter_mut().enumerate() {
-                    *s = l[own.map_or(i, |c| c[i] as usize)].as_bytes();
-                }
+                // (a time zone's, one line of them)
+                let len = own.map_or(n as usize, |c| c.len());
+                let k = len.min(if it == Item::Tz { 3 } else { 8 });
                 let on = own.map_or(Some(v as usize), |c| c.iter().position(|&x| x == v));
-                w::chips_sel(b, 16, y + 80, 208, &items[..k], on, SURFACE);
+                let word = |i: usize| if i < len { value_text(it, own.map_or(i as u8, |c| c[i])) } else { Buf::new() };
+                // a longer list's: as many before the one chosen as there is room for
+                let at = on.unwrap_or(0);
+                let (mut from, mut room) = (at + 1, 212);
+                while from > 0 && at + 1 - from < k {
+                    room -= text4_width(word(from - 1).as_bytes(), &BODY) + 14;
+                    if room < 0 {
+                        break;
+                    }
+                    from -= 1;
+                }
+                let mut x = 16;
+                for i in from..(from + k).min(len) {
+                    let t = word(i);
+                    w::chips_sel(b, x, y + 80, 224 - x, &[t.as_bytes()], (on == Some(i)).then_some(0), SURFACE);
+                    x += text4_width(t.as_bytes(), &BODY) + 14;
+                    if x >= 224 {
+                        break;
+                    }
+                }
             }
         }
         // Under the scale (a range) or the chips (a list), to the card's foot: three lines after chips, two after a scale.
-        let base = if matches!(opts, Opts::Range(..)) { y + 127 } else { y + 119 };
+        let base = if matches!(opts, Pick::Range(..)) && it != Item::Tz { y + 127 } else { y + 119 };
         w::wrap(b, 16, 208, base - 13, y + h - 3, base, 15, help, &BODY, TEXT, SURFACE);
     });
 }
@@ -220,7 +277,7 @@ fn rows_below(app: &App, lcd: &mut AnyPanel<'_>, ps: Screen, psel: usize) {
             let e = &ents[i];
             let v = menu::row_value(app, e);
             let grey = menu::greyed(app, e).is_some();
-            w::list_row(lcd, y, 22, &w::Row { num: Some(menu::num(ps, i, ents.len())), name: e.name.as_bytes(), value: v.as_bytes(), dot: false, selected: false, grey }, w::Cue::default(), false);
+            w::list_row(lcd, y, 22, &w::Row { num: Some(menu::num(ps, i, ents.len())), name: e.name().as_bytes(), value: v.as_bytes(), dot: false, selected: false, grey }, w::Cue::default(), false);
         } else {
             lcd.fill(0, y, W, 22, BG);
         }

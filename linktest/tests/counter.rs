@@ -99,3 +99,25 @@ fn keeps_to_its_window() {
     assert_eq!(found, 1, "not stopped at twice");
     assert!(STRONG > (160 - 56) * 2);
 }
+
+/// Tone search's detectors: Ferrite's newest set-up (its driver's `subtone_scan_on`, from 203.5 Hz up too) first; the older one
+/// after two seconds of a carrier with nothing found, until the carrier goes.
+#[test]
+fn tone_searchs_two_set_ups() {
+    let new = [(0x51, 0x1033), (0x52, 0x149A), (0x07, 0x0AD7)];
+    let old = [(0x51, 0x0300), (0x52, 0x0292), (0x07, 0x0AD7)];
+    let mut d = rt880_app::Detect::NEW;
+    assert_eq!(d.regs(), new);
+    assert!((0..100).all(|k| !d.step(50_000 + k * 100, false, false)), "waiting for a signal changes nothing");
+    let t = 60_000;
+    assert!((0..19).all(|k| !d.step(t + k * 100, true, false)));
+    assert_eq!(d.regs(), new);
+    assert!(d.step(t + 2_000, true, false));
+    assert_eq!(d.regs(), old);
+    assert!(!d.step(t + 4_100, true, false) && !d.step(t + 4_200, true, true), "kept while the carrier is there");
+    assert!(d.step(t + 4_300, false, true));
+    assert_eq!(d.regs(), new);
+    // found by the first: it stays
+    assert!((0..100).all(|k| !d.step(t + 5_000 + k * 100, true, k > 7)));
+    assert_eq!(d.regs(), new);
+}

@@ -25,16 +25,25 @@ doesn't support it: please don't take its faults to them. What is known of the R
 | Receive FM and NFM, squelch, CTCSS, DCS, DTMF decoding, S-meter | Daily use |
 | FM broadcast with RDS | Daily use |
 | Watch over three slots, scan, monitor, mute, band scope with waterfall, frequency counter, tone search | Used on the radio |
+| **[New in v0.96](CHANGELOG.md)** | **Much of it has only been opened on the radio and tested on a PC** |
+| [Pager](docs/DECODERS.md) (POCSAG 512, 1200, 2400) and Morse IDs, read off the air | Test signals: 48 of 48 pages, 2 of 2 IDs. No other radio's yet |
+| [ACARS](docs/DECODERS.md) | Built; not tried on the radio |
+| [Range scans, the Local zone, HF mode, fox hunt, bands and recent channels as lists](docs/RECEIVE.md) | Automatic tests; screens opened on the radio |
+| [Satellites](docs/SAT.md): passes, Doppler, pointing. Receiving only | Automatic tests; no pass followed yet |
+| [Sounds, LEDs, Low Power Mode, auto power off, PIN](docs/SYSTEM.md) | Automatic tests; hardly used on the radio |
 | Watch on Zones (every channel of the slots' zones; not while APRS mode is on), the channel editor on the radio | Used on the radio |
 | The zone editor, key lock modes, DTMF memories, home layouts | Automatic tests; little or no use on the radio |
-| [APRS messages](docs/APRS.md): this release shows and keeps those sent to you, and can't acknowledge them | New. 10 of 10 read from a test signal on 144.800 MHz; none from anybody else's radio yet |
-| [The APRS stations heard](docs/APRS.md): who, where, course, comment. Since v0.88 | New. Test packets read and kept right: 7 of 7 one day, 6 of 7 the next; no real station yet |
+| [APRS messages](docs/APRS.md), as conversations: this release shows and keeps those sent to you, and can't acknowledge them | 10 of 10 read from a test signal on 144.800 MHz; none from anybody else's radio yet |
+| [The APRS stations heard](docs/APRS.md): who, where, how far, course, comment | Test packets read and kept right: 15 of 15 with v0.95, whose APRS code this is; no real station yet |
 | Airband AM | Built; no station heard yet |
 | AM, USB, LSB and CW below 30 MHz (the SI4732; SSB needs the patch the stock firmware leaves in the radio) | Built; no antenna to try it with |
 | [RT880 Console](https://github.com/timmchugh11/rt880-console-app), a program for the PC: channels, settings, live screen, sound, updates over the cable | Daily use |
 | Transmit FM and NFM on 2 m and 70 cm, tones, DTMF, end tone, 1750 Hz | Works, used on the air. Not in this release: [why](#why-it-doesnt-transmit) |
 
-Not there: GPS, APRS beacons and distances, other digital modes, Bluetooth, transmitting on HF or 800 MHz.
+Only in a build that transmits: APRS acknowledgements, messages, beacons, a digipeater, KISS to the PC's programs both ways. Built and switched off in every build: the
+[crossband repeater](docs/CROSSBAND.md) and the satellites' uplinks.
+
+Not there: SSTV, other digital modes, Bluetooth, VOX, transmitting on HF or 800 MHz. GPS is for the RT-880G, which [nobody has tried this on](docs/GPS.md).
 
 ## Why it doesn't transmit
 
@@ -57,7 +66,8 @@ Nothing here says the radio meets any standard, with this firmware or without it
 | | |
 |---|---|
 | [INSTALL.md](docs/INSTALL.md), [RECOVERY.md](docs/RECOVERY.md) | Putting it on, and getting back |
-| [KEYS.md](docs/KEYS.md), [APRS.md](docs/APRS.md) | What each key does; APRS messages |
+| [KEYS.md](docs/KEYS.md), [RECEIVE.md](docs/RECEIVE.md), [SYSTEM.md](docs/SYSTEM.md) | What each key does; scanning, lists and HF mode; sound, light, power, the PIN |
+| [APRS.md](docs/APRS.md), [DECODERS.md](docs/DECODERS.md), [SAT.md](docs/SAT.md), [GPS.md](docs/GPS.md), [CROSSBAND.md](docs/CROSSBAND.md) | APRS; pagers, Morse and ACARS; satellites; the RT-880G's GPS; the repeater that is switched off |
 | [KNOWN-ISSUES.md](docs/KNOWN-ISSUES.md) | What is wrong |
 | [VALIDATION.md](docs/VALIDATION.md) | What was checked, how, and what wasn't |
 | [BUILDING.md](docs/BUILDING.md), [TOOLS.md](docs/TOOLS.md) | Building it, the same file each time; the scripts |
@@ -72,16 +82,20 @@ Nothing here says the radio meets any standard, with this firmware or without it
 - **On a radio with another bootloader** than the one tried, it never transmits.
 - **The build that transmits:** nothing goes out until a region is set. A new radio's example channels are receive only, every slot starts on Low.
   A clock of its own turns the transmitter off when PTT is let go, when the firmware stops, or at the time limit.
+- **Every other way to send asks the same first:** messages, beacons, answers, the digipeater, KISS and the repeater are all refused in the receive-only build, and a
+  test tries each of them in both builds.
 - **Nothing sent over the cable makes it transmit,** with one exception in the build that transmits: a message Console writes goes out when APRS mode is on.
   APRS mode is also the one thing that transmits with nobody at PTT. It is off until you turn it on, and sends nothing without a callsign.
 - **A crash** turns the transmitter off and restarts the radio.
-- **It writes only its own part of the flash memory.** Where that holds data it doesn't know, it saves nothing there, and the installer stops before it writes the fonts.
+- **It writes only its own part of the flash memory.** Where that holds data it doesn't know, it saves nothing there, and the installer leaves it alone and says so.
+- **The screens' code on the flash memory is checked each time** before it runs: a damaged or foreign one is never run, and the screen says "Page missing".
 
 ## Layout
 
 | Path | What |
 |---|---|
 | `app/` | The user interface, one state machine for the radio and the simulator |
+| `ferrite-ui/` | Ferrite's drawing library with one small change, made by `tools/ferrite_ui.py` |
 | `radio/` | The hardware side: display, keys, receivers, transmitter, cable |
 | `sim/` | A simulator for the PC: `cargo sim` |
 | `linktest/` | The tests, against Console's and Ferrite's own code |

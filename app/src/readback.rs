@@ -7,6 +7,7 @@
 //! The Listener follows ferrite-app's (uistate.rs): the same line format, rows and limits.
 use crate::draw::{head_text, Draw};
 use ferrite_ui::panel::Panel;
+use crate::labels::word;
 use crate::menu;
 use crate::model::*;
 use crate::{home, App, Screen};
@@ -15,6 +16,15 @@ use ferrite_ui::widgets as w;
 
 /// One line of the readback (a line longer than an answer is cut there anyway).
 pub(crate) type Line = Buf<232>;
+
+/// Row `k` of a list whose code is on a page, or what is asked before something is deleted ([`App::said`]); `n`: how many rows.
+#[derive(Default)]
+pub(crate) struct Said {
+    pub n: u16,
+    pub name: Buf<32>,
+    pub value: Buf<32>,
+    pub grey: bool,
+}
 
 /// A string in double quotes: `"` and `\\` escaped, the font's arrows as `^ v > <`, other control bytes as `?`.
 fn q(l: &mut Line, s: &[u8]) {
@@ -67,78 +77,112 @@ fn key_text(k: &str) -> &str {
 }
 
 fn screen_id(s: Screen) -> &'static str {
-    match s {
-        Screen::Home => "Home",
-        Screen::Quick => "Quick",
-        Screen::More => "More",
-        Screen::Group(_) => "Group",
-        Screen::Edit(_) => "Edit",
-        Screen::Entry => "Entry",
-        Screen::Zones => "Zones",
-        Screen::Channels(_) => "Channels",
-        Screen::Zone(_) => "Zone",
-        Screen::Confirm => "Confirm",
-        Screen::Dtmf => "Dtmf",
-        Screen::DtmfMems => "DtmfMems",
-        Screen::Events | Screen::Event => "Log",
-        Screen::Msgs | Screen::Msg => "Msgs",
-        Screen::Heard | Screen::Station => "Heard",
-        Screen::Scan => "Scan",
-        Screen::Status => "Status",
-        Screen::About => "About",
-        Screen::KeyTest => "KeyTest",
-        Screen::Help => "Help",
-        Screen::Tones => "Tones",
-        Screen::Counter => "Counter",
-        Screen::Emergency => "Emergency",
-        Screen::Scope => "Scope",
-        Screen::ToneSearch => "ToneSearch",
-        Screen::ChEdit => "ChEdit",
-        Screen::Text => "Text",
-        Screen::Save => "Save",
-        Screen::Tx => "Transmit",
-    }
+    let l = match s {
+        Screen::Home | Screen::Cable => const { word("Home") },
+        Screen::Quick => const { word("Quick") },
+        Screen::More => const { word("More") },
+        Screen::Group(_) => const { word("Group") },
+        Screen::Edit(_) => const { word("Edit") },
+        Screen::Entry => const { word("Entry") },
+        Screen::Zones => const { word("Zones") },
+        Screen::Channels(_) => const { word("Channels") },
+        Screen::Zone(_) => const { word("Zone") },
+        Screen::Confirm => const { word("Confirm") },
+        Screen::Dtmf => const { word("Dtmf") },
+        Screen::DtmfMems => const { word("DtmfMems") },
+        Screen::Events | Screen::Event => const { word("Log") },
+        Screen::Msgs | Screen::Msg => const { word("Msgs") },
+        Screen::Heard | Screen::Station => const { word("Heard") },
+        Screen::Acars | Screen::AcarsMsg => const { word("ACARS") },
+        Screen::Traffic => const { word("Traffic") },
+        Screen::Contacts => const { word("Contacts") },
+        Screen::Sent => const { word("Sent") },
+        Screen::Scan => const { word("Scan") },
+        Screen::Hits => const { word("Hits") },
+        Screen::Ranges => const { word("Ranges") },
+        Screen::Range(_) => const { word("Range") },
+        Screen::Skips => const { word("Skips") },
+        Screen::Lists | Screen::Near => const { word("Local") },
+        Screen::Status => const { word("Status") },
+        Screen::About => const { word("About") },
+        Screen::KeyTest => const { word("KeyTest") },
+        Screen::Help => const { word("Help") },
+        Screen::Tones => const { word("Tones") },
+        Screen::Counter => const { word("Counter") },
+        Screen::Emergency => const { word("Emergency") },
+        Screen::Scope => const { word("Scope") },
+        Screen::ToneSearch => const { word("ToneSearch") },
+        Screen::Fox => const { word("Fox hunt") },
+        Screen::Hf => const { word("HF") },
+        Screen::HfRecent => const { word("HF recent") },
+        Screen::ChEdit => const { word("ChEdit") },
+        Screen::Text => const { word("Text") },
+        Screen::QuickMsgs => const { word("Quick messages") },
+        Screen::Save => const { word("Save") },
+        Screen::Tx => const { word("Transmit") },
+        Screen::PosEntry | Screen::AprsIn | Screen::AprsHeard | Screen::AprsTraffic | Screen::AprsOut | Screen::AprsBeacon | Screen::AprsTake | Screen::AprsKeep | Screen::AprsDo | Screen::AprsAsk | Screen::AprsDigi | Screen::StationTop => const { word("PosEntry") },
+        Screen::Crossband | Screen::Repeat => const { word("Crossband") },
+        Screen::Smart => const { word("Smart beacon") },
+        Screen::Sats => const { word("SatList") },
+        Screen::SatPass => const { word("SatPass") },
+        Screen::SatPoint => const { word("SatPoint") },
+        Screen::SatOpts => const { word("SatOptions") },
+        Screen::SatAlarm => const { word("SatAlarm") },
+        Screen::GpsPos => const { word("Position") },
+        Screen::GpsSky => const { word("Satellites") },
+        Screen::Waypoints => const { word("Waypoints") },
+        Screen::GoTo => const { word("Go to") },
+        Screen::WpOpts => const { word("Options") },
+        Screen::GpsRx => const { word("Receiver") },
+        Screen::Permit => const { word("Talk permit") },
+        Screen::Pin(_) => const { word("PIN") },
+        Screen::Alert => const { word("Alert") },
+    };
+    l.get()
 }
 
-/// Line `i` of the readback into `l` (empty for a line this screen hasn't); false past the last. `drawn`: the
-/// screen as drawn (LINK-19.5), for every screen but home's default layout (as Ferrite: its cards aren't text).
-pub(crate) fn line(app: &App, i: usize, drawn: bool, l: &mut Line) -> bool {
-    if !drawn || app.cur().s == Screen::Home && app.vals[Item::Layout as usize] == 0 {
+/// The readback's lines from `from` on, each to `put` until it takes no more: the one to go on from then, None after the
+/// last. (A line this screen hasn't is empty.) `drawn`: the screen as drawn (LINK-19.5), for every screen but home's
+/// default layout (as Ferrite: its cards aren't text). It is drawn again once for all the lines of an answer, not once a
+/// line (LINK-47): the receiver and the keys wait meanwhile, and a list reads the SPI flash each time.
+pub(crate) fn lines(app: &App, from: usize, drawn: bool, put: &mut dyn FnMut(&Line) -> bool) -> Option<usize> {
+    let drawn = drawn && !(app.cur().s == Screen::Home && app.vals[Item::Layout as usize] == 0);
+    let (mut l, mut i) = (Line::new(), from);
+    while if drawn { i < HEAD && head(app, i, &mut l) } else { structured(app, i, &mut l) } {
+        if !put(&l) {
+            return Some(i);
+        }
+        i += 1;
+    }
+    if !drawn {
+        return None;
+    }
+    l.clear();
+    let bg = ferrite_ui::theme::map_bg(ferrite_ui::gfx::BG);
+    let mut lis = Listener { next: i - HEAD, n: 0, out: &mut l, put, full: false, k: 0, row: None, open: false, on: false, style: (0, 0, 0), win: (0, 0, 0, 0), bg };
+    // what the radio's own screen shows is as it was
+    let shown = app.scope_hash.clone();
+    app.draw_screen(&mut crate::draw::AnyPanel(&mut lis), Draw::Full);
+    app.scope_hash.iter().zip(&shown).for_each(|(c, was)| c.set(was.get()));
+    lis.end();
+    lis.full.then_some(HEAD + lis.next)
+}
+
+/// The lines before the drawn ones, line `i` of them.
+const HEAD: usize = 7;
+
+fn head(app: &App, i: usize, l: &mut Line) -> bool {
+    if i < 3 {
         return structured(app, i, l);
     }
+    l.clear();
     match i {
-        0..=2 => structured(app, i, l),
-        3 => {
-            l.clear();
-            toast_line(app, l);
-            true
-        }
-        4 => {
-            l.clear();
-            popup_line(app, l);
-            true
-        }
-        5 => {
-            l.clear();
-            hints_line(app, l);
-            true
-        }
-        6 => {
-            l.clear();
-            audio_line(l);
-            true
-        }
-        _ => {
-            l.clear();
-            let bg = ferrite_ui::theme::map_bg(ferrite_ui::gfx::BG);
-            let mut lis = Listener { want: i - 7, n: 0, out: l, got: false, k: 0, row: None, open: false, on: false, style: (0, 0, 0), win: (0, 0, 0, 0), bg };
-            // what the radio's own screen shows is as it was
-            let shown = app.scope_hash.clone();
-            app.draw_screen(&mut crate::draw::AnyPanel(&mut lis), Draw::Full);
-            app.scope_hash.iter().zip(&shown).for_each(|(c, was)| c.set(was.get()));
-            lis.got
-        }
+        3 => toast_line(app, l),
+        4 => popup_line(app, l),
+        5 => hints_line(app, l),
+        _ => audio_line(l),
     }
+    true
 }
 
 fn toast_line(app: &App, l: &mut Line) {
@@ -170,7 +214,7 @@ fn audio_line(l: &mut Line) {
 
 fn hints_line(app: &App, l: &mut Line) {
     l.push(b"hints");
-    for (k, v) in app.hints() {
+    for (k, v) in app.hints().pairs().all() {
         l.push(b" ");
         q(l, key_text(k).as_bytes());
         l.push(b" ");
@@ -187,7 +231,7 @@ fn structured(app: &App, i: usize, l: &mut Line) -> bool {
             l.push(screen_id(s).as_bytes());
             l.push(b" ");
             q(l, if app.name().is_empty() { b"Home" } else { app.name().as_bytes() });
-            kq(l, "title", app.name().as_bytes());
+            kq(l, "title", app.title());
             true
         }
         1 => {
@@ -196,7 +240,7 @@ fn structured(app: &App, i: usize, l: &mut Line) -> bool {
             kn(l, "dark", app.dark() as i32);
             kn(l, "locked", app.locked() as i32);
             kq(l, "active", &[b'A' + app.active]);
-            let letter = [b'A' + app.active];
+            let letter = [b'A' + app.sent_slot()];
             kq(l, "keyed", if app.keyed() { &letter } else { b"-" });
             kn(l, "remote", 0);
             kn(l, "heat", app.over.heat());
@@ -212,6 +256,11 @@ fn structured(app: &App, i: usize, l: &mut Line) -> bool {
                 1 => 2,
                 _ => 0,
             });
+            // (only a radio that has a receiver says so: Console goes by it)
+            if app.gps.seen {
+                l.push(b" gps=");
+                l.push(["off", "searching", "fix"][app.gps_state().0 as usize].as_bytes());
+            }
             kn(l, "battery", app.live.battery_pct as i32);
             kn(l, "low", app.live.battery_low as i32);
             let mut c = Buf::<8>::new();
@@ -247,9 +296,8 @@ fn body_len(app: &App) -> usize {
     match app.cur().s {
         Screen::Home => SLOTS + 1,
         Screen::Quick | Screen::More | Screen::Group(_) => menu::list(app, app.cur().s).len() + 1,
-        Screen::Zones => app.store.zones() as usize + 1,
+        Screen::Zones | Screen::Channels(_) => app.said(0).n as usize,
         Screen::DtmfMems => ferrite_app::data::DTMF_MEMS as usize,
-        Screen::Channels(z) => app.store.zone_len(z as u16),
         Screen::Zone(_) => crate::zones::ROWS_N,
         Screen::Scan | Screen::Tx => 1,
         _ => 1,
@@ -265,7 +313,7 @@ fn card(app: &App, s: u8, l: &mut Line) {
     let mut head = Buf::<28>::new();
     head_text(&app.store, &sl, &mut head);
     kq(l, "head", head.as_bytes());
-    kq(l, "state", home::state(app, s).0.as_bytes());
+    kq(l, "state", home::state_words(app, s).0.as_bytes());
     l.push(b" freq=");
     mhz(l, if app.scan.on && s == app.active { app.scan.f } else { sl.f });
     let name = home::chan_name(app, s).unwrap_or([0; 16]);
@@ -273,10 +321,10 @@ fn card(app: &App, s: u8, l: &mut Line) {
     kq(l, "mode", mode_name(sl.mode).as_bytes());
     kq(l, "tone", tone_text(sl.sent_tone()).as_bytes());
     kq(l, "shift", sl.shift_chip().as_bytes());
-    kq(l, "power", POWER[sl.power as usize].as_bytes());
+    kq(l, "power", crate::labels::choice(Item::Power, sl.power).as_bytes());
     kq(l, "s", home::level(app, rssi).as_bytes());
     kn(l, "meter", w::meter_level(rssi) as i32);
-    kn(l, "rx", (home::state(app, s).0 == "busy") as i32);
+    kn(l, "rx", (home::state(app, s).0.starts_with("RX")) as i32);
     kn(l, "scan", (app.scan.on && s == app.active) as i32);
     l.push(if sl.mode == 6 { b" kind=broadcast" as &[u8] } else { b" kind=slot" });
 }
@@ -316,50 +364,48 @@ fn body(app: &App, k: usize, l: &mut Line) {
     let nav = app.cur();
     let sel = nav.sel as usize;
     match nav.s {
+        Screen::Cable => {}
         Screen::Home if k == SLOTS => bcast(app, l),
         Screen::Home => card(app, k as u8, l),
-        Screen::Scan | Screen::Tx => card(app, app.active, l),
+        Screen::Scan | Screen::Tx | Screen::Hf => card(app, app.active, l),
         Screen::Quick | Screen::More | Screen::Group(_) => {
             let ents = menu::list(app, nav.s);
             match ents.get(k) {
-                Some(e) => row(l, Some(menu::num(nav.s, k, ents.len())), e.name.as_bytes(), menu::row_value(app, e).as_bytes(), k == sel, menu::greyed(app, e).is_some()),
+                Some(e) => row(l, Some(menu::num(nav.s, k, ents.len())), e.name().as_bytes(), menu::row_value(app, e).as_bytes(), k == sel, menu::greyed(app, e).is_some()),
                 None => {
                     let e = &ents[sel];
                     l.push(b"help ");
-                    q(l, e.name.as_bytes());
+                    q(l, e.name().as_bytes());
                     l.push(b" ");
                     q(l, menu::words(app, e, &mut [0; crate::helptext::MAX]));
                 }
             }
         }
-        Screen::Zones => {
-            let mut v = Buf::<8>::new();
-            let _ = ufmt::uwrite!(v, "{}", app.store.zone_len(k as u16));
-            row(l, None, crate::chans::zone_name(app, k as u16).as_bytes(), v.as_bytes(), k == sel, false);
-        }
-        Screen::Channels(z) => {
-            if let Some(c) = app.store.nth(z as u16, k) {
-                row(l, None, crate::store::trim(&c.name), w::freq3(c.rx).as_bytes(), k == sel, false);
+        Screen::Zones | Screen::Channels(_) | Screen::Zone(_) => {
+            let t = app.said(k);
+            if k < t.n as usize {
+                row(l, None, t.name.as_bytes(), t.value.as_bytes(), k == sel, t.grey);
             }
         }
-        Screen::Zone(z) => {
-            let (n, v) = crate::zones::row_text(app, z, k);
-            row(l, None, n.as_bytes(), v.as_bytes(), k == sel, crate::zones::grey(k));
-        }
         Screen::Confirm => {
-            let (title, what, _) = crate::zones::words(app);
+            let t = app.said(0);
             l.push(b"value ");
-            q(l, title.as_bytes());
-            kq(l, "text", what.as_bytes());
+            q(l, t.name.as_bytes());
+            kq(l, "text", t.value.as_bytes());
         }
         Screen::Edit(it) => {
             l.push(b"value ");
-            q(l, it.name().as_bytes());
+            q(l, crate::labels::name(it).as_bytes());
             kq(l, "text", crate::draw::value_text(it, app.edit_val).as_bytes());
         }
         Screen::Entry => {
             l.push(b"value \"Frequency, MHz\"");
             kq(l, "text", app.entry.as_bytes());
+        }
+        Screen::Alert => {
+            l.push(b"value ");
+            q(l, app.alert.kind.as_bytes());
+            kq(l, "text", app.alert.head.as_bytes());
         }
         Screen::Dtmf => {
             l.push(b"value ");
@@ -378,19 +424,53 @@ fn body(app: &App, k: usize, l: &mut Line) {
             l.push(b"value \"Messages\"");
             kq(l, "text", crate::msgs::shown(app).as_bytes());
         }
+        Screen::Contacts => {
+            l.push(b"value \"Contacts\"");
+            kq(l, "text", crate::keep::contact(app, sel).map_or(Buf::new(), |c| c.0).as_bytes());
+        }
+        Screen::Sent => {
+            l.push(b"value \"Sent\"");
+            kq(l, "text", app.aprs.beacon.get(sel).map_or(Buf::new(), |s| s.by[0]).as_bytes());
+        }
         Screen::Heard | Screen::Station => {
             l.push(b"value \"Heard\"");
-            kq(l, "text", crate::heard::at(app).map_or(&[][..], |s| s.call.as_bytes()));
+            kq(l, "text", crate::heard::at(app).map_or(Buf::new(), |s| s.call).as_bytes());
+        }
+        Screen::Traffic => {
+            l.push(b"value \"Traffic\"");
+            kq(l, "text", crate::traffic::at(app).map_or(Buf::new(), |r| r.src).as_bytes());
+        }
+        Screen::Acars | Screen::AcarsMsg => {
+            l.push(b"value \"ACARS\"");
         }
         Screen::Emergency => {
             l.push(b"value \"Emergency frequency\"");
         }
+        Screen::Smart => {
+            l.push(b"value \"Smart beacon\"");
+            kq(l, "text", crate::smart::preset(app).as_bytes());
+        }
+        Screen::PosEntry => {
+            l.push(b"value \"Fixed position\"");
+            kq(l, "text", if app.set.fixed_on { crate::geo::pos_text(app.set.fixed, app.set.coord_fmt) } else { Buf::new() }.as_bytes());
+        }
+        Screen::AprsIn | Screen::AprsHeard | Screen::AprsTraffic | Screen::AprsOut | Screen::AprsBeacon | Screen::AprsTake | Screen::AprsKeep | Screen::AprsDo | Screen::AprsAsk | Screen::AprsDigi | Screen::StationTop => {}
+        Screen::Sats | Screen::SatPass | Screen::SatPoint | Screen::SatOpts | Screen::SatAlarm => crate::sats::line(app, l),
+        Screen::GpsPos | Screen::GpsSky | Screen::Waypoints | Screen::GoTo | Screen::WpOpts | Screen::GpsRx => {
+            l.push(b"value \"GPS\"");
+        }
         Screen::ChEdit | Screen::Save => {
             l.push(b"value \"Channel\"");
+        }
+        Screen::Hits | Screen::Ranges | Screen::Range(_) | Screen::Skips | Screen::Lists | Screen::Near | Screen::Fox | Screen::HfRecent => {
+            l.push(b"value \"Scan list\"");
         }
         Screen::Text => {
             l.push(b"value \"Text\"");
             kq(l, "text", app.text.as_bytes());
+        }
+        Screen::QuickMsgs => {
+            l.push(b"value \"Quick messages\"");
         }
         Screen::ToneSearch => {
             l.push(b"value \"Tone search\"");
@@ -409,9 +489,21 @@ fn body(app: &App, k: usize, l: &mut Line) {
             let sl = app.slots[app.active as usize];
             kq(l, "text", card_tone(sl.sent_tone(), sl.heard_tone()).as_bytes());
         }
+        Screen::Crossband | Screen::Repeat => {
+            l.push(b"value \"Crossband repeater\"");
+        }
         Screen::KeyTest => {
             l.push(b"value \"Key test\"");
             kq(l, "text", app.keylog[0].map(|e| e.key().name()).unwrap_or("").as_bytes());
+        }
+        // (how many digits, never which)
+        Screen::Pin(_) => {
+            l.push(b"value \"PIN\"");
+            kq(l, "text", b"******".get(..app.text.len()).unwrap_or(b""));
+        }
+        Screen::Permit => {
+            l.push(b"value \"Talk permit\"");
+            kq(l, "text", if app.set.permit_on { b"On" } else { b"Off" });
         }
         Screen::Status | Screen::About | Screen::Help => {
             let mut sb = Buf::<24>::new();
@@ -437,12 +529,13 @@ const RECT_MIN_PX: u32 = 64;
 
 /// The panel a screen is drawn again into: nothing is drawn; each text (`x,y,w,h,font,fg,bg,"text"`, `bg` `-` on the
 /// screen's own), coloured fill (`x,y,w,h,colour`) and icon (`x,y,w,h,colour,o`) goes into `t` lines, in drawing
-/// order. Only line `want` is written; the others are counted.
+/// order. The lines from `next` on go to `put`, until it is full; the others are counted.
 struct Listener<'a> {
-    want: usize,
+    next: usize,
     n: usize,
     out: &'a mut Line,
-    got: bool,
+    put: &'a mut dyn FnMut(&Line) -> bool,
+    full: bool,
     k: u32,
     row: Option<(i32, i32)>,
     open: bool,
@@ -453,11 +546,20 @@ struct Listener<'a> {
 }
 
 impl Listener<'_> {
+    /// The line being written is whole.
+    fn end(&mut self) {
+        if self.on {
+            self.on = (self.put)(self.out);
+            self.full = !self.on;
+            self.next += self.on as usize;
+            self.out.clear();
+        }
+    }
+
     fn ln(&mut self) -> bool {
-        let me = self.n == self.want;
+        self.end();
         self.n += 1;
-        self.got |= me;
-        me
+        !self.full && self.n > self.next
     }
 
     /// The next item's place: a new line for another row, or when this one is full. True if it goes into the line

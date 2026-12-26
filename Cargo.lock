@@ -119,8 +119,8 @@ dependencies = [
 
 [[package]]
 name = "ferrite-app"
-version = "0.9.17"
-source = "git+https://github.com/FerriteFW/ferrite?tag=v0.9.17#f4a1e8543c4e19a81db73f409346d8977e55b264"
+version = "0.9.18"
+source = "git+https://github.com/FerriteFW/ferrite?rev=311d29e20f885c1f85a536abcf5fffda45d5f94f#311d29e20f885c1f85a536abcf5fffda45d5f94f"
 dependencies = [
  "ferrite-core",
  "ferrite-ui",
@@ -130,8 +130,8 @@ dependencies = [
 
 [[package]]
 name = "ferrite-core"
-version = "0.9.17"
-source = "git+https://github.com/FerriteFW/ferrite?tag=v0.9.17#f4a1e8543c4e19a81db73f409346d8977e55b264"
+version = "0.9.18"
+source = "git+https://github.com/FerriteFW/ferrite?rev=311d29e20f885c1f85a536abcf5fffda45d5f94f#311d29e20f885c1f85a536abcf5fffda45d5f94f"
 dependencies = [
  "uafsk",
  "udsc",
@@ -142,8 +142,7 @@ dependencies = [
 
 [[package]]
 name = "ferrite-ui"
-version = "0.9.17"
-source = "git+https://github.com/FerriteFW/ferrite?tag=v0.9.17#f4a1e8543c4e19a81db73f409346d8977e55b264"
+version = "0.9.18"
 dependencies = [
  "ferrite-core",
  "ufmt",
@@ -496,7 +495,9 @@ dependencies = [
  "ferrite-core",
  "ferrite-ui",
  "si4732",
+ "udsp",
  "ufmt",
+ "upocsag",
  "uradio-bus",
 ]
 
@@ -611,7 +612,7 @@ checksum = "f8fadd59c855ef2080decdef8ff161eb6661b86933c9d82e5ba29dc602a55aba"
 [[package]]
 name = "si4732"
 version = "0.1.0"
-source = "git+https://github.com/FerriteFW/ferrite?tag=v0.9.17#f4a1e8543c4e19a81db73f409346d8977e55b264"
+source = "git+https://github.com/FerriteFW/ferrite?rev=311d29e20f885c1f85a536abcf5fffda45d5f94f#311d29e20f885c1f85a536abcf5fffda45d5f94f"
 dependencies = [
  "uradio-bus",
 ]
@@ -681,7 +682,7 @@ dependencies = [
 [[package]]
 name = "uafsk"
 version = "0.1.0"
-source = "git+https://github.com/FerriteFW/ferrite?tag=v0.9.17#f4a1e8543c4e19a81db73f409346d8977e55b264"
+source = "git+https://github.com/FerriteFW/ferrite?rev=311d29e20f885c1f85a536abcf5fffda45d5f94f#311d29e20f885c1f85a536abcf5fffda45d5f94f"
 dependencies = [
  "udsp",
  "ufx25",
@@ -690,7 +691,7 @@ dependencies = [
 [[package]]
 name = "uaprs"
 version = "0.1.0"
-source = "git+https://github.com/FerriteFW/ferrite?tag=v0.9.17#f4a1e8543c4e19a81db73f409346d8977e55b264"
+source = "git+https://github.com/FerriteFW/ferrite?rev=311d29e20f885c1f85a536abcf5fffda45d5f94f#311d29e20f885c1f85a536abcf5fffda45d5f94f"
 dependencies = [
  "udsp",
 ]
@@ -698,7 +699,7 @@ dependencies = [
 [[package]]
 name = "udsc"
 version = "0.1.0"
-source = "git+https://github.com/FerriteFW/ferrite?tag=v0.9.17#f4a1e8543c4e19a81db73f409346d8977e55b264"
+source = "git+https://github.com/FerriteFW/ferrite?rev=311d29e20f885c1f85a536abcf5fffda45d5f94f#311d29e20f885c1f85a536abcf5fffda45d5f94f"
 dependencies = [
  "uafsk",
 ]
@@ -706,7 +707,7 @@ dependencies = [
 [[package]]
 name = "udsp"
 version = "0.1.0"
-source = "git+https://github.com/FerriteFW/ferrite?tag=v0.9.17#f4a1e8543c4e19a81db73f409346d8977e55b264"
+source = "git+https://github.com/FerriteFW/ferrite?rev=311d29e20f885c1f85a536abcf5fffda45d5f94f#311d29e20f885c1f85a536abcf5fffda45d5f94f"
 
 [[package]]
 name = "ufmt"
@@ -738,7 +739,7 @@ checksum = "e87a2ed6b42ec5e28cc3b94c09982969e9227600b2e3dcbc1db927a84c06bd69"
 [[package]]
 name = "ufx25"
 version = "0.1.0"
-source = "git+https://github.com/FerriteFW/ferrite?tag=v0.9.17#f4a1e8543c4e19a81db73f409346d8977e55b264"
+source = "git+https://github.com/FerriteFW/ferrite?rev=311d29e20f885c1f85a536abcf5fffda45d5f94f#311d29e20f885c1f85a536abcf5fffda45d5f94f"
 dependencies = [
  "udsp",
 ]
@@ -752,17 +753,17 @@ checksum = "a2c754d6c33795a1c324727428e5a7dedb5b06195f9890bdbcba760d3e246563"
 [[package]]
 name = "upocsag"
 version = "0.1.0"
-source = "git+https://github.com/FerriteFW/ferrite?tag=v0.9.17#f4a1e8543c4e19a81db73f409346d8977e55b264"
+source = "git+https://github.com/FerriteFW/ferrite?rev=311d29e20f885c1f85a536abcf5fffda45d5f94f#311d29e20f885c1f85a536abcf5fffda45d5f94f"
 
 [[package]]
 name = "uradio-bus"
 version = "0.1.0"
-source = "git+https://github.com/FerriteFW/ferrite?tag=v0.9.17#f4a1e8543c4e19a81db73f409346d8977e55b264"
+source = "git+https://github.com/FerriteFW/ferrite?rev=311d29e20f885c1f85a536abcf5fffda45d5f94f#311d29e20f885c1f85a536abcf5fffda45d5f94f"
 
 [[package]]
 name = "usstv"
 version = "0.1.0"
-source = "git+https://github.com/FerriteFW/ferrite?tag=v0.9.17#f4a1e8543c4e19a81db73f409346d8977e55b264"
+source = "git+https://github.com/FerriteFW/ferrite?rev=311d29e20f885c1f85a536abcf5fffda45d5f94f#311d29e20f885c1f85a536abcf5fffda45d5f94f"
 
 [[package]]
 name = "version-compare"

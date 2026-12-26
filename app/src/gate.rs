@@ -15,6 +15,15 @@ const GOOD: u8 = 3;
 const APART_MS: u32 = 4;
 const LOST_MS: u32 = 80;
 
+/// REG_4E's upper byte, the squelch's delays, in a scan and in a look at another slot: open at once.
+pub const SCAN_OPEN_DELAY: u16 = 0x4200;
+
+/// The chip's own REG_4E as it is set up, at the start and after each transmission. It is set up again then, not reset: after an
+/// over begun in a scan or on a look, `read` still has the scan's delay, and what was known before stays (`was`).
+pub fn own_delay(read: u16, was: u16) -> u16 {
+    if read & 0xFF00 == SCAN_OPEN_DELAY { was } else { read }
+}
+
 #[derive(Clone, Copy, Default)]
 pub struct Gate {
     /// Bit 5 seen since the chip's squelch last shut.

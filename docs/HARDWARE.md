@@ -7,6 +7,7 @@ Everything below is what `radio/src/main.rs` relies on. Each fact says where it 
 - **[fagci]**: from [fagci's rt880-fw](https://github.com/fagci/rt880-fw), its notes and code. Used for facts; none of its source text is
   here ([PROVENANCE.md](PROVENANCE.md)).
 - **[Ferrite]**: Ferrite's own value or behaviour, from its source (v0.9.17).
+- **[schematic]**: the board's V2 schematic, used for facts; it isn't in this project.
 
 ## MCU and memory
 
@@ -15,7 +16,7 @@ Everything below is what `radio/src/main.rs` relies on. Each fact says where it 
 | MCU | Artery AT32F423, Cortex-M4F | [nicFW] [fagci] |
 | Stock bootloader | 0x08000000-0x080027FF, 10 KB. **Never written.** On the radio tried: 10,240 bytes, CRC-32 7F504417, SHA-256 starting 3520cdef9c187b34 | [radio] |
 | Application slot | 0x08002800, 246 blocks of 1 KB (251,904 bytes), the slot stock and nicFW use | [nicFW] [fagci] |
-| RAM | 0x20000000, 48 KB. This firmware uses the 44 KB below 0x2000B000; the top 4 KB are left to the bootloaders, as fagci leaves them | [fagci] |
+| RAM | 0x20000000, 48 KB. This firmware's data and stack are in the 44 KB below 0x2000B000. The top 4 KB, which fagci leaves to the bootloaders, are where screens kept on the SPI flash run (v0.89): the stock bootloader's own code uses nothing above 0x20000A80 | [fagci; the bootloader's code, and run in an emulator] |
 | Clock | 135 MHz from the internal 8 MHz oscillator (HICK) through the PLL. It runs 0.42 % fast on this radio, measured against the PC: 6 minutes a day | [fagci] [radio] |
 | The PLL at start | The bootloader leaves the PLL running (ns 96, fr /16: 24 MHz). PLLCFG is ignored while the PLL runs: switch to HICK and turn the PLL off first. v0.9 ran at 24 MHz without knowing it | [radio] |
 | External crystal | HEXT doesn't start on this radio: PF0 is the antenna relay | [radio] |
@@ -41,6 +42,7 @@ The firmware's own figures: flash and RAM from `tools/size_report.py`, stack fro
 | PB6 | PTT: input with pull-up, low when pressed. The bootloader enters update mode when it is low at start | [fagci] [radio] |
 | PB9, PC0, PC1 | SI4732 reset, I2C clock, I2C data | [fagci] [radio] |
 | PB10, PB2, PB1, PB0 | Keypad columns, driven low in turn | [nicFW] [radio] |
+| PC4 | Where BK-A's audio goes besides BK-B's microphone input (U501): low, to the speaker's amp. Low from the start here, and left so. Stock has it high while it repeats with its monitor off | [decompiled code, schematic] |
 | PC10, PC11, PC12, PD2 | Keypad rows, with pull-ups | [nicFW] [radio] |
 | PB11 | A transmit gate: held low, unused | [fagci] |
 | PB12-PB15 | SPI flash: chip select, clock, data in, data out | [nicFW] [radio] |
@@ -69,16 +71,22 @@ At start-up, before anything else: the transmit gates (PC15, PB11) low, the rela
 - **Keypad:** a 4x4 matrix plus PTT (pins above). [radio]
 - **Side keys:** SIDE1, SIDE2 and ALARM on one resistor ladder into the ADC (PC2). The radio tried reads about 4087 at
   rest, SIDE1 2453, SIDE2 1307, ALARM 2988. fagci's ranges put SIDE2's floor at 1300, only 7 counts below this
-  radio's reading, so v0.30 centres the ranges on these readings. [fagci] [radio]
+  radio's reading, so v0.30 centres the ranges on these readings. [fagci] [radio] Each key puts a resistor of its own to ground
+  (15 k, 4.7 k, 27 k, under R543's 10 k; 1 % parts) [schematic], so SIDE1 and SIDE2 together must read 1079: from v0.90
+  that is both of them, which ends Low Power Mode. Worked out, not tried on the radio yet.
 - **Volume:** the power knob is an analogue volume control. No software volume is needed, as on the RT-950 Pro.
   [radio]
 
 ## BK4819: receive and transmit
 
 - **Two BK4819s, each on its own bit-banged bus.** Only BK-A receives, and in this firmware only BK-A
-  transmits. BK-B has no receive input and is kept asleep (REG_30 0, REG_37 0x1D00); the V2 schematic draws its transmit
-  output to the same amplifiers and its modulator on BK-A's audio (never tried here). Both answer ID 0x4819.
+  transmits. BK-B has no receive input and is kept asleep (REG_30 0, REG_37 0x1D00). Both answer ID 0x4819.
   [fagci] [radio]
+- **BK-B can transmit while BK-A receives.** Stock's own crossband repeater ("UV Repeater", v1.12 to v1.16) works so, and the V2
+  schematic agrees: BK-B's microphone input is BK-A's audio output (a 0 ohm link; the radio's microphone doesn't reach it),
+  its output goes to the same amplifiers and to A1, its REG_33 0x10 turns them from BK-A's signal to its own, and their supply
+  is switched by **BK-A's** REG_33 (0x08 VHF, 0x04 UHF). Never tried by this firmware, whose guard lets BK-B have nothing but
+  its sleep values. All of it, and the bench test: [CROSSBAND.md](CROSSBAND.md). [decompiled code, schematic]
 - **Bus timing:** a half clock of 150 ns, 1 µs after the address, and reads sampled 2.5 µs after each falling clock
   edge. [fagci]
 - **The chips' reset** (v0.92): at every start, whatever is in them, each chip gets REG_00 0x8000, 10 ms, REG_00 0, 10 ms more,
@@ -227,8 +235,8 @@ At start-up, before anything else: the transmit gates (PC15, PB11) low, the rela
 
 - **The speaker amp (PF8)** takes more than 25 ms to come up. Switching it per retune made FM broadcast stutter
   under Watch, so it is decided once per pass. [radio]
-- **What the speaker gets can be read on PA5** (v0.59), with the pin as an analog input: it rests at mid-scale, about
-  1.5 s after it has been held low. A channel's noise peaks near 200 of 2048 counts and FM broadcast near 40, so the
+- **What the speaker gets can be read on PA5** (v0.59), with the pin as an analog input: it rests at about 3580 of
+  4095 (measured 25 December, the amp on or off; "mid-scale" here until then), some 1.5 s after it has been held low. A channel's noise peaks near 200 of 2048 counts and FM broadcast near 40, so the
   broadcast is about 14 dB quieter there. The key beep drives the same pin: Listen sends silence meanwhile. [radio]
 - **Switching BK-A's AF DAC (REG_30 bit 9) clicks on the speaker's line**, over the FM broadcast too. Stock and fagci write
   0x0200 (the DAC alone) ahead of the receive value; here the DAC is off until a squelch opens, so up to v0.76 that
@@ -270,15 +278,25 @@ At start-up, before anything else: the transmit gates (PC15, PB11) low, the rela
 - **Map:**
   - The factory calibration at 0x000000 and 0x001000. **Never written.**
   - 876 of 1,024 sectors are used by stock and nicFW.
-  - 0x0C6000-0x0D5FFF and 0x0D8000-0x0FFFFF were free in the radio tried. [radio]
+  - 0x0C6000-0x0D5FFF, 0x0D8000-0x0FFFFF and 0x3DD000-0x3FFFFF were free in the radio tried. [radio] No address in the last is
+    in stock's v1.12 to v1.16 nor nicFW's 5.08 and 5.18: every 32-bit constant there that looks like one is a pair of Thumb
+    instructions. Another radio may have data there from before: an installer looks, and asks ([RECOVERY.md](RECOVERY.md)). [decompiled code]
+  - 0x343000-0x351FFF (60 KB) is blank there too, between stock's pictures, whose last ends in zeros at 0x342FFF, and
+    its voice prompts, which are read by an offset from 0x352000. No word and no movw/movt pair in stock's v1.12, v1.14, v1.16,
+    the RT-880G's v1.14 or nicFW's 5.08 and 5.18 is an address in it: the few that look like one are pairs of instructions or
+    text. Another version's pictures could be longer, so an installer asks the radio whether the place is blank, all of it.
+    [radio, and the decompiled code]
   - The SI4732's SSB patch, stock's: 0x126000, 15,832 bytes (1,979 records of 8), the one whose hash Ferrite knows.
     **Only read**, never copied into this repository. Its check: `app/src/ssb.rs`. [radio]
 - **This firmware's areas:**
   - The store: 0x0D8000-0x0E9FFF, the event log 0x0F0000-0x0F1FFF and the slots' log
-    0x0F2000-0x0F3FFF ([INTERNALS.md](INTERNALS.md)).
-  - The fonts of the channel names and the large digits, and the help texts: 0x0F4000-0x0FBFFF (26,262 bytes used). Blank on the radio tried, and no address of stock's (v1.12 to v1.16: nothing between 0x0D7FFF and 0x100000), nicFW's (up to
-    0x08CFFF) or fagci's (0x3E0000 up). [radio, and the decompiled code]
-- **Writes** go only to the store's sectors, and to the fonts' area when an install writes it over the link. The
+    0x0F2000-0x0F3FFF ([INTERNALS.md](INTERNALS.md)). What the decoders keep: 0x0FE000-0x0FFFFF ([DECODERS.md](DECODERS.md)).
+  - The screens that run from RAM, and three text fonts' pixels with them (v0.96): 0x3DD000-0x3FEFFF (136 KB; the flash's last
+    sector is left alone), 0x343000-0x351FFF (60 KB) for what doesn't fit there, and 0x0C6000-0x0D1FFF (48 KB) for what doesn't
+    fit in those. None is touched before it is needed.
+  - The fonts of the channel names and the large digits, and the help texts: 0x0F4000-0x0FBFFF (26,262 bytes used). Blank on the radio tried, and no address of stock's (v1.12 to v1.16: nothing between 0x0D7FFF and 0x100000), nor nicFW's (up to
+    0x08CFFF). [radio, and the decompiled code]
+- **Writes** go only to the store's sectors, and to the fonts' and the pages' areas when an install writes them over the link. The
   driver checks the bounds and the JEDEC ID, and reads back each write. [radio]
 - **Clock:** SPI2 at 8.4 MHz since v0.49 (2.1 before). [radio]
 

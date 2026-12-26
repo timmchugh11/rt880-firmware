@@ -82,9 +82,10 @@ impl Spi {
     }
 }
 
-/// The store's sectors, the APRS messages, the event log and the slots' log, written out here on their own.
+/// The channels' places and the range presets, the store's sectors, the APRS messages, the satellites, the event log and the slots' log, written
+/// out here on their own.
 fn ours(a: u32) -> bool {
-    (0x0D_8000..0x0E_E000).contains(&a) || (0x0F_0000..0x0F_4000).contains(&a)
+    (0x0D_2000..0x0D_5000).contains(&a) || (0x0D_8000..0x0F_4000).contains(&a) || (0x0F_C000..0x10_0000).contains(&a)
 }
 
 impl Flash for Spi {
@@ -153,6 +154,7 @@ impl Rt880 {
     fn on(spi: Spi) -> Self {
         let mut app = App::new();
         spi.mount(&mut app);
+        app.store_mut().more_find(); // (the radio's first pass)
         Rt880 { app, link: Link::new(), spi }
     }
 
@@ -310,7 +312,7 @@ fn ferrite_radio_with(c: &mut Console, r: &mut Rt880) -> RadioSide {
 
 #[test]
 fn console_builds_against_the_ferrite_the_prototype_pins() {
-    assert_eq!(ferrite_core_c::VERSION, "v0.9.17", "the Ferrite clone beside Console is at the pinned release");
+    assert_eq!(ferrite_core_c::VERSION, "v0.9.18", "the Ferrite clone beside Console is at the pinned commit's release");
 }
 
 #[test]
@@ -421,6 +423,10 @@ fn used_answers_match_ferrites() {
 fn the_settings_record_is_ferrites_default_record() {
     let mut r = Rt880::new();
     r.app.set_value(rt880_app::model::Item::Tot, 2); // Ferrite's 2 min; this radio starts at 1
+    // and what it starts without, or at another value (tests/system.rs has those)
+    for (it, v) in [(rt880_app::model::Item::Lpm, 2), (rt880_app::model::Item::KeyLight, 1), (rt880_app::model::Item::Leds, 2), (rt880_app::model::Item::Sidetone, 1), (rt880_app::model::Item::BeepVol, 1)] {
+        r.app.set_value(it, v);
+    }
     let mut c = Console::open(&mut r);
     let mut f = RadioSide::new();
     let mut off = 0u16;
@@ -449,7 +455,8 @@ fn what_isnt_there_yet_is_refused_or_unknown_as_console_expects() {
     assert_eq!(c.one(&mut r, msg::REBOOT, &[]).status, Status::Ok as u8, "REBOOT: into the bootloader");
     assert!(rt880_app::link::reboot_asked(), "asked once");
     assert!(!rt880_app::link::reboot_asked(), "and only once");
-    assert_eq!(c.one(&mut r, msg::SUBSCRIBE, &[0, 0, 0, 0]).status, Status::UnknownType as u8, "Console polls instead");
+    let a = c.one(&mut r, msg::SUBSCRIBE, &[ferrite_core_c::link::event::SUB_UI, 0, 0, 0]);
+    assert_eq!((a.status, a.rest), (0, vec![0, 0]), "no Live View pushed: Console polls it (the other events: system.rs)");
     let (seq, answers) = c.all(&mut r, msg::STREAM, &[msg::ACARS, 0, 0, 0, 0]);
     let a = answers.iter().find(|a| a.answers(msg::STREAM, seq)).expect("an answer");
     assert_eq!(a.status, Status::UnknownType as u8, "no such list on this firmware");
@@ -568,6 +575,18 @@ fn the_home_readback_reads_as_consoles_live_view_reads_it() {
     audio_alone(&ui);
 }
 
+/// v0.93: Morse read is in the readback as it is on the card, or a tool that looks for it finds nothing (2026-12-25).
+#[test]
+fn the_readback_has_the_morse_the_card_shows() {
+    let mut r = Rt880::new();
+    let mut c = Console::open(&mut r);
+    for b in b"DE Q0ABC" {
+        r.app.decoded(rt880_app::decoders::Kind::Cw, &[*b]);
+    }
+    let ui = readback(&mut c, &mut r);
+    assert_eq!(ui.cards[0].get("state").and_then(|v| v.as_str()), Some("CW DE Q0ABC"));
+}
+
 #[test]
 fn a_menu_readback_has_its_rows_selection_and_help() {
     let mut r = Rt880::new();
@@ -637,6 +656,71 @@ fn consoles_keys_drive_the_rt880() {
     assert_eq!(readback(&mut c, &mut r).bar.get("lock").and_then(|v| v.as_i64()), Some(1), "hold #: locked");
     let ptt = c.one(&mut r, msg::KEY, &[0x80, 1, 0xFF]);
     assert_eq!(ptt.status, Status::Invalid as u8, "remote PTT refused, with a reason");
+}
+
+/// LINK-20 for the crossband repeater (its real start allowed here only, with the made-up second chip): Console can open
+/// its page and set it, not start it; while it sends, nothing is written and the radio isn't restarted; any key of
+/// Console's stops it.
+#[test]
+fn console_cant_start_the_repeater_and_can_stop_it() {
+    use ferrite_console_core::keys::{payload, Action};
+    use rt880_app::model::Item;
+    use rt880_app::xbfake::{Pair, Signal};
+    fn run(r: &mut Rt880, p: &mut Pair, t: &mut u32, ms: u32) {
+        let live = Live { minutes: 0xFFFF, battery_pct: 80, ..Live::new() };
+        for _ in 0..ms / 10 {
+            *t += 10;
+            p.at(*t);
+            r.app.xb_step(*t, p);
+            r.app.tick(*t, &live);
+            while r.app.pop_cmd().is_some() {}
+        }
+    }
+    let press = |c: &mut Console, r: &mut Rt880, name: &str| {
+        assert_eq!(c.one(r, msg::KEY, &payload(name, Action::Short).unwrap()).status, Status::Ok as u8, "{name}");
+    };
+    let mut r = Rt880::new();
+    let mut c = Console::open(&mut r);
+    let (mut p, mut t) = (Pair::new(), 0);
+    r.app.xb_allow();
+    run(&mut r, &mut p, &mut t, 2_000);
+    r.app.set_value(Item::Region, 3);
+    for (s, f) in [(0, 14_550_000), (1, 43_350_000)] {
+        while r.app.active() != s {
+            press(&mut c, &mut r, "SLOT");
+        }
+        r.app.set_freq(s, f);
+        for it in [Item::Mode, Item::Tones, Item::Offset] {
+            r.app.set_value(it, 0);
+        }
+    }
+    for k in ["MENU", "0", "3", "4"] {
+        press(&mut c, &mut r, k);
+    }
+    assert_eq!(r.app.screen(), Screen::Crossband);
+    let ui = readback(&mut c, &mut r);
+    assert_eq!(ui.screen.unwrap().id, "Crossband");
+    press(&mut c, &mut r, "#");
+    run(&mut r, &mut p, &mut t, 500);
+    assert!(!r.app.xb_on() && !p.started && r.app.screen() == Screen::Crossband, "not from Console");
+    for e in [Ev::Down(Key::Hash), Ev::Short(Key::Hash), Ev::Up(Key::Hash)] {
+        r.app.key(e);
+    }
+    run(&mut r, &mut p, &mut t, 500);
+    assert!(r.app.xb_on() && p.quiet(), "from its own keypad");
+    let (n, chan) = records(&c.one(&mut r, msg::READ_MANY, &read_many_p(what::CHANNEL, 0, 1)).rest).1.remove(0);
+    let write = many(what::CHANNEL, &[(n, chan)]);
+    p.world[0] = Some(Signal { f: 14_550_000, tone: 0, dbm: -80 });
+    run(&mut r, &mut p, &mut t, 800);
+    assert!(p.air().is_some(), "sending");
+    for (ty, b) in [(msg::WRITE_MANY, &write[..]), (msg::REBOOT, &[][..]), (msg::DELETE, &[what::ZONE, 5, 0][..])] {
+        assert_eq!(c.one(&mut r, ty, b).status, Status::Busy as u8, "{ty:#04x} while it sends");
+    }
+    assert!(p.air().is_some(), "reading and refusing leave it be");
+    press(&mut c, &mut r, "BACK");
+    run(&mut r, &mut p, &mut t, 20);
+    assert!(!r.app.xb_on() && p.quiet() && p.bad.is_none(), "stopped by Console's key");
+    assert_eq!(c.one(&mut r, msg::WRITE_MANY, &write).status, Status::Ok as u8, "and then it is written");
 }
 
 /// LINK-19.5: a screen other than home comes as drawn: the texts Console's Live View redraws, from the same drawing
@@ -1014,7 +1098,7 @@ fn a_rewrite_cut_short_is_finished_at_the_next_start() {
 #[test]
 fn nothing_outside_the_store_changes() {
     let spi = Spi::new();
-    for a in [0x0C_6000u32, 0x0D_6000, 0x0D_7000, STORE_END, 0x0E_F000, 0x0F_4000, 0x0F_F000, 0x3E_0000] {
+    for a in [0x0C_6000u32, 0x0D_6000, 0x0D_7000, STORE_END, 0x0E_F000, 0x0F_4000, 0x0F_D000, 0x10_0000, 0x3E_0000] {
         let mut s = spi.sector(a);
         for (k, b) in s.iter_mut().enumerate() {
             *b = (k as u32 ^ a >> 12) as u8;
@@ -1270,7 +1354,7 @@ fn the_counter_the_beep_and_the_light() {
     r.app.tick(5_300, &live);
     r.app.key(Ev::Short(Key::Menu));
     assert_eq!(r.app.screen(), Screen::Home);
-    assert_eq!((r.app.slot(0).f, r.app.slot(0).chan), (44_600_700, None), "MENU: the VFO on the newest reading");
+    assert_eq!((r.app.slot(0).f, r.app.slot(0).chan), (44_600_625, None), "MENU: the VFO on the newest reading's channel (TSRCH-17)");
     assert!(r.app.counting().is_none());
 }
 
@@ -1835,12 +1919,12 @@ fn nothing_is_written_while_keyed() {
     // reading goes on
     assert_eq!(con.one(&mut r, msg::STATE, &[]).status, Status::Ok as u8);
     r.app.key(Ev::Up(Key::Ptt));
+    assert_eq!(con.one(&mut r, msg::DELETE, &ch(3)).status, Status::Busy as u8, "until the transmitter is off");
+    r.app.tick(20_100 + SLOTS_SAVE_MS + 1010, &Live::new());
+    r.app.tick(20_100 + 2 * SLOTS_SAVE_MS + 1010, &Live::new());
+    assert!(r.spi.ops() > ops, "the slots saved after");
     assert_eq!(con.one(&mut r, msg::DELETE, &ch(3)).status, Status::Ok as u8);
     assert!(r.app.store().get(3).is_none());
-    let ops = r.spi.ops();
-    r.app.tick(40_000, &Live::new());
-    r.app.tick(40_000 + SLOTS_SAVE_MS, &Live::new());
-    assert!(r.spi.ops() > ops, "the slots saved after");
     r.restart();
     assert_eq!(r.app.slot(a).f, 14_520_000);
 }
@@ -2161,11 +2245,13 @@ fn a_long_list_tunes_what_it_shows_and_reads_only_that() {
         r.spi.0.borrow().read.get()
     };
     hold(&mut r, Key::Exit);
-    r.app.key(Ev::Down(Key::Up)); // up from the first zone: All
-    r.app.key(Ev::Up(Key::Up));
+    for _ in 0..7 {
+        r.app.key(Ev::Down(Key::Up)); // up from the first zone, past Recent and the five bands: All
+        r.app.key(Ev::Up(Key::Up));
+    }
     cost(&mut r);
     tap(&mut r, Key::Menu);
-    assert_eq!(r.app.screen(), Screen::Channels(18));
+    assert_eq!(r.app.screen(), Screen::Channels(0xFF));
     for _ in 0..300 {
         r.app.key(Ev::Down(Key::Down));
         r.app.key(Ev::Up(Key::Down));
@@ -2400,6 +2486,7 @@ fn a_scan_keeps_to_itself() {
     r.app.key(Ev::Up(Key::Side1));
     let sq = r.app.get(Item::Squelch);
     tap(&mut r, Key::Star); // the hit skipped
+    r.app.set_value(Item::ReturnTo, 0);
     tap(&mut r, Key::Side2);
     assert_eq!((r.app.slot(a).f, r.app.slot(a).sq), (14_500_000, sq));
     // typed while it runs
@@ -2776,7 +2863,8 @@ fn quick_on_a_broadcast_is_ferrites() {
     tap(&mut r, Key::Menu);
     let ui = readback(&mut c, &mut r);
     let rows: Vec<_> = ui.rows.iter().map(|x| (x.num, x.name.as_str(), x.grey)).collect();
-    assert_eq!(rows, [(Some(1), "Step", false), (Some(2), "AGC", false), (Some(3), "Radio monitor", false), (Some(4), "Sleep timer", false), (Some(5), "Saved stations", true), (Some(0), "More", false)]);
+    assert_eq!(rows, [(Some(1), "Step", false), (Some(2), "AGC", false), (Some(3), "Radio monitor", false), (Some(4), "Sleep timer", false), (Some(5), "Saved stations", false), (Some(0), "More", false)]);
+    assert_eq!(ui.rows.iter().map(|x| x.value.as_str()).collect::<Vec<_>>()[4..], [">", ">"]);
     for (d, s) in [(1, Screen::Edit(Item::FmStep)), (2, Screen::Edit(Item::FmAgc)), (3, Screen::Edit(Item::FmMonitor)), (4, Screen::Edit(Item::FmSleep)), (6, Screen::Quick), (9, Screen::Quick), (0, Screen::More)] {
         r.app.key(Ev::Long(Key::Exit));
         tap(&mut r, Key::Menu);
@@ -3652,7 +3740,7 @@ fn the_sleep_timer_mutes_the_broadcast() {
     assert_eq!(r.app.muted(), 0);
     let w = at(&mut r, t + 15 * MIN);
     assert_eq!((r.app.muted(), r.app.off(), r.app.slot(2).f), (4, 0, 9_850_000));
-    assert!(has(&w, "Sleep timer") && has(&w, "broadcast muted") && has(&w, "muted"), "{w:?}");
+    assert!(has(&w, "Sleep timer") && has(&w, "broadcast muted") && has(&w, "Muted"), "{w:?}");
     // \* later: the whole time again, not what was left of another round
     at(&mut r, t + 25 * MIN);
     assert_eq!(r.app.muted(), 4);
@@ -3913,6 +4001,71 @@ fn the_event_log_reads_as_ferrites() {
     assert_eq!((recs[0].slot_name.as_str(), recs[0].mhz.as_str(), recs[0].ago_s), ("B", "144.23750", 110));
     let (seq, a) = c.all(&mut r, msg::STREAM, &[msg::LOG_READ, 0, 0]);
     assert!(a.len() == 1 && a[0].answers(msg::STREAM, seq) && a[0].status == Status::BadArg as u8);
+}
+
+/// The same with pages and a repeater's ID in it (DEC-4, DEC-25.3), byte for byte; a page too long for one record is two, and
+/// Console's own join makes one row of them.
+#[test]
+fn pages_and_morse_read_as_ferrites() {
+    use ferrite_app_c::data::{Event, Src};
+    use rt880_app::decoders::Kind;
+    use rt880_app::model::Item;
+    let mut r = Rt880::new();
+    r.app.set_value(Item::Pocsag, 1);
+    r.app.tick(1_000, &quiet());
+    let mut c = Console::open(&mut r);
+    let mut f = ferrite_radio_with(&mut c, &mut r);
+    let page = |r: &mut Rt880, at: u32, cap: u32, func: u8, baud: u16, text: &str| {
+        r.app.tick(at, &quiet());
+        let n = rt880_app::store::BAUDS.iter().position(|&x| x == baud).unwrap() as u8;
+        let b: Vec<u8> = cap.to_le_bytes().into_iter().chain([func, n]).chain(text.bytes()).collect();
+        r.app.decoded(Kind::Pages, &b);
+    };
+    let pages = [(1_234_567, 3, 1200, "NET TONIGHT 1930 ON 146.520 ALL WELCOME"), (5, 0, 512, "555-1234"), (2_097_151, 2, 2400, "64 characters is as much as one of Ferrite's own records will hold")];
+    for (k, (cap, func, baud, text)) in pages.into_iter().enumerate() {
+        page(&mut r, 10_000 * (k as u32 + 1), cap, func, baud, &text[..text.len().min(64)]);
+        let e = Event { part: 0, src: Src::Pocsag, ago_s: 300 - 10 * (k as u32 + 1), freq: 43_998_750, slot: 2, unread: true, id: cap, x: baud, y: func as u16, pos: None, name: ferrite_ui_c::text::Buf::new(), text: ferrite_ui_c::text::Buf::from(&text.as_bytes()[..text.len().min(64)]) };
+        f.store.events.borrow_mut().insert(0, e);
+    }
+    r.app.set_value(Item::Pocsag, 0);
+    r.app.set_value(Item::CwRx, 1);
+    let mut on = quiet();
+    on.rx[1] = true;
+    r.app.tick(40_000, &on);
+    b"DE Q0ABC/B".iter().for_each(|&x| r.app.decoded(Kind::Cw, &[x]));
+    r.app.tick(40_100, &on);
+    r.app.tick(50_000, &quiet());
+    let e = Event { part: 0, src: Src::Cw, ago_s: 250, freq: r.app.slot(1).f, slot: 1, unread: false, id: 0, x: 0, y: 0, pos: None, name: ferrite_ui_c::text::Buf::from(b"Q0ABC/B"), text: ferrite_ui_c::text::Buf::from(b"DE Q0ABC/B") };
+    f.store.events.borrow_mut().insert(0, e);
+    f.store.logged.set(4);
+    r.app.tick(300_000, &quiet());
+    for p in [vec![255, 255, 255, 255, 0], vec![3, 0, 0, 0, 0], vec![2, 0, 0, 0, 1]] {
+        let (ours, theirs) = both(&mut c, &mut r, &mut f, msg::LOG_READ, &p);
+        assert_eq!(ours, theirs, "LOG_READ {p:?}");
+    }
+    // the longest page there is, another event after it, and one of 193
+    r.app.set_value(Item::Pocsag, 1);
+    let long: String = (0..240u32).map(|k| (b'A' + (k % 26) as u8) as char).collect();
+    page(&mut r, 310_000, 42, 1, 1200, &long);
+    page(&mut r, 311_000, 43, 1, 1200, &long[..193]);
+    page(&mut r, 312_000, 43, 1, 1200, &long[..192]);
+    let (next, held, recs) = event_log(&mut c, &mut r);
+    assert_eq!((next, held, recs.len()), (4 + 2 + 2 + 1, 7, 9));
+    assert!(recs.windows(2).all(|w| w[0].seq == w[1].seq + 1));
+    let rows = ferrite_console_core::log::join(&recs);
+    assert_eq!(rows.iter().map(|e| (e.id, e.text.len(), e.unread)).collect::<Vec<_>>()[..3], [(43, 192, true), (43, 193, true), (42, 240, true)]);
+    assert!(rows[2].text == long && rows[2].detail == "capcode 42, 1200 baud, function 1");
+    assert_eq!((rows[3].source.as_str(), rows[3].name.as_str()), ("CW", "Q0ABC/B"));
+    // asked a few at a time: the same
+    let (mut before, mut few) = (u32::MAX, Vec::new());
+    loop {
+        let a = c.one(&mut r, msg::LOG_READ, &ferrite_console_core::log::read_payload(before, 2));
+        let p = ferrite_console_core::log::parse_page(&a.rest).unwrap().records;
+        let Some(l) = p.last() else { break };
+        before = l.seq;
+        few.extend(p);
+    }
+    assert_eq!(few, recs);
 }
 
 /// INBOX-6.1: the log outlives a restart. How long ago is known then only for what came while the clock was set, once
@@ -4490,7 +4643,7 @@ fn the_channel_editor_sets_reverse() {
     tap(&mut r, Key::Menu);
     typed(&mut r, "8");
     assert_eq!(r.app.screen(), Screen::ChEdit);
-    for _ in 0..15 {
+    for _ in 0..16 {
         r.app.key(Ev::Down(Key::Down));
     }
     tap(&mut r, Key::Menu);
@@ -4505,7 +4658,7 @@ fn the_channel_editor_sets_reverse() {
     assert_eq!(con.one(&mut r, msg::TUNE, &[a, tune::CHANNEL, 4, 0]).status, 0);
     tap(&mut r, Key::Menu);
     typed(&mut r, "8");
-    for _ in 0..15 {
+    for _ in 0..16 {
         r.app.key(Ev::Down(Key::Down));
     }
     tap(&mut r, Key::Menu);
@@ -4648,6 +4801,60 @@ fn dtmf_memories_over_the_link_match_ferrites() {
     r.restart();
     let mut c = Console::open(&mut r);
     assert_eq!(records(&c.one(&mut r, msg::READ_MANY, &read).rest).1, recs, "after a restart");
+}
+
+/// LINK-75, DEC-24: the pager names read, written, refused and cleared as Ferrite's link session does, and kept over a restart;
+/// nothing written for one that is there already, and one more leaves the others of its slot.
+#[test]
+fn pager_names_over_the_link_match_ferrites() {
+    let rec = |cap: u32, name: &[u8]| {
+        let mut n = [0u8; 12];
+        n[..name.len()].copy_from_slice(name);
+        [&cap.to_le_bytes()[..], &n].concat()
+    };
+    let mut r = Rt880::new();
+    let mut c = Console::open(&mut r);
+    let mut f = RadioSide::new();
+    let empty: Vec<(u16, Vec<u8>)> = (0..16).map(|i| (i, vec![])).collect();
+    let (o, t) = both(&mut c, &mut r, &mut f, msg::WRITE_MANY, &many(what::PAGER_NAME, &empty));
+    assert_eq!((o.0, &o), (0, &t), "cleared, set or not");
+    let read = read_many_p(what::PAGER_NAME, 0, 16);
+    for (what_, recs) in [
+        ("two set", vec![(0u16, rec(1_234_567, b"Fire hall 3")), (15, rec(1, b"Twelve chars"))]),
+        ("four of one slot", vec![(1, rec(2, b"b")), (2, rec(3, b"c")), (3, rec(4, b"d")), (4, rec(5, b"e"))]),
+        ("renamed", vec![(1, rec(2, b"Gate"))]),
+        ("another capcode", vec![(1, rec(2_097_151, b"Gate"))]),
+        ("named already", vec![(7, rec(1_234_567, b"Other"))]),
+        ("no capcode", vec![(7, rec(0, b"Other"))]),
+        ("over 21 bits", vec![(7, rec(2_097_152, b"Other"))]),
+        ("no name", vec![(7, rec(77, b""))]),
+        ("blanks", vec![(7, rec(77, b"   "))]),
+        ("not printable", vec![(7, rec(77, b"a\x07b"))]),
+        ("cut short", vec![(7, rec(77, b"Other")[..15].to_vec())]),
+        ("the first good, the second not", vec![(8, rec(78, b"Good")), (9, rec(78, b"Bad"))]),
+        ("past the last", vec![(16, rec(79, b"x"))]),
+        ("cleared", vec![(2, vec![]), (2, vec![]), (4, vec![])]),
+    ] {
+        let (o, t) = both(&mut c, &mut r, &mut f, msg::WRITE_MANY, &many(what::PAGER_NAME, &recs));
+        assert_eq!(o, t, "{what_}");
+        let (o, t) = both(&mut c, &mut r, &mut f, msg::READ_MANY, &read);
+        assert_eq!(o, t, "{what_}: read back");
+    }
+    for (ty, p) in [(msg::USED, vec![what::PAGER_NAME]), (msg::DELETE, vec![what::PAGER_NAME, 2, 0])] {
+        let (o, t) = both(&mut c, &mut r, &mut f, ty, &p);
+        assert_eq!(o, t, "{ty:#04x}");
+    }
+    let (_, recs) = records(&c.one(&mut r, msg::READ_MANY, &read).rest);
+    assert_eq!(recs.iter().map(|x| x.0).collect::<Vec<_>>(), [0, 1, 3, 8, 15]);
+    let ops = r.spi.ops();
+    c.one(&mut r, msg::WRITE_MANY, &many(what::PAGER_NAME, &recs));
+    assert_eq!(r.spi.ops(), ops, "the same again: nothing written");
+    r.restart();
+    let mut c = Console::open(&mut r);
+    assert_eq!(records(&c.one(&mut r, msg::READ_MANY, &read).rest).1, recs, "after a restart");
+    // the DTMF memories beside them, and the reset takes both
+    assert_eq!(c.one(&mut r, msg::WRITE_MANY, &many(what::DTMF, &[(15, dtmf_rec(b"1", b"Last"))])).status, 0);
+    assert_eq!(records(&c.one(&mut r, msg::READ_MANY, &read).rest).1, recs);
 }
 
 /// DTMF-12, DTMF-14: hold MENU in the dialer keeps the digits, in the first empty memory or the one opened; the list
@@ -5552,7 +5759,7 @@ fn a_priority_channel_interrupts_a_call() {
     ear.run(&mut r, 1_000, &[call, (RADIO, 0)]);
     assert_eq!((r.app.slot(2).f, r.app.scan_look()), (RADIO, None));
     let ui = readback(&mut Console::open(&mut r), &mut r);
-    assert_eq!((ui.cards[0]["head"].as_str(), ui.cards[0]["state"].as_str()), (Some("001 \u{b7} Fairway"), Some("hit")));
+    assert_eq!((ui.cards[0]["head"].as_str(), ui.cards[0]["state"].as_str()), (Some("001 \u{b7} Fairway"), Some("RX")));
     // stopped there: it is the slot's
     tap(&mut r, Key::Side2);
     assert_eq!((r.app.screen(), r.app.slot(2).chan, r.app.scanning()), (Screen::Home, Some(0), false));
@@ -5570,7 +5777,7 @@ fn a_priority_look_ends_with_the_scan() {
     };
     let call = [(44_616_875, 0)];
     let mut r = looking(&call);
-    tap(&mut r, Key::Menu);
+    hold(&mut r, Key::Menu);
     assert_eq!((r.app.scan_look(), r.app.slot(2).f), (None, call[0].0), "held");
     let mut r = looking(&call);
     r.app.key(Ev::Down(Key::Ptt));
@@ -6003,8 +6210,25 @@ fn a_scans_hit_is_kept_or_skipped_for_good() {
     tap(&mut r, Key::Star);
     assert!(!there(&r));
     assert!(skipped(&r).is_empty());
+    // SCAN-11: this scan doesn't stop there again, until the skip list (0 1 5) lets it back in
     ear.run(&mut r, 3_000, &call);
-    assert!(there(&r), "* only once");
+    assert!(!there(&r), "* for this scan");
+    menu(&mut r, "015");
+    assert_eq!(r.app.screen(), Screen::Skips);
+    tap(&mut r, Key::Menu);
+    ear.t = r.app.last_input() + 100;
+    ear.run(&mut r, 3_000, &call);
+    assert!(there(&r), "let back in");
+    // (from home, where # is home's: another scan, on its screen)
+    while r.app.screen() != Screen::Home {
+        tap(&mut r, Key::Exit);
+    }
+    tap(&mut r, Key::Side2);
+    tap(&mut r, Key::Side2);
+    assert_eq!((r.app.scanning(), r.app.screen()), (true, Screen::Scan));
+    ear.run(&mut r, 3_000, &[]);
+    ear.run(&mut r, 3_000, &call);
+    assert!(there(&r));
     let mut c = r.app.store().get(n).unwrap();
     c.set_scan(2);
     r.app.store_mut().put(c).unwrap();
@@ -6042,7 +6266,7 @@ fn the_keys_page_has_the_digits_held() {
     assert_eq!(r.app.screen(), Screen::Help);
     let top = texts(&mut r);
     assert!(top.iter().any(|t| t == "Next slot") && !top.iter().any(|t| t == "Hold 9"), "{top:?}");
-    for _ in 0..28 {
+    for _ in 0..30 {
         r.app.key(Ev::Down(Key::Down));
     }
     let end = texts(&mut r);
@@ -6096,13 +6320,14 @@ fn the_zone_editor_sets_a_zones_scan() {
     zones_list(&mut r, 0);
     hold(&mut r, Key::Menu);
     assert_eq!(r.app.screen(), Screen::Zone(0));
-    // the three rows of Ferrite's that do nothing here
-    for _ in 0..3 {
+    // the two rows of Ferrite's that do nothing here, and "Shown on home" between them: off and on again
+    for i in 1..=3 {
         r.app.key(Ev::Down(Key::Down));
         tap(&mut r, Key::Menu);
+        assert!(zone(&mut con, &mut r).1 == ZoneCfg { shown: i != 2, ..was }, "row {i}");
         knob(&mut r, Key::Up);
+        assert!(zone(&mut con, &mut r).1 == was, "row {i}");
     }
-    assert!(zone(&mut con, &mut r).1 == was);
     // Resume: the radio's, 1 to 10 s, carrier drop, stop
     r.app.key(Ev::Down(Key::Down));
     let erased = r.spi.erases();
@@ -6408,8 +6633,8 @@ fn the_event_log_on_the_radio() {
     tap(&mut r, Key::Menu);
     typed(&mut r, "04");
     assert_eq!(r.app.screen(), Screen::Group(4));
-    typed(&mut r, "2");
-    assert_eq!(r.app.screen(), Screen::Group(4), "a pager: not here");
+    typed(&mut r, "5");
+    assert_eq!(r.app.screen(), Screen::Group(4), "weather alerts: not here");
     typed(&mut r, "1");
     assert_eq!(r.app.screen(), Screen::Events);
     assert!(drawn(&mut r).iter().any(|s| s == "Nothing logged"));
@@ -6558,7 +6783,7 @@ fn what_does_nothing_here_says_so() {
     r.app.set_mode(a, 2);
     assert_eq!(greyed(&mut r, ""), why(&["TX power"], "AM has no transmitter"));
     let (mut b, _) = on_broadcast();
-    assert_eq!(greyed(&mut b, ""), why(&["Saved stations"], "not built yet"), "Quick is the broadcast's own");
+    assert_eq!(greyed(&mut b, ""), [], "Quick is the broadcast's own");
     refused(&mut b, "not on broadcast FM");
     side1(&mut b, "not on broadcast FM");
 
@@ -6574,7 +6799,7 @@ fn what_does_nothing_here_says_so() {
     let was = r.app.store().get(0).unwrap();
     tap(&mut r, Key::Menu);
     typed(&mut r, "8");
-    at(&mut r, 11);
+    at(&mut r, 12);
     tap(&mut r, Key::Menu); // RX only, On
     at(&mut r, 7);
     assert!(word(&mut r, "Power: this channel is RX only"));
@@ -6594,7 +6819,7 @@ fn what_does_nothing_here_says_so() {
     tap(&mut r, Key::Menu);
     typed(&mut r, "8");
     let was = r.app.store().get(0).unwrap();
-    for (cell, name) in ["RX tone", "TX tone", "Offset", "Power", "Squelch", "Busy lock", "", "", "End tone", "Tail", "", "Reverse"].into_iter().enumerate() {
+    for (cell, name) in ["RX tone", "TX tone", "Offset", "Power", "Squelch", "Busy lock", "", "APRS", "", "End tone", "Tail", "", "Reverse"].into_iter().enumerate() {
         at(&mut r, 4 + cell);
         assert_eq!(word(&mut r, &format!("{name}: not on HF")), !name.is_empty(), "{cell} {name}");
         if !name.is_empty() {
@@ -6647,7 +6872,7 @@ fn what_the_radio_says_of_itself() {
     let s = c.one(&mut r, msg::SLOT, &[a as u8]).rest;
     assert_eq!((&s[10..12], &s[12..14]), (&885u16.to_le_bytes()[..], &[0, 0][..]));
 
-    // Live View's letter: that slot active, a scan on the old one over; nothing else is set with SLOT
+    // Live View's letter: that slot active, a scan on the old one over (the rest of SLOT: system.rs)
     r.app.key(Ev::Short(Key::Side2));
     assert_eq!(r.app.screen(), Screen::Scan);
     let s = c.one(&mut r, msg::SLOT, &[b, 64]);
@@ -6660,7 +6885,7 @@ fn what_the_radio_says_of_itself() {
     assert_eq!(c.one(&mut r, msg::SLOT, &[a as u8, 64]).status, Status::Busy as u8);
     tap(&mut r, Key::Exit);
     tap(&mut r, Key::Exit);
-    for p in [&[3, 64][..], &[a as u8, 65, 0, 0, 0, 0], &[a as u8, 2, 1]] {
+    for p in [&[3, 64][..], &[a as u8, 65, 0, 0, 0, 0], &[a as u8, 2, 8]] {
         assert_ne!(c.one(&mut r, msg::SLOT, p).status, 0, "{p:?}");
     }
     assert_eq!(state(&mut c, &mut r).active, b);
@@ -6687,7 +6912,7 @@ fn a_pause_of_watch_shows_on_the_cards_at_once() {
     assert!(w.iter().any(|s| s == "paused"), "{w:?}");
     tap(&mut r, Key::Hash);
     let w = drawn(&mut r);
-    assert!(w.iter().any(|s| s == "busy") && !w.iter().any(|s| s == "paused"), "{w:?}");
+    assert!(w.iter().any(|s| s == "RX") && !w.iter().any(|s| s == "paused"), "{w:?}");
 }
 
 // ---- Home's layouts (MENU 0 7 2, HOME-3) ----
@@ -6808,7 +7033,7 @@ fn watch_and_activity_says_what_home_says() {
     // a call on B: its line alone
     let mut l = station("TALK FM ", "News at ten");
     (l.rx[1], l.rssi[1]) = (true, -73);
-    assert_eq!(show(&mut r, l)[..4], ["B", "005 \u{b7} Repeaters", "busy S9", "EXIT"], "and the hints");
+    assert_eq!(show(&mut r, l)[..4], ["B", "005 \u{b7} Repeaters", "RX S9", "EXIT"], "and the hints");
     l.dtmf[1].push(1);
     l.dtmf[1].push(14);
     assert_eq!(show(&mut r, l), ["B", "005 \u{b7} Repeaters", "DTMF 1*"]);
@@ -6862,10 +7087,10 @@ fn live_view_gets_homes_other_layouts_as_drawn() {
         let ui = readback_what(&mut c, &mut r, 3);
         assert_eq!((ui.screen.as_ref().unwrap().id.as_str(), ui.cards.len()), ("Home", 0));
         let w = texts(&ui);
-        assert!(w.iter().any(|s| s.ends_with("Club repeater")) && w.iter().any(|s| s.starts_with("busy")), "{w:?}");
+        assert!(w.iter().any(|s| s.ends_with("Club repeater")) && w.iter().any(|s| s.starts_with("RX")), "{w:?}");
         assert!(ui.lines.iter().filter(|l| l.starts_with("t ")).all(|l| l.len() <= 240));
         audio_alone(&ui);
-        assert!(drawn(&mut r).iter().any(|s| s.starts_with("busy")), "the radio's own screen says so too");
+        assert!(drawn(&mut r).iter().any(|s| s.starts_with("RX")), "the radio's own screen says so too");
         let ui = readback(&mut c, &mut r);
         assert_eq!((ui.cards.len(), ui.items.len()), (3, 0));
         r.app.tick(r.app.last_input() + 4_000, &quiet());
@@ -6975,7 +7200,7 @@ fn single_and_scope_says_what_home_says() {
     assert!(show(&mut r, quiet()).is_empty(), "nothing new, nothing drawn");
     let mut l = quiet();
     (l.rx[1], l.rssi[1]) = (true, -73);
-    assert_eq!(show(&mut r, l)[..3], ["B", "145.700 \u{b7} Club repeater", "busy"]);
+    assert_eq!(show(&mut r, l)[..3], ["B", "145.700 \u{b7} Club repeater", "RX"]);
     l.dtmf[1].push(1);
     l.dtmf[0].push(2);
     let w = show(&mut r, l);
@@ -7134,12 +7359,14 @@ fn homes_keys_in_each_layout() {
         assert_eq!(r.app.screen(), Screen::Home, "layout {layout}");
         let w = drawn(&mut r);
         // (all of home, but the state words (and what they leave a name), the status bar and the hints: the watch waits a while after it)
-        let cards = |v: &[String]| v.iter().skip_while(|s| *s != "A").take_while(|s| *s != "EXIT").filter(|s| !["idle", "paused", "broadcast"].contains(&s.as_str())).map(|s| s.chars().take(20).collect::<String>()).collect::<Vec<_>>();
-        assert!(cards(&whole).len() > 10);
-        assert_eq!(cards(&w), cards(&whole), "layout {layout}");
+        let cards = |v: &[String]| v.iter().skip_while(|s| *s != "A").take_while(|s| *s != "EXIT").filter(|s| !["idle", "paused", "broadcast"].contains(&s.as_str())).cloned().collect::<Vec<_>>();
+        let (was, is) = (cards(&whole), cards(&w));
+        let cut = |a: &str, b: &str| a.strip_prefix(b).is_some_and(|r| r.is_empty() || r.starts_with(' ')); // (at a word's end)
+        assert!(was.len() > 10);
+        assert!(is.len() == was.len() && is.iter().zip(&was).all(|(a, b)| cut(a, b) || cut(b, a)), "layout {layout}: {is:?} {was:?}");
         // a call on B, # pauses the watch
         r.app.tick(60_000, &Live { rx: [false, true, false], ..quiet() });
-        assert!(drawn(&mut r).iter().any(|s| s.starts_with("busy")), "layout {layout}");
+        assert!(drawn(&mut r).iter().any(|s| s.starts_with("RX")), "layout {layout}");
         tap(&mut r, Key::Hash);
         let w = drawn(&mut r);
         assert!(w.iter().any(|s| s == "paused"), "layout {layout}: {w:?}");
@@ -7305,9 +7532,61 @@ fn the_rows_for_what_console_alone_could_set() {
     assert_eq!(s, stored(&mut r));
 }
 
+/// A screen that runs from RAM (overlay.rs, v0.89) is neither loaded nor run on the air. PTT over one shows Transmit; let go,
+/// the screen is there again, but gets no key and isn't drawn until the transmitter is off (the over's end is still going
+/// out). The link has none loaded then either.
+#[test]
+fn pages_wait_for_the_transmitter() {
+    use ferrite_core_c::link::data;
+    use rt880_app::overlay;
+    let _t = theme_lock();
+    let mut r = ready_to_talk();
+    let keyed = || Live { tx_state: 1, ..quiet() };
+    let later = |r: &mut Rt880, l: &Live| r.app.tick(r.app.last_input() + 100, l);
+    type_mhz(&mut r, "145.5");
+    for (path, screen) in [("098", Screen::About), ("00", Screen::Status), ("0861", Screen::Text)] {
+        let at = menu(&mut r, path).0;
+        assert_eq!(at, screen, "{path}");
+        later(&mut r, &quiet());
+        let was = drawn(&mut r);
+        cmds(&mut r);
+        r.app.key(Ev::Down(Key::Ptt));
+        assert_eq!((r.app.screen(), cmds(&mut r)), (Screen::Tx, vec![rt880_app::Cmd::Tx(true)]), "{path}");
+        later(&mut r, &keyed());
+        assert!(drawn(&mut r).iter().any(|s| s == "Release to stop"), "Transmit is in the program flash");
+        let mut c = Console::open(&mut r);
+        assert_eq!(c.one(&mut r, msg::DATA_READ, &[overlay::ASK]).status, 7, "asked for the pages while keyed: busy");
+        r.app.key(Ev::Up(Key::Ptt));
+        assert_eq!((r.app.screen(), cmds(&mut r)), (at, vec![rt880_app::Cmd::Tx(false)]), "{path}");
+        // the pass that let go: still on
+        later(&mut r, &keyed());
+        assert_eq!(drawn(&mut r), Vec::<String>::new(), "{path}: not drawn, nor called missing");
+        tap(&mut r, Key::Down);
+        assert_eq!(r.app.screen(), at);
+        assert_eq!(c.one(&mut r, msg::DATA_READ, &[overlay::ASK]).status, 7);
+        assert_eq!(c.one(&mut r, msg::DATA_READ, &[data::CRC, 0, 0, 0, 0, 0, 0, 1, 0]).status, 7, "64 KB read on the air: no");
+        let page = [&[data::ERASE][..], &overlay::PART.to_le_bytes()].concat();
+        assert_eq!(c.one(&mut r, msg::DATA_WRITE, &page).status, 7, "nor written");
+        // off: drawn whole, as it was
+        later(&mut r, &quiet());
+        assert_eq!(drawn(&mut r).len(), was.len(), "{path}");
+        assert_eq!(c.one(&mut r, msg::DATA_READ, &[overlay::ASK]).status, 0);
+        // stopped by the radio itself: the same
+        r.app.key(Ev::Down(Key::Ptt));
+        later(&mut r, &keyed());
+        r.app.tick(r.app.last_input() + 200, &Live { tx_state: 2, tx_why: "the radio's time limit", ..quiet() });
+        assert_eq!(r.app.screen(), at);
+        assert!(drawn(&mut r).iter().any(|s| s == "Transmit stopped"), "{path}");
+        r.app.key(Ev::Up(Key::Ptt));
+        cmds(&mut r);
+        later(&mut r, &quiet());
+    }
+}
+
 /// The key lock's modes as Ferrite's (KEY-13, KEY-14): hold # locks the keypad at once, and while its popup shows * locks
-/// PTT too, 0 all but PTT. The keypad's leaves the side keys: the monitor, a scan, the squelch with ▲▼. PTT keys as ever in
-/// the first two; in the last it doesn't, but a release always unkeys. Hold # unlocks all of them.
+/// PTT too, 0 all but PTT. The keypad's leaves SIDE1: the monitor, the squelch with ▲▼; not SIDE2 (ferrite#833: a bump of
+/// it scanned, held it opened the counter). PTT keys as ever in the first two; in the last it doesn't, but a release always
+/// unkeys. Hold # unlocks all of them.
 #[test]
 fn the_key_locks_modes() {
     use rt880_app::model::Item;
@@ -7355,16 +7634,15 @@ fn the_key_locks_modes() {
     tap(&mut r, Key::Side1);
     assert_ne!(r.app.monitor(), 0);
     tap(&mut r, Key::Side1);
-    // SIDE2 held through a refused key is no scan
-    r.app.key(Ev::Down(Key::Side2));
-    tap(&mut r, Key::Up);
-    r.app.key(Ev::Short(Key::Side2));
+    // SIDE2 is locked: no scan, no counter
+    wait(&mut r, 3_000);
+    drawn(&mut r);
+    tap(&mut r, Key::Side2);
+    assert!(!r.app.scanning());
+    popup(&mut r, "Keys locked", "Hold # to unlock");
+    hold(&mut r, Key::Side2);
     r.app.key(Ev::Up(Key::Side2));
-    assert!(!r.app.scanning());
-    tap(&mut r, Key::Side2);
-    assert!(r.app.scanning());
-    tap(&mut r, Key::Side2);
-    assert!(!r.app.scanning());
+    assert_eq!((r.app.screen(), r.app.scanning()), (Screen::Home, false));
     // on HF SIDE1 + ▲▼ is the step: locked
     r.app.set_freq(0, 710_000);
     r.app.set_mode(0, 2);
@@ -7454,7 +7732,7 @@ fn a_broadcasts_agc_and_radio_monitor() {
     assert_eq!((r.app.fm_gain(), r.app.muted()), (7, 0b011), "C plays, A and B are quiet");
     r.app.tick(r.app.last_input() + 10_000, &Live { rx: [false, true, false], ..quiet() });
     let w = drawn(&mut r);
-    assert!(w.iter().any(|s| s == "busy") && !w.iter().any(|s| s == "muted"), "received: {w:?}");
+    assert!(w.iter().any(|s| s == "RX") && !w.iter().any(|s| s == "Muted"), "received: {w:?}");
     r.app.set_value(Item::Watch, 3);
     assert_eq!((r.app.zones_on(), r.app.watch_mask()), (false, 0b011));
     r.app.save_now();
@@ -7596,7 +7874,7 @@ fn the_s_meter_in_dbm() {
     assert!(has(&words(&mut r), "-93 dBm"));
     r.app.set_value(Item::Layout, 2);
     let w = words(&mut r);
-    assert!(has(&w, "busy -93 dBm") && has(&w, "busy -101 dBm"), "{w:?}");
+    assert!(has(&w, "RX -93 dBm") && has(&w, "RX -101 dBm"), "{w:?}");
     r.app.set_value(Item::Layout, 0);
     // Console's
     let mut s = read_settings(&mut r, &mut c);
@@ -7791,14 +8069,15 @@ fn a_cw_id_keeps_to_the_limits() {
     // the time-out: off at once, and PTT let go after it sends nothing
     let t = key(&mut r, 29_500, &on);
     r.app.tick(t + 500, &on);
-    assert_eq!(cmds(&mut r), [Cmd::TxCut]);
+    assert_eq!(cmds(&mut r), [Cmd::TxCut, Cmd::Sound(rt880_app::sounds::ALERT)]);
     r.app.key(Ev::Up(Key::Ptt));
     assert!(cmds(&mut r).is_empty() && r.app.cw_id().is_empty());
     // stopped by the radio side
     let t = key(&mut r, 2_000, &on);
     r.app.tick(t, &Live { tx_state: 2, tx_why: "PTT let go", ..quiet() });
     r.app.key(Ev::Up(Key::Ptt));
-    assert!(cmds(&mut r).is_empty() && r.app.cw_id().is_empty());
+    assert_eq!(cmds(&mut r), [Cmd::Sound(rt880_app::sounds::REFUSED)], "said with a beep, nothing sent");
+    assert!(r.app.cw_id().is_empty());
     // the battery
     for low in [Live { battery_low: true, ..on }, Live { battery_cutoff: true, ..on }] {
         key(&mut r, 2_000, &low);
@@ -7923,7 +8202,8 @@ fn the_heat_limit_is_ferrites() {
                 seq.release(&cfg, &mut path, t, &mut Steps::default());
                 r.app.key(Ev::Down(Key::Ptt));
                 r.app.key(Ev::Up(Key::Ptt));
-                assert_eq!(cmds(&mut r).is_empty(), theirs.is_err(), "over {k}, {again}0 s later");
+                // (refused: the beep that says so, and nothing else)
+                assert_eq!(cmds(&mut r) == [Cmd::Sound(rt880_app::sounds::REFUSED)], theirs.is_err(), "over {k}, {again}0 s later");
                 if theirs.is_ok() {
                     assert!(again <= 30);
                     break;
@@ -7948,11 +8228,11 @@ fn the_heat_limit_is_ferrites() {
             assert!(!soon || t - warned_at < 5_000, "said once");
             match ev {
                 Some(Event::Hot) => {
-                    assert_eq!((cs, toast), (vec![Cmd::TxCut], said("Transmitter hot", "transmit stopped")));
+                    assert_eq!((cs, toast), (vec![Cmd::TxCut, Cmd::Sound(rt880_app::sounds::ALERT)], said("Transmitter hot", "transmit stopped")));
                     cut += 1;
                 }
                 Some(Event::Timeout) => {
-                    assert_eq!((cs, toast), (vec![Cmd::TxCut], said("Timeout", "transmit stopped")));
+                    assert_eq!((cs, toast), (vec![Cmd::TxCut, Cmd::Sound(rt880_app::sounds::ALERT)], said("Timeout", "transmit stopped")));
                     timed_out += 1;
                 }
                 Some(Event::HotSoon) => warned += 1,
@@ -8143,12 +8423,12 @@ fn the_audio_filters_are_as_they_were_until_changed() {
     assert_eq!(af(&r).0, 1);
 }
 
-/// What this radio can't do as Ferrite has it is a grey row that says why: the subtones' level, dry transmit, the de-emphasis.
+/// What this radio can't do as Ferrite has it is a grey row that says why: dry transmit, the de-emphasis.
 #[test]
 fn the_filters_that_stay_say_why() {
     let _t = theme_lock();
     let mut r = Rt880::new();
-    for (d, name) in [(1, "Subtone level"), (5, "Dry TX"), (9, "De-emphasis")] {
+    for (d, name) in [(5, "Dry TX"), (9, "De-emphasis")] {
         r.app.tick(r.app.last_input() + 3_000, &quiet());
         tap(&mut r, Key::Menu);
         typed(&mut r, "088");
@@ -8432,7 +8712,12 @@ fn a_grey_rows_reason_is_whole() {
             grey.push((Screen::Group(g), format!("{of}{}", i + 1), name));
         }
     }
-    assert!(grey.len() > 30, "{}", grey.len());
+    // (grey on a radio without a receiver, which this one is)
+    for (g, path, name) in [(6u8, "061", "GPS"), (6, "062", "Position"), (6, "067", "Waypoints"), (6, "068", "GPS off during"), (56, "0566", "Smart beacon"), (75, "0754", "Arrival tone")] {
+        grey.push((Screen::Group(g), path.to_string(), name));
+    }
+    // (that there are any to look at: 30 with the decoders in, and every feature built takes some away)
+    assert!(grey.len() > 20, "{}", grey.len());
     for (s, path, name) in grey {
         let (at, toast) = menu(&mut r, &path);
         let (head, why) = toast.unwrap_or_else(|| panic!("MENU {path} says nothing"));
@@ -8533,13 +8818,14 @@ fn the_startup_screen() {
     assert_eq!(shows(&mut start(&empty)), ["RT-880", version.as_str()]);
 }
 
-/// A radio chip that no reset puts right (app/src/bkchip.rs, v0.91): said once, and at each PTT; nothing is keyed until it is right
-/// again.
+/// A radio chip that no reset puts right (app/src/bkchip.rs, v0.91): said once, and at each PTT; nothing is sent, by whatever way,
+/// until it is right again.
 #[test]
 fn a_radio_chip_that_isnt_right() {
+    use ferrite_console_core::aprs::msg_send_payload;
     use rt880_app::Cmd;
     let _t = theme_lock();
-    let mut r = Rt880::new();
+    let mut r = on_aprs();
     let keyed = |r: &mut Rt880| cmds(r).iter().any(|c| matches!(c, Cmd::Tx(_) | Cmd::TxEmergency | Cmd::Dtmf(_)));
     r.app.chips(true);
     r.app.tick(1_000, &quiet());
@@ -8562,10 +8848,71 @@ fn a_radio_chip_that_isnt_right() {
         assert!(!keyed(&mut r));
     }
     assert_eq!(rt880_app::tx_refusal(&r.app).map(|w| w.0), Some("Radio chip fault"));
+    // what is sent without PTT: a message of Console's, the acknowledgment of one heard
+    let mut c = Console::open(&mut r);
+    c.one(&mut r, msg::MSG_SEND, &msg_send_payload("Q0ABC", "hello").unwrap());
+    message_in(&mut r, "Q1CCC", "hello{1");
+    for k in 0..600 {
+        r.app.tick(22_000 + k * 100, &quiet());
+        assert!(!keyed(&mut r), "{k}");
+    }
+    // right again: said, and nothing refused for it
+    tap(&mut r, Key::Down); // (the light on)
+    r.app.tick(89_000, &quiet());
     r.app.chips(true);
-    r.app.tick(21_000, &quiet());
+    r.app.tick(90_000, &quiet());
     assert!(drawn(&mut r).iter().any(|w| w == "right again"));
     assert_ne!(rt880_app::tx_refusal(&r.app).map(|w| w.0), Some("Radio chip fault"));
+}
+
+/// A firmware that isn't whole (radio/src/whole.rs: an install that stopped near its end): the radio says what to do, until a key,
+/// and again at PTT; nothing is sent, by whatever way; the cable answers as ever, REBOOT too.
+#[test]
+fn a_firmware_that_isnt_whole() {
+    use ferrite_console_core::aprs::msg_send_payload;
+    use rt880_app::Cmd;
+    let _t = theme_lock();
+    let mut r = on_aprs();
+    r.app.restarted("a fault at", 0x0800_1234);
+    r.app.cut = true;
+    r.app.hello(1_000);
+    let said = |r: &mut Rt880| drawn(r).iter().any(|w| w == "Install again");
+    let keyed = |r: &mut Rt880| cmds(r).iter().any(|c| matches!(c, Cmd::Tx(_) | Cmd::TxEmergency | Cmd::Dtmf(_)));
+    assert!(said(&mut r), "after a crash too");
+    // no time and no call ends it; a key does, and does what it does
+    r.app.tick(60_000, &Live { rx: [true, false, false], ..quiet() });
+    assert!(drawn(&mut r).is_empty());
+    tap(&mut r, Key::Menu);
+    assert!(r.app.screen() == Screen::Quick && !said(&mut r));
+    tap(&mut r, Key::Exit);
+    // PTT, on each slot (EXIT: the next): said again, let go or not, and nothing keyed
+    let mut slots = [false; 3];
+    for slot in 0..3 {
+        tap(&mut r, Key::Exit);
+        slots[r.app.active()] = true;
+        r.app.key(Ev::Down(Key::Ptt));
+        r.app.tick(61_000 + 200 * slot, &quiet());
+        let w = drawn(&mut r);
+        assert!(w.iter().any(|w| w == "Install again") && r.app.screen() != Screen::Tx, "{slot} {:?} {w:?}", r.app.screen());
+        r.app.key(Ev::Up(Key::Ptt));
+        r.app.tick(61_100 + 200 * slot, &quiet());
+        assert!(!keyed(&mut r) && drawn(&mut r).is_empty(), "it stays");
+    }
+    assert_eq!(slots, [true; 3]);
+    // what is sent without PTT: a message of Console's, the acknowledgment of one heard, a beacon
+    let mut c = Console::open(&mut r);
+    let a = c.one(&mut r, msg::MSG_SEND, &msg_send_payload("Q0ABC", "hello").unwrap());
+    message_in(&mut r, "Q1CCC", "hello{1");
+    let mut out = [0u8; 328];
+    for k in 0..600 {
+        r.app.tick(62_000 + k * 100, &quiet());
+        assert_eq!(r.app.packet_due(&mut out), None, "{} {:?}", a.status, a.rest);
+    }
+    assert!(!keyed(&mut r));
+    // the installer
+    assert_eq!(c.one(&mut r, msg::HELLO, &ferrite_console_core::answers::hello_payload("Ferrite Console")).status, 0);
+    assert_eq!(c.one(&mut r, msg::REBOOT, &[]).status, 0);
+    assert!(rt880_app::link::reboot_asked());
 }
 
 /// WATCH-2.1 (v0.92): Watch off watches nothing, slot A neither when B or C is active, as Ferrite's; it did until v0.91, where the
@@ -8807,6 +9154,7 @@ fn a_call_doesnt_move_the_slot_as_it_is_keyed() {
     r.app.tick(41_000, &Live { tx_state: 1, ..quiet() }); // (nothing is heard while it transmits)
     assert!(cmds(&mut r).contains(&Cmd::Tx(false)));
     r.app.cw_id_done(false);
+    r.app.tick(41_010, &quiet()); // off: the dialler, a page, takes no key before that (v0.89)
     tap(&mut r, Key::Menu);
     typed(&mut r, "085112");
     assert_eq!(r.app.screen(), Screen::Dtmf);
@@ -8904,14 +9252,14 @@ fn consoles_aprs_messages() {
     }
     let (_, h) = c.all(&mut r, msg::STREAM, &[msg::HEARD, 0]);
     let all: Vec<_> = h.iter().flat_map(|a| parse_heard(&a.rest).expect("Console reads it").stations).collect();
-    assert_eq!((all.len(), parse_heard(&h[0].rest).unwrap().count), (24, 24));
+    assert_eq!((all.len(), parse_heard(&h[0].rest).unwrap().count), (30, 30), "more than the RAM holds");
     assert!(h.len() > 5 && h.iter().all(|a| a.rest.len() <= 250));
-    assert_eq!((all[0].call.as_str(), all[23].call.as_str(), all[23].ago_s - all[0].ago_s), ("Q2ABD-13", "Q2AAG-6", 23));
+    assert_eq!((all[0].call.as_str(), all[29].call.as_str(), all[29].ago_s - all[0].ago_s), ("Q2ABD-13", "Q2AAA", 29));
     assert_eq!((all[0].symbol_name.as_str(), all[0].course, all[0].speed, all[0].alt_m, all[0].comment.len()), ("Car", Some(123), Some(83), Some(110), 40));
     let a = c.one(&mut r, msg::HEARD, &[20]);
     let from: Vec<_> = parse_heard(&a.rest).unwrap().stations.into_iter().map(|s| s.call).collect();
     assert_eq!(from[..2], [all[20].call.clone(), all[21].call.clone()]);
-    assert!(parse_heard(&c.one(&mut r, msg::HEARD, &[24]).rest).unwrap().stations.is_empty(), "past the end");
+    assert!(parse_heard(&c.one(&mut r, msg::HEARD, &[30]).rest).unwrap().stations.is_empty(), "past the end");
     let m = messages(&mut c, &mut r);
     assert_eq!((m[0].state.as_str(), m[0].tries), ("retrying", 1));
     // stopped: kept as cancelled, and not sent again; a second stop finds none
@@ -8967,4 +9315,565 @@ fn consoles_aprs_messages() {
     let m = messages(&mut c, &mut r);
     assert_eq!(m[0].text, "number 299");
     assert!(m.windows(2).all(|w| w[0].text[7..].parse::<u32>().unwrap() == w[1].text[7..].parse::<u32>().unwrap() + 1));
+}
+
+#[path = "console/radio.rs"]
+mod radio;
+/// LINK-66, LINK-76: the fixed position by Console's command, as Ferrite's own radio side answers it; then in the radio record
+/// and the state, where Console's map and passes look for the radio's place.
+#[test]
+fn the_fixed_position_over_the_link() {
+    let mut r = Rt880::new();
+    let mut c = Console::open(&mut r);
+    let set = |lat: i32, lon: i32, alt: i16| [&[1][..], &lat.to_le_bytes(), &lon.to_le_bytes(), &alt.to_le_bytes()].concat();
+    let place = |c: &mut Console, r: &mut Rt880| {
+        let rec = c.one(r, msg::READ, &[what::RADIO, 0, 0, 0, 0, 14]).rest[2..].to_vec();
+        let st = c.one(r, msg::STATE, &[]).rest;
+        let le = |b: &[u8]| i32::from_le_bytes(b.try_into().unwrap());
+        (rec[2], le(&rec[4..8]), le(&rec[8..12]), rec[12..14].to_vec(), le(&st[8..12]), le(&st[12..16]))
+    };
+    let none = vec![0xFF, 0xFF];
+    assert_eq!(place(&mut c, &mut r), (0, 0, 0, none.clone(), i32::MAX, i32::MAX), "none");
+    let ok = Status::Ok as u8;
+    assert_eq!(c.one(&mut r, msg::FIXED_POS, &set(492_827_000, -1_231_207_000, 123)).status, ok);
+    assert_eq!(c.one(&mut r, msg::FIXED_POS, &set(492_827_001, -1_231_207_000, 0x7FFF)).status, ok);
+    assert_eq!(place(&mut c, &mut r), (0, 492_827_001, -1_231_207_000, none.clone(), 492_827_001, -1_231_207_000));
+    assert_eq!(r.app.settings().fixed_alt, 123, "kept");
+    let bad = c.one(&mut r, msg::FIXED_POS, &set(900_000_001, 0, 0));
+    assert_eq!((bad.status, bad.rest.as_slice()), (Status::Invalid as u8, &b"position out of range"[..]));
+    assert_eq!(c.one(&mut r, msg::FIXED_POS, &set(0, -1_800_000_001, 0)).status, Status::Invalid as u8);
+    for b in [&[][..], &[1, 2, 3], &[2], &[0, 0]] {
+        assert_eq!(c.one(&mut r, msg::FIXED_POS, b).status, Status::BadArg as u8);
+    }
+    r.app.save_now();
+    r.restart();
+    let mut c = Console::open(&mut r);
+    assert_eq!(place(&mut c, &mut r).1, 492_827_001, "kept over a power-off");
+    assert_eq!(c.one(&mut r, msg::FIXED_POS, &[0]).status, ok);
+    assert_eq!(place(&mut c, &mut r).4, i32::MAX, "none again");
+}
+
+/// LINK-43: MENU 0 5's settings as Console's APRS page reads and writes them: Ferrite's own radio side beside ours, the same
+/// record back from both; what the RT-880 can't do is refused in words and changes nothing; and kept over a power-off.
+#[test]
+fn consoles_aprs_settings() {
+    use ferrite_app_c::aprs::AprsCfg;
+    use rt880_app::model::Item;
+    let _t = theme_lock();
+    let mut r = Rt880::new();
+    let mut c = Console::open(&mut r);
+    let mut f = RadioSide::new();
+    let read = |c: &mut Console, r: &mut Rt880| {
+        let a = c.one(r, msg::READ, &[what::APRS, 0, 0, 0, 0, 200]);
+        assert_eq!((a.status, a.rest[0], a.rest[1]), (0, 138, 0));
+        a.rest[2..].to_vec()
+    };
+    let parts = |rec: &[u8]| -> Vec<Vec<u8>> {
+        rec.chunks(100)
+            .enumerate()
+            .map(|(k, d)| [&[what::APRS, 0, 0][..], &((k * 100) as u16).to_le_bytes(), &(rec.len() as u16).to_le_bytes(), d].concat())
+            .collect()
+    };
+    let write = |c: &mut Console, r: &mut Rt880, rec: &[u8]| parts(rec).iter().map(|p| c.one(r, msg::WRITE, p)).last().unwrap();
+    // as delivered: Ferrite's, but for FX.25 on transmit
+    let first = read(&mut c, &mut r);
+    let (s, a) = f.ask(msg::READ, &[what::APRS, 0, 0, 0, 0, 200]);
+    let mut theirs = a[2..].to_vec();
+    assert_eq!((s, theirs.len(), theirs[24]), (0, 138, AprsCfg::DEFAULT.fx25));
+    theirs[24] = 0;
+    assert_eq!(first, theirs);
+    // the lot, by both
+    let mut rec = first.clone();
+    rec[2..8].copy_from_slice(&[4, 0, 3, 0x33, 1, 9]);
+    rec[8..24].copy_from_slice(b"WIDE1-1,WIDE2-2\0");
+    rec[25..29].copy_from_slice(&[2, 3, 50, 2]);
+    rec[29..38].copy_from_slice(b"in a van\0");
+    rec[69..72].copy_from_slice(&[2, 3, 0]);
+    rec[72] = 0x21;
+    rec[73..80].copy_from_slice(b"Q0ABC*\0");
+    rec[82..92].copy_from_slice(b"back later");
+    rec[127..129].copy_from_slice(&[3, 2]);
+    rec[71] = 1; // telemetry
+    for p in parts(&rec) {
+        let (o, t) = both(&mut c, &mut r, &mut f, msg::WRITE, &p);
+        assert_eq!((o.0, t.0), (0, 0), "{}", String::from_utf8_lossy(&o.1));
+    }
+    assert_eq!(read(&mut c, &mut r), rec);
+    let (_, a) = f.ask(msg::READ, &[what::APRS, 0, 0, 0, 0, 200]);
+    assert_eq!(a[2..], rec[..]);
+    assert_eq!((r.app.value(Item::Symbol), r.app.value(Item::Beacon), r.app.value(Item::Ssid)), (3, 4, 9));
+    // an older Console's, shorter: the rest stays
+    let mut old = rec[..127].to_vec();
+    old[26] = 5;
+    assert_eq!(write(&mut c, &mut r, &old).status, 0);
+    rec[26] = 5;
+    assert_eq!(read(&mut c, &mut r), rec);
+    // what the RT-880 hasn't, or nobody has
+    let no = |c: &mut Console, r: &mut Rt880, at: usize, v: u8, why: &str| {
+        let mut bad = rec.clone();
+        bad[at] = v;
+        let a = write(c, r, &bad);
+        assert_eq!((a.status, String::from_utf8_lossy(&a.rest).as_ref()), (Status::Invalid as u8, why));
+        assert_eq!(read(c, r), rec, "as it was");
+    };
+    for (at, v, why) in [
+        (3, 2, "power: beacons and messages go out at Low on the RT-880"),
+        (24, 16, "FX.25: not on the RT-880"),
+        (0, 1, "frequency: the region's on the RT-880"),
+        (7, 16, "SSID, path, power or digipeater out of range"),
+        (8, b'w', "custom path: one or two entries like WIDE2-2"),
+        (26, 40, "message sound or symbol out of range"),
+        (27, 3, "TX delay: 10-100 (in 10 ms); Deviation: 0-2"),
+        (30, 7, "comment: up to 40 characters"),
+        (69, 5, "ambiguity or Mic-E out of range"),
+        (72, 0x80, "auto reply: on/off and a delay of 0-3"),
+        (73, b'q', "reply to: capitals, digits, - and *, up to 9"),
+        (83, 1, "reply: up to 45 printable characters"),
+        (127, 4, "text rate: 0-3 (all, every 2nd, 4th or 8th)"),
+        (128, 9, "message retries: 0-4"),
+        (130, 9, "smart beacon: preset 0-3; each value in range"),
+    ] {
+        no(&mut c, &mut r, at, v, why);
+    }
+    let smart = (0..=255u8).find(|&b| AprsCfg { beacon: b, ..AprsCfg::DEFAULT }.smart()).unwrap();
+    no(&mut c, &mut r, 2, smart, "smart beacons need a GPS: not on the RT-880");
+    for n in [0, 1, 26, 139] {
+        assert_ne!(write(&mut c, &mut r, &vec![0; n.max(1)]).status, 0);
+    }
+    r.app.save_now();
+    r.app.tick(5_000, &quiet());
+    r.app.tick(6_000, &quiet());
+    r.restart();
+    r.app.tick(5_000, &quiet());
+    let mut c = Console::open(&mut r);
+    assert_eq!(read(&mut c, &mut r), rec, "kept");
+}
+
+/// LINK-54, TEXT-7: Console's quick messages: read, written, refused and put back as Ferrite's link session does it, the factory
+/// texts Ferrite's; kept over a restart, beside a full list of contacts, and nothing written for one that is there already.
+#[test]
+fn quick_messages_over_the_link_match_ferrites() {
+    let _t = theme_lock();
+    let mut r = Rt880::new();
+    let mut c = Console::open(&mut r);
+    let mut f = RadioSide::new();
+    // (streamed, more than a frame holds)
+    let read = |c: &mut Console, r: &mut Rt880, f: &mut RadioSide| {
+        let mut p = 0;
+        while p < 9 {
+            let (o, t) = both(c, r, f, msg::READ_MANY, &read_many_p(what::QUICK, p, 9 - p));
+            assert_eq!(o, t, "from {p}");
+            p = records(&o.1).0;
+        }
+    };
+    read(&mut c, &mut r, &mut f);
+    for p in [read_many_p(what::QUICK, 9, 1), read_many_p(what::QUICK, 3, 0), read_many_p(what::QUICK, 8, 100)] {
+        let (o, t) = both(&mut c, &mut r, &mut f, msg::READ_MANY, &p);
+        assert_eq!(o, t);
+    }
+    for i in 0..24u8 {
+        let mut b = [0u8; 23];
+        b[..5].copy_from_slice(&[b'Q', b'1', b'A', b'A' + i / 10, b'A' + i % 10]);
+        assert_eq!(c.one(&mut r, msg::WRITE_MANY, &many(what::CONTACT, &[(0xFFFF, b.to_vec())])).status, 0);
+    }
+    let own = |t: &[u8]| [&[1], t].concat();
+    for (what_, recs) in [
+        ("one", vec![(8u16, own(b"At the club tonight, 146.94"))]),
+        ("the same", vec![(8, own(b"At the club tonight, 146.94"))]),
+        ("empty stays empty", vec![(0, own(b""))]),
+        ("as the factory's", vec![(1, own(b"QSL, thanks"))]),
+        ("68 characters", vec![(2, own(&[b'x'; 68]))]),
+        ("far too long", vec![(2, own(&[b'x'; 200]))]),
+        ("a character APRS can't carry", vec![(2, own(b"a|b"))]),
+        ("not printable", vec![(2, own(b"a\x07b"))]),
+        ("the first good, the second not", vec![(3, own(b"good")), (4, own(b"~"))]),
+        ("past the last", vec![(9, own(b"x"))]),
+        ("no such one by its low byte", vec![(256, own(b"x"))]),
+        ("no record", vec![(2, vec![])]),
+        ("back, the text left out", vec![(8, vec![0])]),
+        ("back, with a text", vec![(0, vec![0, b'x', b'|'])]),
+        ("all nine, as long as they come", (0..9).map(|i| (i, own(&[b'a' + i as u8; 67]))).take(3).collect()),
+        ("the rest", (3..6).map(|i| (i, own(&[b'a' + i as u8; 67]))).collect()),
+        ("the last", (6..9).map(|i| (i, own(&[b'a' + i as u8; 67]))).collect()),
+    ] {
+        let (o, t) = both(&mut c, &mut r, &mut f, msg::WRITE_MANY, &many(what::QUICK, &recs));
+        assert_eq!(o, t, "{what_}");
+        read(&mut c, &mut r, &mut f);
+    }
+    r.restart();
+    r.app.tick(5_000, &quiet());
+    let mut c = Console::open(&mut r);
+    read(&mut c, &mut r, &mut f);
+    assert_eq!(all_records(&mut c, &mut r, what::CONTACT, 24).len(), 24);
+}
+
+/// APRS-42: Console's contacts: added, renamed and deleted by their callsign, in order, as Ferrite's radio side has them; 24.
+#[test]
+fn consoles_contacts() {
+    let _t = theme_lock();
+    let mut r = Rt880::new();
+    let mut c = Console::open(&mut r);
+    let rec = |call: &str, name: &str, flags: u8| {
+        let mut b = vec![0u8; 23];
+        b[..call.len()].copy_from_slice(call.as_bytes());
+        b[10..10 + name.len()].copy_from_slice(name.as_bytes());
+        b[22] = flags;
+        (0xFFFFu16, b)
+    };
+    // (Console's RadioSide keeps none, so its own rules' results: ferrite-app's contacts_over_the_link)
+    let list = |c: &mut Console, r: &mut Rt880| {
+        let a = c.one(r, msg::READ_MANY, &read_many_p(what::CONTACT, 0, 100));
+        assert_eq!(a.status, 0);
+        records(&a.rest).1
+    };
+    let is = |l: &[(&str, &str)]| l.iter().enumerate().map(|(i, (c, n))| (i as u16, rec(c, n, 0).1)).collect::<Vec<_>>();
+    let mut write = |r: &mut Rt880, l: &[(u16, Vec<u8>)]| {
+        let a = c.one(r, msg::WRITE_MANY, &many(what::CONTACT, l));
+        (a.status, a.rest[0], String::from_utf8_lossy(&a.rest[1..]).into_owned(), list(&mut c, r))
+    };
+    assert_eq!(write(&mut r, &[rec("Q0ABC-9", "Ann's car", 0), rec("Q5XYZ", "", 0), rec("Q0ABC", "Ann", 0)]), (0, 3, String::new(), is(&[("Q0ABC", "Ann"), ("Q0ABC-9", "Ann's car"), ("Q5XYZ", "")])));
+    assert_eq!(write(&mut r, &[rec("Q0ABC", "Anna", 0)]).3, is(&[("Q0ABC", "Anna"), ("Q0ABC-9", "Ann's car"), ("Q5XYZ", "")]));
+    let two = is(&[("Q0ABC", "Anna"), ("Q5XYZ", "")]);
+    assert_eq!(write(&mut r, &[rec("Q0ABC-9", "", 1)]).3, two);
+    let bad = "callsign: capitals, digits and -, 3 to 9";
+    for (l, s, why) in [(rec("Q0NONE", "", 1), Status::NotFound, ""), (rec("Q0", "short", 0), Status::Invalid, bad), (rec("q0abc", "", 0), Status::Invalid, bad), ((0, vec![1, 2, 3]), Status::Invalid, bad)] {
+        assert_eq!(write(&mut r, &[l]), (s as u8, 0, why.to_string(), two.clone()));
+    }
+    for i in 0..30u8 {
+        let l = rec(&format!("Q1A{}{}", (b'A' + i / 10) as char, (b'A' + i % 10) as char), &format!("number {i}"), 0);
+        let a = write(&mut r, &[l]);
+        assert_eq!((a.0, a.2.as_str()), if i < 22 { (0, "") } else { (Status::Invalid as u8, "24 contacts") }, "{i}");
+    }
+    // more than a frame holds: streamed, in the callsigns' order, and there after a restart
+    let all = |c: &mut Console, r: &mut Rt880| all_records(c, r, what::CONTACT, 24);
+    let was = all(&mut c, &mut r);
+    assert_eq!(was.len(), 24);
+    assert!(was.windows(2).all(|w| w[0].1[..10] < w[1].1[..10]));
+    r.restart();
+    r.app.tick(5_000, &quiet());
+    let mut c = Console::open(&mut r);
+    assert_eq!(all(&mut c, &mut r), was);
+}
+
+/// LINK-37: Console's "Beacon now": in words why not; and out it goes, as Ferrite's own radio would send it.
+#[test]
+fn consoles_beacon_now() {
+    use ferrite_app_c::aprs_live::uaprs::ax25::Frame;
+    use rt880_app::model::Item;
+    let _t = theme_lock();
+    let mut r = Rt880::new();
+    let mut c = Console::open(&mut r);
+    let mut now = 1_000;
+    let mut run = |r: &mut Rt880, ms: u32| {
+        now += ms;
+        r.app.tick(now, &quiet());
+    };
+    let mut ask = |r: &mut Rt880| {
+        let a = c.one(r, msg::BEACON, &[]);
+        (a.status, String::from_utf8(a.rest).unwrap())
+    };
+    let no = |t: &str| (Status::Invalid as u8, t.to_string());
+    run(&mut r, 10);
+    assert_eq!(ask(&mut r), no("APRS mode is off: MENU 0 5 3"));
+    r.app.set_value(Item::AprsMode, 1);
+    run(&mut r, 10);
+    assert_eq!(ask(&mut r), no("No callsign: MENU 0 8 6 1"));
+    let mut s = *r.app.settings();
+    s.set_callsign(b"Q0TEST");
+    r.app.set_all(&s);
+    r.app.set_value(Item::Region, 3);
+    run(&mut r, 10);
+    assert_eq!(ask(&mut r), no("No position: MENU 0 6 9"));
+    let mut s = *r.app.settings();
+    (s.fixed_on, s.fixed.lat, s.fixed.lon) = (true, 454_215_833, -756_976_667);
+    r.app.set_all(&s);
+    (0..12).for_each(|_| run(&mut r, 1_000)); // (until it is known that there is no GPS receiver to wait for)
+    let mut out = [0u8; 328];
+    assert_eq!(r.app.packet_due(&mut out), None, "none by itself");
+    assert_eq!(ask(&mut r), (0, String::new()));
+    let n = r.app.packet_due(&mut out).expect("the beacon");
+    let f = Frame::parse(&out[..n]).unwrap();
+    assert_eq!((f.src.call(), f.src.ssid, f.info), (&b"Q0TEST"[..], 7, &b"=4525.29N/07541.86W["[..]));
+    r.app.packet_sent(Ok(700));
+    run(&mut r, 1_000);
+    assert_eq!(r.app.packet_due(&mut out), None, "once");
+}
+
+/// The radio in APRS mode as Q0TEST-7, and a message to it from `from`.
+fn on_aprs() -> Rt880 {
+    let mut r = Rt880::new();
+    let mut s = ferrite_app_c::settings::Settings::DEFAULT;
+    s.set_callsign(b"Q0TEST");
+    (s.region, s.aprs_mode) = (3, true);
+    r.app.set_all(&s);
+    r.app.tick(1_000, &quiet());
+    r
+}
+
+fn message_in(r: &mut Rt880, from: &str, text: &str) {
+    use ferrite_app_c::aprs_live::uaprs::ax25::{Address, Frame};
+    let (a, mut o) = (|t: &str| Address::from_text(t.as_bytes()).unwrap(), [0u8; 328]);
+    let n = Frame::new(a(from), a("APRS"), &[], format!(":Q0TEST-7 :{text}").as_bytes()).unwrap().write(&mut o).unwrap();
+    r.app.packet(&o[..n]);
+}
+
+/// APRS-61.6: an open message stays open as others come and go, wherever that puts it in the list. Its own gone (deleted
+/// from Console, or the oldest making room), its page closes: MENU there would read and answer another station's.
+#[test]
+fn a_page_stays_on_its_message() {
+    use ferrite_console_core::aprs::msg_delete_payload;
+    let _t = theme_lock();
+    let mut r = on_aprs();
+    let mut c = Console::open(&mut r);
+    let shows = |r: &mut Rt880, all: &[&str]| {
+        r.app.set_value(rt880_app::model::Item::Theme, 0); // drawn whole
+        let w = drawn(r);
+        assert!(all.iter().all(|s| w.iter().any(|w| w.contains(s))), "{:?} {all:?} {w:?}", r.app.screen());
+    };
+    let mut delete = |r: &mut Rt880, from: &str, text: &str| assert_eq!(c.one(r, msg::MSG_DELETE, &msg_delete_payload(true, from, text)).status, 0, "{text}");
+    tap(&mut r, Key::Menu);
+    typed(&mut r, "052");
+    assert_eq!(r.app.screen(), Screen::Msgs);
+    for (from, text) in [("Q1AAA", "one"), ("Q1BBB", "two"), ("Q1CCC", "three")] {
+        message_in(&mut r, from, text);
+    }
+    tap(&mut r, Key::Up); // (the cursor stayed on the first)
+    tap(&mut r, Key::Menu);
+    assert_eq!(r.app.screen(), Screen::Msg);
+    shows(&mut r, &["Q1BBB", "two"]);
+    message_in(&mut r, "Q1DDD", "four");
+    assert_eq!(r.app.screen(), Screen::Msg);
+    shows(&mut r, &["Q1BBB", "two"]);
+    delete(&mut r, "Q1DDD", "four");
+    delete(&mut r, "Q1AAA", "one");
+    assert_eq!(r.app.screen(), Screen::Msg);
+    shows(&mut r, &["Q1BBB", "two"]);
+    delete(&mut r, "Q1BBB", "two");
+    assert_eq!(r.app.screen(), Screen::Msgs);
+    shows(&mut r, &["three"]);
+    // while an answer is written, that still goes to its station; then the list, not another's page
+    message_in(&mut r, "Q1EEE", "five");
+    tap(&mut r, Key::Up);
+    tap(&mut r, Key::Menu);
+    shows(&mut r, &["Q1EEE", "five"]);
+    tap(&mut r, Key::Menu);
+    assert_eq!(r.app.screen(), Screen::Text);
+    delete(&mut r, "Q1EEE", "five");
+    assert_eq!(r.app.screen(), Screen::Text);
+    shows(&mut r, &["Q1EEE"]);
+    tap(&mut r, Key::Exit);
+    assert_ne!(r.app.screen(), Screen::Text);
+    if r.app.screen() == Screen::Msg {
+        shows(&mut r, &["Q1EEE"]);
+    }
+}
+
+/// APRS-2, HOME-15.3: \* on slot C in APRS mode is Mute speaker (0 5 9 6): kept over a power-off (ferrite#832), and C follows it
+/// when Console changes it. \* \* from muted or not turns the slot off, nothing received there, and \* back on as it was.
+#[test]
+fn star_on_the_aprs_slot_is_mute_speaker() {
+    let mut r = on_aprs();
+    let mut con = Console::open(&mut r);
+    let mut now = 1_000;
+    let mut run = |r: &mut Rt880, ms: u32| {
+        now += ms;
+        r.app.tick(now, &quiet());
+    };
+    let is = |r: &Rt880| (r.app.muted() & 4 != 0, r.app.off() & 4 != 0, r.app.aprs_home());
+    run(&mut r, 10);
+    assert_eq!(is(&r), (true, false, true));
+    // slot A's own \* leaves it
+    tap(&mut r, Key::Star);
+    tap(&mut r, Key::Star);
+    assert!(read_settings(&mut r, &mut con).aprs_mute && r.app.off() == 1);
+    tap(&mut r, Key::Star);
+    while r.app.active() != 2 {
+        run(&mut r, 1_500);
+        tap(&mut r, Key::Exit);
+    }
+    run(&mut r, 1_500);
+    tap(&mut r, Key::Star);
+    run(&mut r, 10);
+    assert_eq!((is(&r), read_settings(&mut r, &mut con).aprs_mute), ((false, false, true), false));
+    r.restart();
+    let mut con = Console::open(&mut r);
+    run(&mut r, 10);
+    run(&mut r, 10);
+    assert_eq!(is(&r), (false, false, true), "heard, as it was left");
+    // from Console, both ways
+    for mute in [true, false, true] {
+        let mut s = read_settings(&mut r, &mut con);
+        s.aprs_mute = mute;
+        write_settings(&mut r, &mut con, &s);
+        run(&mut r, 10);
+        assert_eq!(is(&r), (mute, false, true));
+    }
+    // off and on again, from muted and from heard
+    while r.app.active() != 2 {
+        run(&mut r, 1_500);
+        tap(&mut r, Key::Exit);
+    }
+    for mute in [true, false] {
+        run(&mut r, 1_500);
+        tap(&mut r, Key::Star);
+        tap(&mut r, Key::Star);
+        run(&mut r, 10);
+        assert_eq!(is(&r), (mute, true, false), "off");
+        assert_eq!(read_settings(&mut r, &mut con).aprs_mute, mute);
+        run(&mut r, 1_500);
+        tap(&mut r, Key::Star);
+        run(&mut r, 10);
+        assert_eq!(is(&r), (mute, false, true), "on as it was");
+        run(&mut r, 1_500);
+        tap(&mut r, Key::Star);
+        run(&mut r, 10);
+        assert_eq!(is(&r).0, !mute);
+    }
+}
+
+/// LINK-47: an answer of Live View's draws the screen again once, however many lines it holds (it was once a line and once
+/// more for the one that had no room, the receiver, the keys and PTT waiting); a stream and a page at a time give the same
+/// lines.
+#[test]
+fn live_view_draws_once_an_answer() {
+    let _t = theme_lock();
+    let mut r = Rt880::new();
+    let mut c = Console::open(&mut r);
+    r.app.set_value(rt880_app::model::Item::MenuTime, 0);
+    r.app.set_value(rt880_app::model::Item::Light, 0);
+    for k in 0..12 {
+        let at = 10_000 + k * 60_000;
+        r.app.log_event(heard(&(100 + k).to_string(), 0, 14_400_000, at));
+        r.app.tick(at + 4_000, &quiet());
+    }
+    tap(&mut r, Key::Menu);
+    typed(&mut r, "041");
+    assert_eq!(r.app.screen(), Screen::Events);
+    let read = |r: &Rt880| r.spi.0.borrow().read.get();
+    let was = read(&r);
+    drawn(&mut r);
+    let one = read(&r) - was;
+    assert!(one > 500, "{one}");
+    let was = read(&r);
+    let (_, answers) = c.all(&mut r, msg::STREAM, &[msg::UI, 3]);
+    let cost = read(&r) - was;
+    let text: String = answers.iter().map(|a| TextChunk::parse(&a.rest).unwrap().text).collect();
+    assert!(answers.len() > 5 && cost <= answers.len() as u32 * one, "{cost} bytes read, {one} a drawing, {} answers", answers.len());
+    let (mut paged, mut a) = (String::new(), c.one(&mut r, msg::UI, &[3]));
+    loop {
+        let t = TextChunk::parse(&a.rest).unwrap();
+        paged += &t.text;
+        if !t.more {
+            break;
+        }
+        a = c.one(&mut r, msg::MORE, &[]);
+    }
+    assert_eq!(paged, text);
+}
+
+/// A line without the room for all of it ends at a whole word, as Ferrite's do since v0.9.18 (`w::fit_name`): a message's
+/// preview in the list, and what is on the other slots under the Single layout.
+#[test]
+fn a_cut_line_ends_at_a_whole_word() {
+    use rt880_app::model::Item;
+    let _t = theme_lock();
+    let mut r = on_aprs();
+    r.app.set_value(Item::Light, 0);
+    let text = "The boat leaves the harbour at half past nine tomorrow";
+    let whole = |w: &[String], all: &str| {
+        let cut: Vec<_> = w.iter().filter(|w| w.len() > 9 && all.starts_with(w.as_str())).collect();
+        assert_eq!(cut.len(), 1, "{w:?}");
+        assert!(cut[0].len() < all.len() && all[cut[0].len()..].starts_with(' '), "{cut:?}");
+    };
+    message_in(&mut r, "Q1AAA", text);
+    while r.app.screen() != Screen::Home {
+        tap(&mut r, Key::Exit);
+    }
+    tap(&mut r, Key::Menu);
+    typed(&mut r, "052");
+    r.app.set_value(Item::Theme, 0); // drawn whole
+    whole(&drawn(&mut r), text);
+    let mut r = Rt880::new();
+    let mut c = Console::open(&mut r);
+    // (slot B is on channel 4)
+    let (all, name) = (all_records(&mut c, &mut r, what::CHANNEL, 4000), "Rye Harbour boat");
+    let rec = edited(&all.iter().find(|x| x.0 == 4).unwrap().1, name, 14_570_000);
+    for (m, p) in [(msg::BEGIN, vec![3, 0]), (msg::WRITE_MANY, many(what::CHANNEL, &[(4, rec)])), (msg::END, vec![])] {
+        assert_eq!(c.one(&mut r, m, &p).status, 0);
+    }
+    r.app.set_value(Item::Layout, 1);
+    r.app.set_value(Item::Theme, 0);
+    whole(&drawn(&mut r), &format!("145.700 \u{b7} {name}"));
+}
+
+/// SBAR-5: every screen a menu number opens has its name in the status bar beside a message unread, and twelve: whole, short,
+/// or its first words. Ferrite's bar leaves out a name that doesn't fit, and has short forms for its own alone.
+#[test]
+fn the_bar_always_names_the_screen() {
+    use rt880_app::model::Item;
+    let _t = theme_lock();
+    let mut r = on_aprs();
+    r.app.set_value(Item::Light, 0);
+    let mut names = std::collections::BTreeMap::new();
+    for (n, unread) in [(1, "1"), (12, "12")] {
+        for k in names.is_empty() as u32..=n {
+            message_in(&mut r, &format!("Q{k}AAA"), &format!("number {k}"));
+        }
+        r.app.tick(5_000 * n, &quiet()); // (they are counted)
+        let bar = |r: &mut Rt880| {
+            r.app.set_value(Item::Theme, 0); // drawn whole
+            let w = drawn(r);
+            let i = w.iter().position(|s| s == unread).unwrap_or_else(|| panic!("{unread} unread: {w:?}"));
+            w[..i].join(" ")
+        };
+        for m in 11..100 {
+            while r.app.screen() != Screen::Home {
+                tap(&mut r, Key::Exit);
+            }
+            tap(&mut r, Key::Menu);
+            typed(&mut r, &format!("0{m}"));
+            let s = r.app.screen();
+            if !matches!(s, Screen::Home | Screen::More | Screen::Quick) {
+                let name = bar(&mut r);
+                assert!(name.len() > 1, "{unread} unread, MENU 0 {} {}, {s:?}: {name:?}", m / 10, m % 10);
+                names.entry((unread, m)).or_insert(name);
+            }
+        }
+        while r.app.screen() != Screen::Home {
+            tap(&mut r, Key::Exit);
+        }
+    }
+    for (m, one, twelve) in [(53, "APRS", "APRS"), (25, "Local", "Local"), (13, "Priority", "Priorit"), (22, "Repeater", "Rptr"), (87, "Busy", "Busy")] {
+        assert_eq!((names[&("1", m)].as_str(), names[&("12", m)].as_str()), (one, twelve), "MENU 0 {} {}", m / 10, m % 10);
+    }
+}
+
+/// VFO-21: a step out of 660-840 MHz, where no receiver hears anything, goes to its far end; a frequency typed there stays.
+#[test]
+fn a_step_goes_over_the_gap() {
+    let mut r = Rt880::new();
+    let mut at = |f: u32, k: Key| {
+        r.app.set_freq(0, f);
+        r.app.key(Ev::Down(k));
+        r.app.key(Ev::Up(k));
+        r.app.slot(0).f
+    };
+    for (f, k, to) in [
+        (66_000_000, Key::Up, 84_000_000),
+        (65_999_500, Key::Up, 84_000_000),
+        (84_000_000, Key::Down, 66_000_000),
+        (84_001_250, Key::Down, 84_000_000),
+        (65_998_750, Key::Up, 66_000_000),
+        (70_000_000, Key::Up, 84_000_000),
+        (70_000_000, Key::Down, 66_000_000),
+    ] {
+        assert_eq!(at(f, k), to, "{f} {k:?}");
+    }
+    type_mhz(&mut r, "700");
+    assert_eq!(r.app.slot(0).f, 70_000_000);
+    // nor is there anything to scan: it says so (it ended at once without a word)
+    tap(&mut r, Key::Side2);
+    assert!(!r.app.scanning());
+    let mut c = Console::open(&mut r);
+    assert_eq!(readback(&mut c, &mut r).toast.map(|t| (t.head, t.body)), said("No scan here", "660-840 is not received"));
 }

@@ -8,10 +8,13 @@ take `tcp:127.0.0.1:7300`, the simulator's cable (`cargo sim serve`).
 | Tool | What |
 |---|---|
 | `build.py` | The tests, the build, the file to install: [BUILDING.md](BUILDING.md) |
-| `rt880_slot.py RAW OUT NAMES` | The build's raw binary into that file: checked, padded, a trailer with its CRC and version, then the fonts. `build.py` runs it |
+| `pages.py LINK.tar RAW PAGES` | The screens that run from RAM ([INTERNALS.md](INTERNALS.md#screens-that-run-from-ram)) put apart from the image, every address in them checked. `build.py` runs it. Needs `pip install pyelftools capstone` |
+| `test_pages.py LINK.tar` | Its own test: the finished build with each of its rules broken in turn, and each has to be found. `build.py` runs it |
+| `ferrite_ui.py [--check]` | `ferrite-ui/` made again from Ferrite's own, with this project's change to it. `--check`, which `build.py` runs with the tests: whether it is that |
+| `rt880_slot.py RAW OUT NAMES PAGES` | The build's raw binary into that file: checked, padded, a trailer with its CRC and version, then the fonts and the screens. `build.py` runs it |
 | `rt880_flash.py PORT FILE` | Installs over the cable, this firmware running: [INSTALL.md](INSTALL.md) |
 | `rt880_flash.py PORT FILE --recover` | The same from any state, PTT held at switch-on |
-| `rt880_flash.py PORT FILE --fonts` | That file's fonts alone |
+| `rt880_flash.py PORT FILE --fonts` | That file's fonts and screens alone. All three ask before they replace data that is already where those go, and save a copy first |
 | `test_flash.py` | The installer against a model of the bootloader, with faults on the cable. `build.py` runs it |
 | `rt880_store.py save PORT OUT.bin` | The channels, zones and settings backed up, read twice. `diff A.bin B.bin` shows what changed. There is no way to write one back: Console's own export is for that |
 
@@ -66,5 +69,5 @@ The receiver loop starts again 30 s after the last of these messages, if a tool 
 
 | Tool | What |
 |---|---|
-| `size_report.py` | The last build's flash and RAM by crate, module and symbol |
-| `stack_report.py [ELF]` | The worst chain of calls: an upper bound |
+| `size_report.py [IMAGE.elf]` | The last build's flash and RAM by crate, module and symbol, and what of it is on the SPI flash |
+| `stack_report.py [LINK.tar [IMAGE.elf]]` | The deepest the stack can go: the worst chain of calls, the worst through each screen that runs from RAM, every interrupt and a crash on top. `build.py` runs it and stops with less than 4 KB left |

@@ -4,14 +4,14 @@ What is in the firmware's image besides this project's own code, with the licenc
 
 | What | Version | Licence | Taken under |
 |---|---|---|---|
-| Ferrite's crates: ferrite-ui, ferrite-core, ferrite-app, si4732, uradio-bus, and the digital-mode crates they use (uafsk, uaprs, udsc, udsp, ufx25, upocsag, usstv) | v0.9.17, unchanged | PolyForm Noncommercial 1.0.0. Required Notice: Copyright 2026 Alex Harvey (https://ferritefw.dev) | [LICENSE.md](LICENSE.md) |
+| Ferrite's crates: ferrite-ui, ferrite-core, ferrite-app, si4732, uradio-bus, and the digital-mode crates they use (uafsk, uaprs, udsc, udsp, ufx25, upocsag, usstv) | 311d29e2 (312 commits after v0.9.18), unchanged; ferrite-ui with a few lines changed (`ferrite-ui/`) | PolyForm Noncommercial 1.0.0. Required Notice: Copyright 2026 Alex Harvey (https://ferritefw.dev) | [LICENSE.md](LICENSE.md) |
 | cortex-m-rt | 0.7.7 | MIT OR Apache-2.0 | MIT |
 | ufmt, ufmt-write | 0.2.0, 0.1.0 | MIT OR Apache-2.0 | MIT |
 | Rust's core library and compiler_builtins | the nightly in rust-toolchain.toml | MIT OR Apache-2.0; parts of compiler_builtins MIT alone, or Apache-2.0 with the LLVM exception | MIT, and the LLVM exception, which asks for no notice in a compiled program |
 | JetBrains Mono, and Ferrite Mono Tight made from it (as pixels) | | SIL Open Font License 1.1 | The same |
 
 Used to build and test, not in the image: the crates' macros (cortex-m-rt-macros, ufmt-macros, syn, quote, proc-macro2, unicode-ident), the
-simulator's crates (minifb, png and theirs), serde_json, pyserial. Cargo fetches them; none is handed out with this.
+simulator's crates (minifb, png and theirs), serde_json, sgp4, pyserial, pyelftools, capstone. Cargo fetches them; none is handed out with this.
 
 ## Licence texts
 
