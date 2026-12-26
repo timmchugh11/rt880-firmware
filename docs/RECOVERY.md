@@ -46,6 +46,7 @@ Going from this firmware to a newer one over the cable: done many times, read ba
 over Radtel's V1.16. A radio that never had this firmware on it hasn't been tried with this version. An install broken off
 and tried again: once on the radio, the rest against a model of the bootloader.
 
-Going back to Radtel's firmware from this one: once, on 26 December 2026. V1.16 went in with `rt880_flash.py`, started, had its channels and received. Then a newer build of this firmware went back over it, with
+Going back to Radtel's firmware from this one: twice, on 26 December 2026. The first time V1.16 went in with `rt880_flash.py`, started, had its channels and received. Then a newer build of this firmware went back over it, with
 PTT held: read back the same, and its channels, settings, fonts and screens, and the factory calibration, were the same to the byte as before V1.16. Stock had changed 6 bytes on the flash memory, in its own settings. V1.16 itself was sent the way the tool now refuses, from the running firmware, and the radio was switched off and on right after; whether it transmitted before that wasn't measured.
-**Not tried:** sending V1.16 with PTT held (the bootloader takes every file the same way), and Radtel's own program.
+The second time V1.16 went in with PTT held at switch-on, the way the tool sends it now: it started by itself, not transmitting, and received. The tool sent nothing until the radio, which was waiting in its bootloader, had been switched off.
+**Not tried:** sending it from RT880 Console, and Radtel's own program.

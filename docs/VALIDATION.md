@@ -92,7 +92,7 @@ A test signal from an SDR beside the radio, 0.005 mW or less. On 433.525 MHz the
 | The installer writing the fonts onto a radio that has none | Tests | Its look at the area first, and the order it erases in, are new and were tried against a model of the radio only |
 | A crash restarts the radio | Pass | v0.81: about 3 s after a fault, 30 s after the program stops. With PTT held: untested |
 | A whole day without a restart | Not done yet | |
-| Back to Radtel's firmware | Pass | V1.16, once, with `rt880_flash.py`: it started, had its channels and received. Sent from the running firmware, which the tool now refuses ([RECOVERY.md](RECOVERY.md)). With PTT held at switch-on, and with Radtel's own program: untested |
+| Back to Radtel's firmware | Pass | V1.16, twice, with `rt880_flash.py`: it started, had its channels and received. The second time with PTT held at switch-on, the only way the tool sends it now ([RECOVERY.md](RECOVERY.md)): it started by itself, not transmitting. From RT880 Console, and with Radtel's own program: untested |
 
 ## Transmitting (only in the `--transmit` build, not released)
 
