@@ -5,9 +5,15 @@ The radio's own bootloader is never written, so these work whatever state the fi
 **It doesn't start, or an install stopped.** Switch the radio **off** first: the bootloader keeps count of what it was sent, and only a restart clears that. Then the steps
 of a first install ([INSTALL.md](INSTALL.md)).
 
-**Back to Radtel's firmware.** Use Radtel's own update program and firmware file, both from Radtel: radio off, hold PTT, switch on, and send it. Or with
-this project's tool, if the file is a plain image of 246 KB (251,904 bytes): `python tools/rt880_flash.py PORT FILE.bin --recover --other`. Your stock channels are where
-they were. This firmware's own data stays in a part of the flash memory that stock doesn't use.
+**Back to Radtel's firmware.** You can go back, and forth again: V1.16 was put back on one radio and works ([below](#tried-and-not)). Use Radtel's own update program and firmware file, both from Radtel: radio off, hold PTT, switch on, and send it. Or with
+this project's tool, if the file is a plain image of 246 KB (251,904 bytes): `python tools/rt880_flash.py PORT FILE.bin --recover --other`. RT880 Console does it under
+**First install and Recover**. Your stock channels are where they were. This firmware's own data stays in a part of the flash memory that stock doesn't use.
+
+- **Let go of PTT as soon as it says it is erasing.** The other firmware starts by itself at the end, and transmits if PTT is still held.
+- **Always with PTT held at switch-on, never from the running firmware.** An update from the running firmware leaves PTT reading as pressed until the radio is switched off. This
+  firmware puts that right when it starts. Another one starts as if you held PTT, and may transmit. The tools refuse that way now. `rt880_flash.py` from before 26 December 2026
+  and RT880 Console up to 0.4.1 allowed it: if you used it, switch the radio off and on at once.
+- **Hold no other key at switch-on.** Two others make Radtel's V1.16 rewrite the factory calibration (read in its code, not tried).
 
 **It keeps restarting.** After three crashes in a row it stops, with the transmitter off. Switch it off and on; if it happens again, install again.
 
@@ -36,6 +42,10 @@ yourself: it is your radio's own.
 
 ## Tried, and not
 
-Going from this firmware to a newer one over the cable: done many times, read back the same. With PTT held at switch-on, which is how a first install goes: twice, the second time
-with this release's file and installer. A radio that has Radtel's firmware on it hasn't been tried with this version. An install broken off
-and tried again: only against a model of the bootloader. Going back to Radtel's firmware from this one: **not tried yet.**
+Going from this firmware to a newer one over the cable: done many times, read back the same. With PTT held at switch-on, which is how a first install goes: several times, once
+over Radtel's V1.16. A radio that never had this firmware on it hasn't been tried with this version. An install broken off
+and tried again: once on the radio, the rest against a model of the bootloader.
+
+Going back to Radtel's firmware from this one: once, on 26 December 2026. V1.16 went in with `rt880_flash.py`, started, had its channels and received. Then a newer build of this firmware went back over it, with
+PTT held: read back the same, and its channels, settings, fonts and screens, and the factory calibration, were the same to the byte as before V1.16. Stock had changed 6 bytes on the flash memory, in its own settings. V1.16 itself was sent the way the tool now refuses, from the running firmware, and the radio was switched off and on right after; whether it transmitted before that wasn't measured.
+**Not tried:** sending V1.16 with PTT held (the bootloader takes every file the same way), and Radtel's own program.

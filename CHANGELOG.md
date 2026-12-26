@@ -1,5 +1,13 @@
 # Changelog
 
+## The installer, after v0.96 (2026-12-26)
+
+The firmware is the same: v0.96's file doesn't change.
+
+- **`tools/rt880_flash.py` sends another firmware (Radtel's, say) only to a radio switched on with PTT held** (`--recover --other`). From the running firmware, that one would have started as if PTT were held, and
+  might have transmitted until the radio was switched off. RT880 Console does the same from 0.4.2 on. More: [RECOVERY.md](docs/RECOVERY.md).
+- **Going back to Radtel's firmware was tried,** on one radio: V1.16 started, had its channels and received, and this firmware went back over it.
+
 ## v0.96 (public beta, 2026-12-26)
 
 v0.89 to v0.91 and v0.93 to v0.95 weren't published.

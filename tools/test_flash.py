@@ -13,12 +13,15 @@ import os
 import struct
 import sys
 import tempfile
+import types
 import unittest
+from unittest import mock
 import zlib
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import rt880_flash  # noqa: E402
 from rt880_flash import BLOCKS, DATA_READ, DATA_WRITE, Boot, Failed, fonts, pages, replace, rest  # noqa: E402
-from rt880_slot import BASE, MORE, PLACES, SLOT, TRAILER, V089, WANTS, check, framed, more_at, more_part, pages_of, split, trailer  # noqa: E402
+from rt880_slot import BASE, MORE, PLACES, SLOT, TRAILER, V089, WANTS, check, framed, frees_ptt, more_at, more_part, pages_of, split, trailer  # noqa: E402
 
 
 class FakeBoot:
@@ -292,6 +295,73 @@ class Install(unittest.TestCase):
                 except Failed:
                     continue
                 self.assertEqual(bytes(self.f.flash), self.img)
+
+
+class Others(unittest.TestCase):
+    """An image that isn't this firmware: a REBOOT leaves PTT reading pressed, and only this firmware puts that right."""
+
+    def run_main(self, *args, img=None, port=None):
+        """main() with the radio's side faked: (what it exited with, what it said, whether it asked for a REBOOT)."""
+        said, rebooted = [], []
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "x.bin")
+            with open(path, "wb") as f:
+                f.write(img)
+            serial = types.SimpleNamespace(Serial=lambda *a, **k: port or self.fail("the port was opened"))
+            boot = (lambda s: Boot(s, s.now)) if port else None
+            with mock.patch.dict(sys.modules, serial=serial), mock.patch.object(sys, "argv", ["rt880_flash.py", "COMX", path, *args]), \
+                    mock.patch.object(rt880_flash, "reboot", lambda p: rebooted.append(p)), mock.patch.object(rt880_flash, "Boot", boot), \
+                    mock.patch("builtins.print", lambda *a, **k: said.append(" ".join(map(str, a)))):
+                try:
+                    rt880_flash.main()
+                    end = None
+                except SystemExit as e:
+                    end = str(e)
+        return end, "\n".join(said), bool(rebooted)
+
+    def other(self):
+        img = bytearray(b"\xff" * SLOT)
+        img[:8], img[0x200:0x202] = struct.pack("<II", 0x200099C8, BASE + 0x201), b"\x80\xb5"
+        self.assertEqual(check(bytes(img)), ([], ""))
+        return bytes(img)
+
+    def test_never_after_a_reboot(self):
+        end, _, rebooted = self.run_main("--other", img=self.other())
+        self.assertIn("add --recover", end)
+        self.assertIn("Nothing was changed", end)
+        self.assertFalse(rebooted)
+
+    def test_an_old_one_of_ours_neither(self):
+        img = bytearray(self.other())
+        img[100:117] = b"rt880-radio v0.45"
+        self.assertFalse(frees_ptt(img))
+        end, _, rebooted = self.run_main(img=bytes(img))
+        self.assertIn("add --recover", end)
+        self.assertFalse(rebooted)
+
+    def test_with_ptt_held(self):
+        class Later(FakeBoot):
+            """A bootloader a REBOOT left waiting; switched off after 5 s, on with PTT held 5 s later."""
+            def byte(self, x):
+                if self.t > 5 and not hasattr(self, "off"):
+                    self.off = True
+                    self.power_cycle()
+                if not 5 < self.t < 10:
+                    super().byte(x)
+        img, p = self.other(), Later()
+        p.close = lambda: None
+        end, said, rebooted = self.run_main("--other", "--recover", img=img, port=p)
+        self.assertEqual((end, rebooted, p.started), (None, False, True))
+        self.assertTrue(p.off, "not before it was switched off")
+        self.assertEqual(bytes(p.flash), img)
+        self.assertLess(said.index("Switch it off first"), said.index("Let go of PTT"))
+
+    def test_still_on(self):
+        p = FakeBoot()
+        p.close = lambda: None
+        end, _, _ = self.run_main("--other", "--recover", img=self.other(), port=p)
+        self.assertIn("still on", end)
+        self.assertEqual(bytes(p.flash), b"\xa5" * SLOT, "nothing erased")
 
 
 class Fonts(unittest.TestCase):

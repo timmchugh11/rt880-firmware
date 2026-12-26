@@ -14,8 +14,8 @@ doesn't support it: please don't take its faults to them. What is known of the R
   take this file on the wrong radio, and that may damage it. See [the radios](docs/HARDWARE.md#which-radios).
 - **It has run on one radio.** It is a beta by a hobbyist: expect faults, and don't rely on it for anything that matters.
 - **Transmitting is switched off in this release.** Not because it doesn't work: see [below](#why-it-doesnt-transmit).
-- **Your factory calibration and the stock bootloader are never written.** So going back to Radtel's firmware should work, with
-  Radtel's own updater, but it hasn't been tried yet ([RECOVERY.md](docs/RECOVERY.md)). Your stock channels stay in the radio but aren't read: this firmware keeps its own.
+- **Your factory calibration and the stock bootloader are never written.** So you can go back to Radtel's firmware: V1.16 was put back on
+  one radio and works, and this firmware went on again after it. Do it the way [RECOVERY.md](docs/RECOVERY.md) says, with PTT held at switch-on. Your stock channels stay in the radio but aren't read: this firmware keeps its own.
 - No warranty of any kind. It's free, for noncommercial use ([LICENSE.md](LICENSE.md)).
 
 ## What it does

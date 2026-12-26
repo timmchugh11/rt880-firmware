@@ -3,8 +3,11 @@
 
   python tools/rt880_flash.py PORT IMAGE-slot.bin              # this firmware running: REBOOT, no PTT
   python tools/rt880_flash.py PORT IMAGE-slot.bin --recover    # any state: switch off, hold PTT, switch on
-  ... --other                                                  # an image that isn't this firmware (Radtel's own, say)
+  ... --recover --other                                        # an image that isn't this firmware (Radtel's own, say)
   python tools/rt880_flash.py PORT IMAGE-slot.bin --fonts      # its fonts and pages alone, the firmware left as it is
+
+An image that isn't this firmware goes in with PTT held at power-on, never after a REBOOT: that leaves PTT reading pressed until the
+radio is switched off, and this firmware alone puts that right when it starts. Another would start as if PTT were held, and may transmit.
 
 Where the fonts and the pages go there may already be some data. Then it says so and asks: with "yes" it saves a copy on this PC and
 replaces it, with anything else it stays, and what belongs there is missing.
@@ -33,7 +36,7 @@ import time
 import zlib
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from rt880_slot import BASE, MORE, PART_HEAD, PLAIN, SLOT, V089, check, more_at, pages_of, split, wants  # noqa: E402
+from rt880_slot import BASE, MORE, PART_HEAD, PLAIN, SLOT, V089, check, frees_ptt, more_at, pages_of, split, wants  # noqa: E402
 
 BLOCK = 1024
 BLOCKS = SLOT // BLOCK
@@ -78,6 +81,19 @@ class Boot:
             if b:
                 got, end = got + b, self.now() + quiet
         return got
+
+    def quiet(self, timeout=120):
+        """Waits until nothing answers as a bootloader, three times in a row: the radio is off, or runs its firmware. One that a REBOOT
+        left waiting still has PTT locked as pressed; only switched off does it let go."""
+        end, n, told = self.now() + timeout, 0, False
+        while n < 3:
+            if self.now() > end:
+                raise Failed("the radio is still on. Nothing was changed. " + POWER)
+            self.p.write(bytes(BLOCK + 8))  # more than a block: one it had begun is filled, then it refuses each byte
+            n = 0 if self.drain(0.4) else n + 1
+            if not n and not told:
+                print("The radio is waiting in its bootloader. Switch it off first.")
+                told = True
 
     def connect(self, timeout):
         acks, end = 0, self.now() + timeout
@@ -420,7 +436,8 @@ def main():
     if len(args) != 2 or set(a for a in sys.argv[1:] if a.startswith("--")) - {"--recover", "--other", "--fonts"}:
         sys.exit(__doc__)
     port, path = args
-    data = open(path, "rb").read()
+    with open(path, "rb") as f:
+        data = f.read()
     bad, kind = check(data)
     if bad:
         sys.exit(f"{path}: " + "; ".join(bad) + ". Nothing was changed.")
@@ -432,7 +449,10 @@ def main():
             sys.exit(f"NOT WRITTEN: {e}")
     if not kind and "--other" not in sys.argv:
         sys.exit("It replaces this firmware: add --other if that is what you want. Nothing was changed.")
-    recover = "--recover" in sys.argv
+    recover, lets_go = "--recover" in sys.argv, frees_ptt(data)
+    if not recover and not lets_go:
+        sys.exit("This image has to go in with PTT held at power-on: add --recover. Without that the radio would start it as if PTT were "
+                 "held, and may transmit, until it is switched off. Nothing was changed.")
     if recover:
         # with PTT held any radio with this bootloader takes any image: nothing but this question stands in the way
         if kind and input("Is this a Radtel RT-880 WITHOUT GPS (not an RT-880G, nor another model)? Type yes: ").strip().lower() != "yes":
@@ -443,6 +463,9 @@ def main():
     s = serial.Serial(port, 115200, timeout=0.02)
     boot = Boot(s)
     try:
+        if not lets_go:
+            boot.quiet()
+            print("Let go of PTT as soon as it says erasing: this image starts by itself, and transmits if PTT is still held.")
         boot.connect(600 if recover else 10)
         print("erasing")
         boot.erase()

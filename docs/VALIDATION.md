@@ -88,11 +88,11 @@ A test signal from an SDR beside the radio, 0.005 mW or less. On 433.525 MHz the
 | Hours of random keys, calls and cable traffic; the clock's wrap at 49.7 days | Pass | Tests |
 | Power lost at every step of a write: at most the change being made is lost | Pass | Tests |
 | Install over the cable, read back; channels, settings and calibration the same before and after | Pass | v0.80 to v0.82, byte for byte |
-| Install with PTT held at switch-on, the way a first install goes | Pass | v0.82: this release's file with this installer, read back the same; channels and calibration unchanged. The radio had this firmware before, not Radtel's. RT880 Console's Windows program did the same with v0.81 |
+| Install with PTT held at switch-on, the way a first install goes | Pass | v0.82: this release's file with this installer, read back the same; channels and calibration unchanged. The radio had this firmware before, not Radtel's. RT880 Console's Windows program did the same with v0.81. Over Radtel's V1.16: a build after v0.96, read back the same; its channels, settings, fonts and screens and the calibration as before V1.16, byte for byte |
 | The installer writing the fonts onto a radio that has none | Tests | Its look at the area first, and the order it erases in, are new and were tried against a model of the radio only |
 | A crash restarts the radio | Pass | v0.81: about 3 s after a fault, 30 s after the program stops. With PTT held: untested |
 | A whole day without a restart | Not done yet | |
-| Back to Radtel's firmware | Untested | |
+| Back to Radtel's firmware | Pass | V1.16, once, with `rt880_flash.py`: it started, had its channels and received. Sent from the running firmware, which the tool now refuses ([RECOVERY.md](RECOVERY.md)). With PTT held at switch-on, and with Radtel's own program: untested |
 
 ## Transmitting (only in the `--transmit` build, not released)
 

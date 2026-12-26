@@ -324,7 +324,8 @@ At start-up, before anything else: the transmit gates (PC15, PB11) low, the rela
   - A bootloader left by an update that stopped **must be switched off and on**: it answers a fresh connect frame, but
     its count of blocks is only cleared by a start or the 246th block, so a second try goes to the wrong place.
   - It starts the new image with a jump, not a reset, so the lock on PB6 (below) is still there and PTT reads pressed.
-    Found at start, the firmware resets once (v0.46).
+    Found at start, the firmware resets once (v0.46). No other firmware does, so another one would start as if PTT were
+    held: the installers send it only to a radio switched on with PTT held.
 - **Getting into it from the application** without PTT (fagci's method, re-written; proven here):
   1. PB6 an output at 0, its configuration locked with the AT32 write-protect sequence so the bootloader can't make
      it an input again.

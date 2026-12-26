@@ -168,6 +168,12 @@ def check(data):
     return bad, kind
 
 
+def frees_ptt(data):
+    """This firmware from v0.46 on (it has the trailer): started by the bootloader after a REBOOT, it finds PTT locked as pressed
+    and restarts once, which frees it. No other image does."""
+    return data[SLOT - TRAILER:SLOT - TRAILER + len(MAGIC)] == MAGIC
+
+
 def check_slot(img):
     if len(img) < 8:
         return [f"only {len(img)} bytes"], ""
