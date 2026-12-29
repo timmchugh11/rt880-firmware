@@ -1,6 +1,7 @@
 # rt880-ui
 
-**Experimental, unofficial firmware for the Radtel RT-880 without GPS.** It puts Ferrite's screens, menus and Console link on that radio.
+**Experimental, unofficial firmware for the Radtel RT-880.** It puts Ferrite's screens, menus and Console link on that radio. So far it has only run on the standard model, without GPS.
+Support for the RT-880G's GPS is built in, but no RT-880G has run it yet.
 
 Built from [Ferrite](https://ferritefw.dev) by Alex Harvey, on Ferrite's own libraries. It isn't a Ferrite release, and the Ferrite project
 doesn't support it: please don't take its faults to them. What is known of the RT-880's hardware comes largely from
@@ -10,7 +11,8 @@ doesn't support it: please don't take its faults to them. What is known of the R
 
 ## Before you install it
 
-- **One radio only: the Radtel RT-880 without GPS.** Not the RT-880G, the RT-950 Pro or anything else. The radio's bootloader checks nothing: it would
+- **For now, install it only on the standard RT-880, without GPS.** The RT-880G's board may differ in ways nobody here knows. If you have one and would take the risk, open an issue first: [GPS.md](docs/GPS.md).
+- **Not for the RT-950 Pro or anything else.** The radio's bootloader checks nothing: it would
   take this file on the wrong radio, and that may damage it. See [the radios](docs/HARDWARE.md#which-radios).
 - **It has run on one radio.** It is a beta by a hobbyist: expect faults, and don't rely on it for anything that matters.
 - **Transmitting is switched off in this release.** Not because it doesn't work: see [below](#why-it-doesnt-transmit).
@@ -30,6 +32,7 @@ doesn't support it: please don't take its faults to them. What is known of the R
 | [ACARS](docs/DECODERS.md) | Built; not tried on the radio |
 | [Range scans, the Local zone, HF mode, fox hunt, bands and recent channels as lists](docs/RECEIVE.md) | Automatic tests; screens opened on the radio |
 | [Satellites](docs/SAT.md): passes, Doppler, pointing. Receiving only | Automatic tests; no pass followed yet |
+| [GPS on the RT-880G](docs/GPS.md): position, satellites, waypoints, go to, the clock | Automatic tests and an emulator; never run on an RT-880G |
 | [Sounds, LEDs, Low Power Mode, auto power off, PIN](docs/SYSTEM.md) | Automatic tests; hardly used on the radio |
 | Watch on Zones (every channel of the slots' zones; not while APRS mode is on), the channel editor on the radio | Used on the radio |
 | The zone editor, key lock modes, DTMF memories, home layouts | Automatic tests; little or no use on the radio |
@@ -43,7 +46,7 @@ doesn't support it: please don't take its faults to them. What is known of the R
 Only in a build that transmits: APRS acknowledgements, messages, beacons, a digipeater, KISS to the PC's programs both ways. Built and switched off in every build: the
 [crossband repeater](docs/CROSSBAND.md) and the satellites' uplinks.
 
-Not there: SSTV, other digital modes, Bluetooth, VOX, transmitting on HF or 800 MHz. GPS is for the RT-880G, which [nobody has tried this on](docs/GPS.md).
+Not there: SSTV, other digital modes, Bluetooth, VOX, transmitting on HF or 800 MHz.
 
 ## Why it doesn't transmit
 
