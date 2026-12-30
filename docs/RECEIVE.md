@@ -10,8 +10,8 @@ opened, and little more: the list at the end says what waits.
 | Range presets, 16 | MENU 0 1 4 | MENU opens one, SIDE2 scans it, # makes one, \* deletes it (it asks) |
 | One preset | | UP and DOWN move; SIDE2 + UP or DOWN changes a value; MENU types the name or an edge |
 | Skip list | MENU 0 1 5 | The hits this scan leaves out (8): MENU takes one off, # all of them |
-| Pause time, direction, scan inputs, return to | MENU 0 1 6 | |
-| A running scan | SIDE2 | UP and DOWN the direction; \* skips the hit for this scan, # for good (the channel's Skip, or the preset's own list); digits add a zone; MENU the hits; held MENU holds it; SIDE2 stops it |
+| Pause time, direction, scan inputs, return to | MENU 0 1 7 | |
+| A running scan | SIDE2 | UP and DOWN the direction; \* skips the hit for this scan, # for good (the channel's Skip, or the preset's own list); digits add a zone; MENU the hits; held MENU holds it; SIDE2 stops it. With everything skipped it ends where it began. A VFO's goes by the range's steps, from the range's start |
 | The Local zone | MENU 0 2 5 | The channels with a position within 10 to 80 km, the nearest 48; a zone in the list, and on home UP and DOWN step through it |
 | Views of the channels | Hold EXIT, past the zones | Local, All, 2 m, 70 cm, Air, Marine, Broadcast, Recent |
 | Hidden channels | In a list of channels | 0 hides one from the lists, or shows it again; held 0 shows the hidden ones |
@@ -21,6 +21,10 @@ opened, and little more: the list at the end says what waits.
 
 Home: a card that receives says RX, in a frame on the active card, and the other cards' frames turn green while they receive; the
 meter is grey while the squelch is shut.
+
+**A scan and Watch on Zones are much faster since v0.109.** An empty channel is left after 20 to 30 ms, not 70 to 80: its noise is read twice, and both times it has to be well over the squelch's limit. On any doubt, on AM and at squelch 0 a channel gets its
+whole time as before. Timed on the radio: Watch on Zones 52 channels a second, 14 before; a scan of two channels 44. In an emulator, with the noise as measured on that radio, all 96 calls made up for it were found.
+No real call has been tried yet.
 
 ## HF mode
 

@@ -1,18 +1,41 @@
 # What was checked
 
-One radio, a Radtel RT-880 without GPS, 2026-12-21 to 2026-12-26. **Measured:** with an instrument (an uncalibrated SDR) or read back from the radio. **By ear:** used and
+One radio, a Radtel RT-880 without GPS, 2026-12-21 to 2026-12-30. **Measured:** with an instrument (an uncalibrated SDR) or read back from the radio. **By ear:** used and
 heard. **Tests:** automatic, on a PC. This is a hobby project's record, not a certificate: nothing here says the radio meets a standard.
 
 v0.82's receive-only build went on the radio on 2026-12-23, v0.84's and v0.87's on 2026-12-24. v0.88's never was: what is said of v0.88 here is the private v0.88's. v0.92's on 2026-12-25, v0.95's (never published: it lost most pages, see below) and v0.96's on 2026-12-26. v0.96's is v0.95's with one line more: on the radio it was installed and its pages tried; the rest of what is said of v0.95 wasn't tried again with it. What is said of the private v0.91 is about the same start of the radio chips. Some of v0.87's results are the private v0.87's, the same code but for the transmit rules ([what differs](PRIVATE-AND-PUBLIC.md)). The other results are v0.78's to v0.81's, which it is made from. What it changes is in the [changelog](../CHANGELOG.md), checked by tests.
+
+**v0.109's receive-only build, this exact file, was on the radio for a quarter of an hour on 2026-12-30:** installed over the private v0.108, looked at over the cable, PTT pressed by hand; then the private v0.109 went on. What is said of a private version below was done with that one: the same code but for the transmit rules and the test commands. **Of the fixes made after a review only one was looked at on the radio** (below), and none in daily use.
+
+## New in v0.109
+
+| What | State | How |
+|---|---|---|
+| The screens and fonts in one place, over the original firmware's voice prompts | Pass | The private v0.107 over v0.104, then v0.108: the firmware, the fonts and 80 parts read back right, 19 menu pages opened, the channels, settings and the calibration as before but for 12 bytes of the settings' own. The writing stopped once after 3 minutes, home flickering, and was finished with the menu open. v0.108 has the cure, tried in an emulator (4 passes a second before, 205 after) |
+| **From v0.96 to v0.109 and back,** cut in the middle and done again; from the original firmware's flash memory | Emulator | Both public files, the bootloader's own code, this version's tools and a dump of a real radio's flash memory. Compared before and after the update, every 4 KB of it: only the block 0x343000-0x3AAFFF changed. PTT on home and eleven screens then: never keyed |
+| **The voice prompts saved and put back** | Tests, emulator | All 556 KB the same to the byte, by the installer's own copy and by a full backup made under v0.96 (`dump-spi`: all 4 MB right, 7 minutes); cut at many places and done again. **Not done on a radio, and nobody has heard the original firmware without them or after** |
+| Older tools refuse the file before anything is changed | Tests | v0.96's `rt880_flash.py` and its check |
+| Watch on Zones and scans: speed | Pass | The private v0.104, v0.107, v0.108 and v0.109: 51 to 52 channels a second on 18 frequencies, 14 with v0.103 measured the same way just before; a two-channel scan 44 steps a second. In the receive-only file a scan started, went round 16 frequencies and stopped; its speed can't be measured there |
+| The same: calls found | Emulator | With the noise as measured on the radio: 80 of 80 on Zones, 16 of 16 in a scan. **No real call yet** |
+| The boot picture sent and stored | Pass | The private v0.107 and v0.108: by the tool, and by the private RT880 Console; read back, all 76,800 pixels right |
+| The boot picture shown | Emulator | Pixel for pixel, 1.6 s after switching on; a key, PTT or a call ends it; a damaged one gives the logo |
+| Menus redraw only what changed | Pass | The private v0.98 and v0.99: a row in 44 ms, 143 before; 166 menu screens read over the cable, the same as before |
+| The fixes after a review, listed in the [changelog](../CHANGELOG.md): Watch on Zones, scans, renumbered channels, channel-only mode, settings that change at MENU, satellites, Console's lists, GPS in Low Power Mode | Tests, emulator | For each a test that failed before the fix and passes with it (`linktest/tests`: watchscan, renumber, chanonly, previews, sats, lists, gps), then all the other tests. The private v0.109 with them passed the usual checks in an emulator but for one, a known false alarm; v0.108 to v0.109 and back is among them. They don't try each fix by itself. On the radio, with the private v0.109: looking through APRS mode and leaving with EXIT changed nothing, on the screen or in the flash memory. **The others weren't tried on a radio** |
+| One DTMF digit reported twice counts once; DTMF decode on and off | Pass | The private v0.97 and v0.100, digits from an SDR on 446.09375 MHz: about 200 heard, one doubled by the chip and left out. A digit can still be missed or made up on a weak signal |
+| 10 and 50 kHz steps | Pass | The private v0.102: tuned up and down; the scope opened at both |
+| ACARS on weak signals; the battery's new curve | Tests | No ACARS message heard; the battery was charging |
+| A whole day without a restart | Pass | The private v0.100, 25 hours and 48 minutes; v0.101, 19 and a half |
+| A second receiver, to scan with both | It can't | The transmit-only chip works as a receiver but hears nothing of the antenna: at least 48 dB deafer ([HARDWARE.md](HARDWARE.md)) |
 
 ## The receive-only build
 
 | What | State | How |
 |---|---|---|
-| No way to transmit | Pass | No key-up function in the image (its symbols read); every value of the four transmit registers tried against the rule as it is compiled; PTT in every region and band, and 200,000 random keys: no transmit command. On the radio, PTT says "Receive only" and another radio on the frequency hears nothing |
+| No way to transmit | Pass | No key-up function in the image (its symbols read); every value of the four transmit registers tried against the rule as it is compiled; PTT in every region and band, and 200,000 random keys: no transmit command. On the radio, PTT says "Receive only" and another radio on the frequency hears nothing (v0.109: it says so, and the radio's own state never said it transmits; no other radio listened) |
 | Every other way to send: messages, beacons, Console's beacon, acknowledgements, answers, the digipeater, KISS, the repeater | Pass | Tests (`linktest/tests/sends.rs`, v0.96): each tried in both builds with everything set for it. The build that transmits sends each; this one none |
+| All the automatic tests of v0.109 | Pass | 620 of the build that transmits, against Console's and Ferrite's code; the 4 of long random use again, ten times as long; 7 of the receive-only build |
 | The same source, the same file | Pass | Built in several folders on one PC: identical. On another PC or system: untested |
-| Installed on the radio over the cable, starts, read back the same; channels and settings unchanged | Pass | v0.82, v0.84, v0.87, v0.92, v0.95, v0.96 (the last two with RT880 Console 0.4.0) |
+| Installed on the radio over the cable, starts, read back the same; channels and settings unchanged | Pass | v0.82, v0.84, v0.87, v0.92, v0.95, v0.96 (the last two with RT880 Console 0.4.0), v0.109 (over the private v0.108, with the private version of these tools; the calibration, the channels, the settings and the boot picture the same to the byte, 19 menu pages opened) |
 | The calibration unchanged; the bootloader recognised; register writes over the cable refused | Pass | v0.82 |
 | Receives calls as before; About says RX only and that the bootloader is known; a channel renamed on the radio is still there after switching off | Pass | v0.82, by hand |
 
@@ -39,7 +62,7 @@ v0.82's receive-only build went on the radio on 2026-12-23, v0.84's and v0.87's 
 | ACARS; other radios' pages and IDs; weak ones | Untested | |
 | Range scans, the Local zone, HF mode, fox hunt, satellites, sounds, the red LED, the key light, Low Power Mode, auto power off, the PIN, KISS with a PC's program | Tests | Opened on the radio, not used in earnest |
 | An RT-880G's GPS receiver | Untested | No RT-880G here |
-| Restarts, faults | None seen | A few hours of tests. A whole day: not done yet |
+| Restarts, faults | None seen | A few hours of tests with v0.96; later versions ran for a day (above) |
 
 ## Receiving
 
@@ -91,7 +114,6 @@ A test signal from an SDR beside the radio, 0.005 mW or less. On 433.525 MHz the
 | Install with PTT held at switch-on, the way a first install goes | Pass | v0.82: this release's file with this installer, read back the same; channels and calibration unchanged. The radio had this firmware before, not Radtel's. RT880 Console's Windows program did the same with v0.81. Over Radtel's V1.16: a build after v0.96, read back the same; its channels, settings, fonts and screens and the calibration as before V1.16, byte for byte |
 | The installer writing the fonts onto a radio that has none | Tests | Its look at the area first, and the order it erases in, are new and were tried against a model of the radio only |
 | A crash restarts the radio | Pass | v0.81: about 3 s after a fault, 30 s after the program stops. With PTT held: untested |
-| A whole day without a restart | Not done yet | |
 | Back to Radtel's firmware | Pass | V1.16, twice, with `rt880_flash.py`: it started, had its channels and received. The second time with PTT held at switch-on, the only way the tool sends it now ([RECOVERY.md](RECOVERY.md)): it started by itself, not transmitting. From RT880 Console, and with Radtel's own program: untested |
 
 ## Transmitting (only in the `--transmit` build, not released)

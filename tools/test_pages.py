@@ -189,8 +189,8 @@ class Rules(unittest.TestCase):
     def test_too_long(self):
         long = max(len(p) for p in self.code.values())
         t = P.units()
-        small = [(t[3][0][0], 40000), (t[3][1][0], 20000)]
-        broken = (((t[0], t[1], long - 1, *t[3:]), "more than the window's"), ((*t[:3], small, t[4]), "more than their places take (40000 and 20000)"), ((*t[:4], t[4] + 1), "text fonts"))
+        small = (t[3][0], 40000)
+        broken = (((t[0], t[1], long - 1, *t[3:]), "more than the window's"), ((*t[:3], small, t[4]), "more than their place takes (40000)"), ((*t[:4], t[4] + 1), "text fonts"))
         for k, (changed, says) in enumerate(broken):
             tmp = P.ROOT / f"target/radio/broken/{k}"
             out = tmp / "pages.bin"
@@ -202,44 +202,23 @@ class Rules(unittest.TestCase):
             self.assertFalse(out.exists(), "nothing is written")
 
     # ---- where they go on the SPI flash ----
-    def test_the_third_place_is_filled_last(self):
+    def test_all_in_the_one_place(self):
         items = [bytes((k * 7 ^ n) & 0xFF for k in range(n)) for n in (4096, 3999, 4090, 1000, 3000, 2001)]
-        order = [4, 5, 0, 1, 2, 3]
-        lay = lambda *rooms: P.lay(0x1234, [(at, room) for (at, _), room in zip(slot.PLACES, rooms)], items, order)  # noqa: E731
-        # what needs two is what it was when there were two
-        self.assertEqual(lay(0x3000, 0xF000, 0xC000), lay(0x3000, 0xF000))
-        parts = lay(0x3000, 0x1100, 0xC000)
-        self.assertEqual([slot.more_at(p) for p in parts[1:]], [0x343000, 0x0C6000])
-        where = [next(i for i, (at, room) in enumerate(slot.PLACES) if at <= struct.unpack_from("<I", parts[0], 16 * k + 8)[0] < at + room) for k in range(6)]
-        self.assertEqual(where, [0, 1, 2, 0, 0, 0])
-        f = bytes(slot.SLOT - 16) + struct.pack("<I", 0x1234) + bytes(12) + slot.framed(parts)
-        self.assertEqual((slot.pages_of(f), slot.pages_problem(f)), (parts, None))
-        self.assertIsNone(lay(0x3000, 0x1100, 0x1000))
-
-    def test_a_second_place_for_what_the_first_has_no_room_for(self):
-        items = [bytes((k * 7 ^ n) & 0xFF for k in range(n)) for n in (4096, 3999, 4090, 1000, 3000, 2001)]
-        order = [4, 5, 0, 1, 2, 3]
-        for rooms, second in (((0x22000, 0xF000), []), ((0x4000, 0xF000), [2]), ((0x3000, 0xF000), [1, 2]), ((0x1000, 0xF000), [5, 0, 1, 2]), ((0x4000, 4000), None)):
-            with self.subTest(rooms):
-                places = [(at, room) for (at, _), room in zip(slot.PLACES, rooms)]
-                parts = P.lay(0x1234, places, items, order)
-                if second is None:
-                    self.assertIsNone(parts)
-                    continue
-                self.assertEqual(len(parts), 2 if second else 1)
-                self.assertTrue(all(len(p) <= room for p, room in zip(parts, rooms)))
-                for k, p in enumerate(items):
-                    st, crc, a, n = struct.unpack_from("<4I", parts[0], 16 * k)
-                    at, part = (places[1][0], parts[1]) if k in second else (places[0][0], parts[0])
-                    self.assertEqual((st, a % 4, n, part[a - at :][: len(p)]), (0x1234, 0, len(p) + -len(p) % 4, p))
-                    self.assertEqual(crc, zlib.crc32(part[a - at :][:n]))
-                # as a file has them
-                f = bytes(slot.SLOT - 16) + struct.pack("<I", 0x1234) + bytes(12) + slot.framed(parts)
-                self.assertEqual((slot.pages_of(f), slot.pages_problem(f)), (parts, None))
+        room = 6 * 16 + sum(n + -n % 4 for n in map(len, items))
+        self.assertIsNone(P.lay(0x1234, (slot.V106[0], room - 1), items))
+        part = P.lay(0x1234, (slot.V106[0], room), items)
+        self.assertEqual(len(part), room)
+        for k, p in enumerate(items):
+            st, crc, a, n = struct.unpack_from("<4I", part, 16 * k)
+            there = part[a - slot.V106[0] :][:n]
+            self.assertEqual((st, a % 4, n, there[: len(p)], crc), (0x1234, 0, len(p) + -len(p) % 4, p, zlib.crc32(there)))
+        # as a file has it
+        f = bytes(slot.SLOT - 16) + struct.pack("<I", 0x1234) + bytes(12) + slot.framed([part])
+        self.assertEqual((slot.pages_of(f), slot.pages_problem(f)), ([part], None))
 
     # ---- the source's table ----
     def table_with(self, changes):
-        files = {f: (P.ROOT / "app/src" / f).read_text(encoding="utf-8") for f in ("overlay.rs", "lib.rs")}
+        files = {f: (P.ROOT / "app/src" / f).read_text(encoding="utf-8") for f in ("overlay.rs", "lib.rs", "flashmap.rs")}
         for f, old, new in changes:
             self.assertEqual(files[f].count(old), 1, old)
             files[f] = files[f].replace(old, new)
@@ -295,7 +274,8 @@ class Rules(unittest.TestCase):
             "PAGES not the count": [("overlay.rs", f"pub const PAGES: u8 = {n};", f"pub const PAGES: u8 = {n + 1};")],
             "a screen that shares its code left in the image": [("overlay.rs", "Screen::Events | Screen::Event =>", "Screen::Events =>")],
             "one function in two pages": [("overlay.rs", "Screen::Events | Screen::Event => Some(15),", "Screen::Events => Some(15),"), ("overlay.rs", "Screen::Dtmf | Screen::DtmfMems => Some(11),", "Screen::Dtmf | Screen::DtmfMems | Screen::Event => Some(11),")],
-            "a place the installers don't know": [("overlay.rs", "(0x34_3000, 0xF000)", "(0x34_4000, 0xE000)")],
+            "a place the installers don't know": [("flashmap.rs", "0x34_3000, 0x60", "0x34_3000, 0x5F")],
+            "the fonts' neither": [("flashmap.rs", "0x3A_3000, 8", "0x3A_4000, 8")],
             "a screen no dispatcher knows": [("overlay.rs", "Screen::Save => Some(9),", "Screen::Nothing => Some(9),")],
             "an arm this can't read": [("overlay.rs", "Screen::Save => Some(9),", "Screen::Save if s.x() => Some(9),")],
         }

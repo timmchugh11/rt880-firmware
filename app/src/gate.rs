@@ -15,6 +15,14 @@ const GOOD: u8 = 3;
 const APART_MS: u32 = 4;
 const LOST_MS: u32 = 80;
 
+/// v0.104, an empty channel known before the squelch has had its time (a scan's step, a look of the zone watch): the noise read
+/// this long after the retune and once more at least this far on, both times this much over the level's limit. REG_65 starts at
+/// 114 at every retune and falls to the channel's own with a time constant of 4.8 ms, so any sooner a call reads as noise too.
+/// Measured 2026-12-29 (docs/HARDWARE.md, linktest/tests/data/noise-settle.csv).
+const EMPTY_FROM_MS: u32 = 10;
+const EMPTY_APART_MS: u32 = 8;
+const EMPTY_OVER: u8 = 6;
+
 /// REG_4E's upper byte, the squelch's delays, in a scan and in a look at another slot: open at once.
 pub const SCAN_OPEN_DELAY: u16 = 0x4200;
 
@@ -33,10 +41,13 @@ pub struct Gate {
     /// The last reading that counted, and the last good one.
     at: u32,
     good_at: u32,
+    /// The first reading that said empty; and one that didn't: the squelch decides, in its own time.
+    empty_at: Option<u32>,
+    maybe: bool,
 }
 
 impl Gate {
-    pub const NEW: Gate = Gate { near: false, open: false, good: 0, at: 0, good_at: 0 };
+    pub const NEW: Gate = Gate { near: false, open: false, good: 0, at: 0, good_at: 0, empty_at: None, maybe: false };
 
     /// Another frequency: from the start.
     pub fn retuned(&mut self) {
@@ -80,5 +91,17 @@ impl Gate {
             self.good_at = now;
         }
         if self.open { st } else { st & !OPEN }
+    }
+
+    /// Nothing on this channel, `since` ms after its retune: known by its noise alone, sooner than the squelch would open.
+    /// Any doubt (one reading lower, the chip's squelch open in `st`, its own reading of REG_0C, AM, an open squelch) and it
+    /// never says so: the squelch then has its whole time. `limit` and `noise` as for [`Gate::step`].
+    pub fn empty(&mut self, now: u32, since: u32, st: u16, limit: Option<u8>, noise: impl FnOnce() -> u8) -> bool {
+        let Some(limit) = limit.filter(|_| !self.maybe && since >= EMPTY_FROM_MS) else { return false };
+        if self.empty_at.is_some_and(|t| now.wrapping_sub(t) < EMPTY_APART_MS) {
+            return false;
+        }
+        self.maybe = st & OPEN != 0 || noise() < limit + EMPTY_OVER;
+        !self.maybe && self.empty_at.replace(now).is_some()
     }
 }

@@ -6,8 +6,8 @@ For rt880-ui. RT880 Console has its own. What is there and what the licences say
 
 | What | Where | Licence |
 |---|---|---|
-| Ferrite's crates at its commit 311d29e2 (main, 312 commits after v0.9.18), unchanged but for the next line | Fetched by Cargo from Ferrite's repository; in the image | PolyForm Noncommercial 1.0.0 |
-| ferrite-ui, with a few lines changed: three fonts' pixels read from the SPI flash | `ferrite-ui/`, made by `tools/ferrite_ui.py`; in the image | The same |
+| Ferrite's crates at its release v0.9.20 (commit a6859551), unchanged but for the next line | Fetched by Cargo from Ferrite's repository; in the image | PolyForm Noncommercial 1.0.0 |
+| ferrite-ui, changed: three fonts' pixels read from the SPI flash, and a smaller table of the letters | `ferrite-ui/`, made by `tools/ferrite_ui.py`; in the image | The same |
 | JetBrains Mono, Ferrite Mono Tight | In the image, through ferrite-ui | SIL OFL 1.1 |
 | cortex-m-rt, ufmt, ufmt-write, Rust's core | In the image | MIT (or Apache-2.0) |
 | sgp4, serde_json (tests); the simulator's crates | On the PC alone, fetched by Cargo | MIT, or MIT or Apache-2.0; the simulator's not gone through one by one |

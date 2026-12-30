@@ -11,7 +11,7 @@ use ferrite_core::sha256::Sha256;
 use ferrite_core::ssb;
 
 /// Where stock keeps it, and its length: 1,979 records of 8 bytes.
-pub const AT: u32 = 0x12_6000;
+pub const AT: u32 = crate::flashmap::SSB_PATCH.at;
 pub const LEN: usize = 15_832;
 /// What one pass reads and hashes.
 const PIECE: usize = 512;

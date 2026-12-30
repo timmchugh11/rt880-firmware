@@ -69,9 +69,10 @@ pub(crate) fn key(app: &mut App, ev: Ev) {
         // INBOX-10: Go
         Ev::Short(Key::Hash) => {
             if let Some(e) = at(app) {
-                crate::chans::to_vfo(app, app.active, e.freq);
-                app.home();
-                app.note_buf("Tuned", w::freq3(e.freq).as_bytes());
+                if crate::chans::to_vfo(app, app.active, e.freq) {
+                    app.home();
+                    app.note_buf("Tuned", w::freq3(e.freq).as_bytes());
+                }
             }
         }
         _ if app.cur().s == Screen::Event => {}

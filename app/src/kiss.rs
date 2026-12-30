@@ -6,7 +6,7 @@
 //! Console and for an install. (Ferrite's KISS keeps the cable until 0 5 3 is changed on the radio: it has Bluetooth besides.)
 //!
 //! A frame waits in the link's room for a record; the next ones wait in the cable's ring until it has gone.
-use crate::{msgs, App, Item, Screen};
+use crate::{msgs, App};
 use ferrite_app::aprs_live::uaprs::kiss::{encode, FEND, FESC, TFEND, TFESC};
 use ferrite_app::aprs_live::{CLEAR_WAIT_MS, FRAME_MAX, FRAME_MIN, KISS_TXDELAY_MIN};
 
@@ -81,7 +81,7 @@ impl Kiss {
     /// KISS on or off since the last pass (true: the cable starts afresh), and the frame that waits: 5 s for a clear channel, as
     /// Ferrite's (KISS-13).
     pub fn turn(&mut self, app: &mut App) -> bool {
-        let on = app.kiss();
+        let on = app.kiss_set();
         if on != self.on {
             *self = Kiss { on, lost: self.lost, ..Kiss::new() };
             if on {
@@ -164,13 +164,8 @@ pub(crate) fn heard(app: &mut App, f: &[u8], port: &mut dyn crate::link::Port) {
 }
 
 impl App {
-    /// 0 5 3 is at KISS.
+    /// 0 5 3 is at KISS: it has the cable.
     pub(crate) fn kiss_set(&self) -> bool {
         self.set.kiss_port == 1
-    }
-
-    /// And has the cable: not while the setting is being turned past it.
-    pub(crate) fn kiss(&self) -> bool {
-        self.kiss_set() && self.cur().s != Screen::Edit(Item::AprsMode)
     }
 }

@@ -818,7 +818,9 @@ pub(crate) fn key(app: &mut App, ev: Ev) {
                 Exit => return app.back(),
                 _ => {}
             }
-            choose(app, &b, pr);
+            if rec {
+                choose(app, &b, pr);
+            }
         }
     }
 }

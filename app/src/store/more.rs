@@ -16,9 +16,10 @@ use super::*;
 use ferrite_app::data::{Pos, RangePreset};
 use ferrite_core::link::PRESET_SKIPS_MAX;
 
-pub const PLACES: u32 = 0x0D_2000;
-pub const RANGES: u32 = PLACES + 2 * SECTOR;
-pub const MORE_END: u32 = RANGES + SECTOR;
+pub const PLACES: u32 = flashmap::POSITIONS.at;
+pub const RANGES: u32 = flashmap::PRESETS.at;
+pub const MORE_END: u32 = flashmap::PRESETS.end();
+const _: () = assert!(RANGES == PLACES + 2 * SECTOR && MORE_END == RANGES + SECTOR); // ([HEADS]: a sector each)
 /// Ferrite's 16 range presets, and how long a record is.
 pub const PRESET_CAP: u8 = 16;
 const PRESET_LEN: usize = 24;
@@ -152,7 +153,9 @@ impl Store {
     }
 
     /// Sector `k` of these with its head: blank flash (or one whose head was cut short) gets it now.
-    fn begin(&mut self, k: usize) -> Done {
+    #[inline(never)]
+    fn begin<const P: u8>(&mut self, k: usize) -> Done {
+        core::hint::black_box(P);
         if self.more.ours & 1 << k != 0 {
             return Ok(());
         }
@@ -199,13 +202,20 @@ impl Store {
 
     /// Channel `num`'s position set, or taken away.
     pub fn put_position(&mut self, num: u16, p: Option<Pos>) -> Done {
+        self.set_position::<0>(num, p)
+    }
+
+    /// (A copy for each page that has it: Console's writes 0, the channel editor 1.)
+    #[inline(never)]
+    pub(crate) fn set_position<const P: u8>(&mut self, num: u16, p: Option<Pos>) -> Done {
+        core::hint::black_box(P);
         let Some(p) = p else { return self.forget_position(num) };
         let raw = self.pos_raw(num);
         if num >= CH_CAP || raw.and_then(|b| pos_in(&b)) == Some(p) {
             return Ok(());
         }
         let (a, k, want) = (pos_at(num), (num / PLACE_PER) as usize, pos_bytes(p));
-        self.begin(k)?;
+        self.begin::<P>(k)?;
         let mut g = self.open()?;
         if raw.is_none_or(|b| b == [0xFF; 8]) {
             add(&mut g, a, &want)?;
@@ -254,7 +264,7 @@ impl Store {
             return Err("full: 16 range presets");
         }
         let Some(want) = slot_of(&|s| preset_save(p, s)) else { return Err("record too long") };
-        self.begin(2)?;
+        self.begin::<0>(2)?;
         let a = preset_at(i);
         let mut g = self.open()?;
         let cur = sure(&*g.0, a)?;
@@ -378,7 +388,7 @@ impl Store {
         if other + n > SKIP_ROOM {
             return Err("no room");
         }
-        self.begin(2)?;
+        self.begin::<0>(2)?;
         let (mut j, mut last) = (0, 0);
         rewrite(&mut self.open()?, RANGES, &HEADS[2], &mut |k, b| {
             if k < R_SKIPS {
@@ -417,7 +427,7 @@ impl Store {
 
     /// And stored: nothing written when it is as it was.
     pub(crate) fn put_hf(&mut self, d: &[u8]) -> Done {
-        self.begin(2)?;
+        self.begin::<0>(2)?;
         let mut want = [0xFF; HF_SLOTS * SLOT];
         (want[0], want[1]) = (USED, d.len() as u8);
         want[2..2 + d.len()].copy_from_slice(d);

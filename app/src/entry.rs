@@ -256,9 +256,10 @@ fn go(app: &mut App) {
                 For::Scope => crate::scope::recentre(app, f),
                 For::Edge(..) => {}
                 For::Vfo | For::Number | For::Offset(_) | For::Split | For::Pager | For::Capcode => {
-                    crate::chans::to_vfo(app, a, f);
-                    let mode = app.slots[a as usize].mode;
-                    app.push(Cmd::Tune { slot: a, f, mode });
+                    if crate::chans::to_vfo(app, a, f) {
+                        let mode = app.slots[a as usize].mode;
+                        app.push(Cmd::Tune { slot: a, f, mode });
+                    }
                 }
             }
         }
@@ -330,7 +331,7 @@ pub(crate) fn draw(app: &App, lcd: &mut AnyPanel<'_>, d: Draw) {
         let now = sl.shift_text();
         let tx = f.filter(|f| OFFSETS.contains(f)).map(|f| w::freq3(if down { sl.f.saturating_sub(f) } else { sl.f + f }));
         let tx = tx.as_ref().map_or(b"-" as &[u8], |t| t.as_bytes());
-        for (y, k, v) in [(112, "Now", if now.is_empty() { b"Off" } else { now.as_bytes() }), (134, "Shift", if down { b"-" } else { b"+" }), (156, "TX", tx)] {
+        for (y, k, v) in [(112, "Now", if now.is_empty() { b"Simplex" } else { now.as_bytes() }), (134, "Shift", if down { b"-" } else { b"+" }), (156, "TX", tx)] {
             line(lcd, y, k.as_bytes(), v);
         }
         return;

@@ -241,9 +241,8 @@ pub(crate) fn recentre(app: &mut App, f: Freq10) {
 /// 1 and 3 (SCOPE-3): the next Bars or Step, a popup naming it.
 fn next_setting(app: &mut App, bars: bool) {
     let it = if bars { Item::ScopeBars } else { Item::ScopeStep };
-    let len = if bars { SCOPE_BAR_COUNTS.len() } else { SCOPE_STEPS.len() } as u8;
-    let v = (app.vals[it as usize] + 1) % len;
-    app.put(it, v);
+    let v = app.vals[it as usize];
+    app.put(it, if bars { (v + 1) % SCOPE_BAR_COUNTS.len() as u8 } else { crate::edit::next_of(&SCOPE_STEP_ORDER, v, 1) });
     let c = app.scope_centre;
     recentre(app, c);
     let mut b = Buf::<40>::new();
@@ -281,9 +280,10 @@ pub(crate) fn key(app: &mut App, ev: Ev) {
             if !in_range(app.active, f) {
                 return app.note("Out of range", range_text(app.active));
             }
-            crate::chans::to_vfo(app, app.active, f);
-            app.home();
-            app.note_buf("Tuned", w::freq3(f).as_bytes());
+            if crate::chans::to_vfo(app, app.active, f) {
+                app.home();
+                app.note_buf("Tuned", w::freq3(f).as_bytes());
+            }
         }
         Ev::Long(Key::Menu) => app.go(Screen::Group(31)),
         // the strongest to the centre
@@ -347,10 +347,12 @@ pub(crate) fn ptt(app: &mut App) -> bool {
         app.note("Out of range", range_text(app.active));
         return false;
     }
-    crate::chans::to_vfo(app, app.active, f);
-    app.slots[app.active as usize].mode = s.mode;
-    app.home();
-    true
+    let to = crate::chans::to_vfo(app, app.active, f);
+    if to {
+        app.slots[app.active as usize].mode = s.mode;
+        app.home();
+    }
+    to
 }
 
 /// The trigger (SCOPE-10): three sweeps in a row with the strongest over the line listen to it (until its

@@ -7,7 +7,7 @@ description = "The RT-880 link tested against Ferrite Console's own client code 
 
 # Its own workspace: Console's core builds against the Ferrite clone beside it (../ferrite), and ferrite-ui allows only
 # one copy in a build (`links`), so here the prototype's pinned git Ferrite is patched to that same clone. Its crates
-# must stay at the commit the prototype pins (311d29e2, v0.9.18 and 312 commits; the tests check the version).
+# must stay at the commit the prototype pins (v0.9.20; the tests check the version).
 [workspace]
 
 [patch."https://github.com/FerriteFW/ferrite"]

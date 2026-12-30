@@ -22,8 +22,7 @@ pyelftools and capstone (pip). What it does:
      one jump spoiled on purpose, which has to be found).
 4. Writes the raw image, and the pages' part: for each an entry of the image's CRC-32 (as in the slot's trailer), its own
    CRC-32, its address on the SPI flash and its length; then the pages. In the same way the text fonts' pixels that aren't in
-   the image (ferrite-ui/src/textpix.rs), out of the ELF. Each goes in the first of overlay.rs's places that has room for it,
-   the fonts before the pages; so there is something for a further place only once the first is full.
+   the image (ferrite-ui/src/textpix.rs), out of the ELF. All in the one place app/src/flashmap.rs has for them.
 
 target/radio/rt880-radio.elf is the image as it is installed: what size_report.py reads, and a disassembly. (cargo's own ELF still has
 the pages in the program.) stack_report.py reads REPRO.tar, where every page's functions have a place of their own.
@@ -145,10 +144,11 @@ def units():
             sys.exit(f"{'::'.join(f)} is in more than one page, or some of its screens are in none: {sorted(names)} {sorted(paged[f])}")
     if len(out) != number("PAGES", ov):
         sys.exit(f"overlay.rs: PAGES isn't {len(out)}")
-    places = [(int(a, 0), int(n, 0)) for a, n in re.findall(r"\((0x\w+), (0x\w+)\)", re.search(r"pub const PLACES: [^=]*= (.*);", ov)[1].replace("_", ""))]
-    if places != list(rt880_slot.PLACES):
-        sys.exit(f"overlay.rs's PLACES aren't tools/rt880_slot.py's: {places}")
-    return out, number("AREA", ov), number("SIZE", ov), places, number("FONTS", ov)
+    fm = (ROOT / "app/src/flashmap.rs").read_text(encoding="utf-8")
+    place = lambda name: (lambda m: (int(m[1].replace("_", ""), 0), int(m[2], 0) * 4096))(re.search(rf'pub const {name}: Area = area\("[^"]*", (0x\w+), (\w+), ', fm))  # noqa: E731
+    if (place("PAGES"), place("FONTS")) != (rt880_slot.V106, rt880_slot.V106_FONTS):
+        sys.exit(f"flashmap.rs's places for the pages and the fonts aren't tools/rt880_slot.py's: {place('PAGES')} {place('FONTS')}")
+    return out, number("AREA", ov), number("SIZE", ov), place("PAGES"), number("FONTS", ov)
 
 
 # ---- 2. what only a page reaches ----
@@ -563,28 +563,21 @@ def addresses(im, pages, area, size, entries):
     return bad
 
 
-def lay(stamp, places, items, order):
-    """`items` put into the places, in `order`, each in the first that has room for it: the parts as they go to the flash, the first
-    with an entry for each item. None: they don't fit."""
-    entries, bodies = [b""] * len(items), [bytearray(16 * len(items))] + [bytearray(rt880_slot.MORE_HEAD) for _ in places[1:]]
-    for k in order:
-        p = items[k] + bytes(-len(items[k]) % 4)
-        for (at, room), b in zip(places, bodies):
-            if len(b) + len(p) <= room:
-                entries[k] = struct.pack("<4I", stamp, zlib.crc32(p), at + len(b), len(p))
-                b += p
-                break
-        else:
-            return None
-    first = b"".join(entries) + bytes(bodies[0][16 * len(items) :])
-    return [first] + [rt880_slot.more_part(stamp, at, bytes(b[rt880_slot.MORE_HEAD :])) for (at, _), b in zip(places[1:], bodies[1:]) if len(b) > rt880_slot.MORE_HEAD]
+def lay(stamp, place, items):
+    """The part as it goes to the flash: an entry for each of `items`, then they. None: they don't fit."""
+    (at, room), entries, body = place, b"", b""
+    for p in items:
+        p += bytes(-len(p) % 4)
+        entries += struct.pack("<4I", stamp, zlib.crc32(p), at + 16 * len(items) + len(body), len(p))
+        body += p
+    return entries + body if len(entries + body) <= room else None
 
 
 def main():
     if len(sys.argv) != 4:
         sys.exit(__doc__)
     repro, raw, out = map(pathlib.Path, sys.argv[1:])
-    table, area, size, places, fonts = units()
+    table, area, size, place, fonts = units()
     d = raw.parent / "link"
     shutil.rmtree(d, ignore_errors=True)
     tarfile.open(repro).extractall(d, filter="data")
@@ -619,17 +612,14 @@ def main():
     pixels = [s.data() for s in im.secs if s.name.startswith(".text_font.")]
     if [s.name for s in im.secs if ".text_font" in s.name] != [f".text_font.{n}" for n in range(fonts)] or not all(pixels):
         bad.append(f"the text fonts' pixels aren't {fonts} sections in the ELF, in order (overlay.rs, radio/memory.x)")
-    # the parts: the first place's with the entries; the fonts there first, so that no text hangs on a second one
-    stamp = zlib.crc32(img.ljust(SLOT - TRAILER, b"\xff"))
-    parts = lay(stamp, places, [*pages.values(), *pixels], [*range(len(pages), len(pages) + len(pixels)), *range(len(pages))])
-    if parts is None:
-        bad.append(f"the pages and the fonts are {sum(map(len, [*pages.values(), *pixels]))} bytes, more than their places take ({' and '.join(str(n) for _, n in places)})")
+    part = lay(zlib.crc32(img.ljust(SLOT - TRAILER, b"\xff")), place, [*pages.values(), *pixels])
+    if part is None:
+        bad.append(f"the pages and the fonts are {sum(map(len, [*pages.values(), *pixels]))} bytes, more than their place takes ({place[1]})")
     if bad:
         sys.exit("pages.py stops:\n  " + "\n  ".join(bad[:20]))
-    out.write_bytes(rt880_slot.framed(parts))
+    out.write_bytes(rt880_slot.framed([part]))
     shutil.copy(elf, raw.with_suffix(".elf"))
-    on = " and ".join(f"{len(p)} bytes of {n} at {a:#08x}" for (a, n), p in zip(places, parts))
-    print(f"pages: {len(pages)} and {fonts} text fonts, {on} on the SPI flash, the longest page {max(map(len, pages.values()))} of {size}; {checked} addresses in them checked")
+    print(f"pages: {len(pages)} and {fonts} text fonts, {len(part)} bytes of {place[1]} at {place[0]:#08x} on the SPI flash, the longest page {max(map(len, pages.values()))} of {size}; {checked} addresses in them checked")
     print(f"image: {len(img)} bytes, {SLOT - TRAILER - len(img)} free")
 
 

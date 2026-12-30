@@ -121,7 +121,8 @@ pub(crate) fn step(app: &mut App) {
     }
     search(g, now, page);
     let on = match g.found {
-        Found::There => mode == GPS_ON || auto,
+        // (PWR-24.4: nothing in Low Power Mode, On or not; `auto` knows)
+        Found::There => mode == GPS_ON && !low || auto,
         Found::Looking => mode != GPS_OFF,
         _ => false,
     } || page;

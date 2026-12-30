@@ -20,8 +20,9 @@ import zlib
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import rt880_flash  # noqa: E402
-from rt880_flash import BLOCKS, DATA_READ, DATA_WRITE, Boot, Failed, fonts, pages, replace, rest  # noqa: E402
-from rt880_slot import BASE, MORE, PLACES, SLOT, TRAILER, V089, WANTS, check, framed, frees_ptt, more_at, more_part, pages_of, split, trailer  # noqa: E402
+import rt880_link  # noqa: E402
+from rt880_flash import BLOCKS, DATA_READ, DATA_WRITE, VOICE, Block, Boot, Failed, first_look, fonts, pages, replace, rest, voice  # noqa: E402
+from rt880_slot import BASE, MORE, SLOT, TRAILER, V089, V090, V106, V106_FONTS, WANTS, check, framed, frees_ptt, home, more_at, more_part, pages_of, split, trailer, wants  # noqa: E402
 
 
 class FakeBoot:
@@ -105,11 +106,11 @@ class FakeBoot:
 BUILD = b"abc1234".ljust(16, b"\0")
 
 
-def image(build=None):
-    """A slot image; with `build`, one whose fonts are on the SPI flash."""
+def image(build=None, other=b""):
+    """A slot image; with `build`, one whose fonts are on the SPI flash. `other`: what makes it another."""
     body = bytearray(struct.pack("<II", 0x2000B000, BASE + 0x201))
     body += b"rt880-radio v0.99: A" + bytes((k * 37 ^ k >> 8) & 0xFF for k in range(180_000))
-    body += WANTS + build if build else b""
+    body += (WANTS + build if build else b"") + other
     raw = len(body)
     body += b"\xff" * (SLOT - TRAILER - raw)
     return bytes(body) + trailer(bytes(body), raw, "0.99")
@@ -310,7 +311,7 @@ class Others(unittest.TestCase):
             serial = types.SimpleNamespace(Serial=lambda *a, **k: port or self.fail("the port was opened"))
             boot = (lambda s: Boot(s, s.now)) if port else None
             with mock.patch.dict(sys.modules, serial=serial), mock.patch.object(sys, "argv", ["rt880_flash.py", "COMX", path, *args]), \
-                    mock.patch.object(rt880_flash, "reboot", lambda p: rebooted.append(p)), mock.patch.object(rt880_flash, "Boot", boot), \
+                    mock.patch.object(rt880_flash, "reboot", lambda p, *a: rebooted.append(p)), mock.patch.object(rt880_flash, "Boot", boot), \
                     mock.patch("builtins.print", lambda *a, **k: said.append(" ".join(map(str, a)))):
                 try:
                     rt880_flash.main()
@@ -355,6 +356,18 @@ class Others(unittest.TestCase):
         self.assertTrue(p.off, "not before it was switched off")
         self.assertEqual(bytes(p.flash), img)
         self.assertLess(said.index("Switch it off first"), said.index("Let go of PTT"))
+
+    def test_a_first_install_asks_which_radio(self):
+        # and says before anything else that this version takes the voice prompts' place; an older file has nothing to say of them
+        stamp = struct.unpack("<I", image(BUILD)[-16:-12])[0]
+        for at, said_so in ((V106[0], True), (V090[0][0], False), (None, False)):
+            img = image(BUILD) + part() + (framed(pages_part(stamp, at=at)) if at else b"")
+            self.assertEqual(check(img)[0], [])
+            with mock.patch("builtins.input", lambda q: "no"):
+                end, said, rebooted = self.run_main("--recover", img=img)
+            self.assertEqual((end, rebooted), ("Nothing was changed.", False))
+            self.assertEqual("keeps its voice prompts" in said, said_so)
+            self.assertNotIn("Switch the radio off", said)
 
     def test_still_on(self):
         p = FakeBoot()
@@ -525,21 +538,22 @@ def every_write(t, fake, put, new, olds, flat=lambda p: p):
 STAMP = 0x1234_5678
 
 
-def pages_part(stamp=STAMP, sizes=(1960, 3792, 1460, 3424), more=0, last=0, at=PLACES[0][0]):
-    """The pages' parts, as tools/pages.py writes them: the last `last` in the third place, `more` before them in the second."""
+def pages_part(stamp=STAMP, sizes=(1960, 3792, 1460, 3424), more=0, last=0, at=V090[0][0]):
+    """The pages' parts, as v0.90 to v0.105's tools/pages.py wrote them: the last `last` in the third place, `more` before them in the
+    second. At another place (`at`): v0.89's, or v0.106's."""
     ps = [bytes((k * 41 ^ n ^ k >> 6) & 0xFF for k in range(n)) for n in sizes]
-    head, to, body = b"", [at + 16 * len(ps), *(a + 24 for a, _ in PLACES[1:])], [b""] * 3
+    head, to, body = b"", [at + 16 * len(ps), *(a + 24 for a, _ in V090[1:])], [b""] * 3
     for k, p in enumerate(ps):
         i = (k >= len(ps) - more - last) + (k >= len(ps) - last)
         head += struct.pack("<4I", stamp, zlib.crc32(p), to[i] + len(body[i]), len(p))
         body[i] += p
-    return [head + body[0]] + [more_part(stamp, a, b) for (a, _), b in zip(PLACES[1:], body[1:]) if b]
+    return [head + body[0]] + [more_part(stamp, a, b) for (a, _), b in zip(V090[1:], body[1:]) if b]
 
 
 class FakePages(Nor):
-    """The firmware's side of its pages (app/src/overlay.rs): each page's own check. `mem`: the first place, then the second and
+    """v0.90 to v0.105's side of its pages (app/src/overlay.rs): each page's own check. `mem`: the first place, then the second and
     the third. `old`: v0.89's own (the third place is its only one)."""
-    (AT, FIRST), (MORE, SECOND), (LAST, THIRD), ASK = *PLACES, b"\x81"
+    (AT, FIRST), (MORE, SECOND), (LAST, THIRD), ASK = *V090, b"\x81"
     ROOM = FIRST + SECOND + THIRD
     old = False
 
@@ -565,6 +579,8 @@ class FakePages(Nor):
     def ask(self, ty, p):
         if (ty, p) == (DATA_READ, b"\x82") and not self.silent:
             return (3, b"") if self.built_in or self.old else (0, struct.pack("<4I", self.MORE, self.SECOND, self.LAST, self.THIRD))
+        if ty == DATA_READ and len(p) == 6 and struct.unpack_from("<I", p, 1)[0] in VOICE and not self.silent:
+            return 0, b"\x80" * p[5]  # (v0.106's fonts would be there)
         return super().ask(ty, p)
 
     def good(self):
@@ -897,9 +913,9 @@ class Pages(unittest.TestCase):
         # the second place's: gone, its head for another build or place, too long for it
         first, far = pages_part(st, more=1)
         body = far[24:]
-        for what, more, why in (("gone", [], "belong together"), ("cut in its head", [far[:20]], "cut short"), ("another build's", [more_part(99, PLACES[1][0], body)], "another build"),
-                                ("another place's", [more_part(st, 0x280000, body)], "doesn't know"), ("out of order", [more_part(st, PLACES[2][0], body), far], "doesn't know"), ("twice", [far, far], "doesn't know"), ("too long", [more_part(st, PLACES[1][0], body + bytes(0xF000))], "doesn't know"),
-                                ("another page's bytes", [more_part(st, PLACES[1][0], body[:-1] + b"\0")], "belong together")):
+        for what, more, why in (("gone", [], "belong together"), ("cut in its head", [far[:20]], "cut short"), ("another build's", [more_part(99, V090[1][0], body)], "another build"),
+                                ("another place's", [more_part(st, 0x280000, body)], "doesn't know"), ("out of order", [more_part(st, V090[2][0], body), far], "doesn't know"), ("twice", [far, far], "doesn't know"), ("too long", [more_part(st, V090[1][0], body + bytes(0xF000))], "doesn't know"),
+                                ("another page's bytes", [more_part(st, V090[1][0], body[:-1] + b"\0")], "belong together")):
             with self.subTest(what):
                 self.assertRegex("; ".join(check(img + part() + framed([first, *more]))[0]), why)
         # some for the third place too, and the first page of all there: not taken for v0.89's
@@ -911,6 +927,402 @@ class Pages(unittest.TestCase):
         old = pages_part(st, at=V089[0])
         self.assertEqual(check(img + part() + framed(old))[0], [])
         self.assertTrue(check(img + part() + framed([old[0] + bytes(V089[1])]))[0])
+
+
+class Whole(Nor):
+    """All of the SPI flash as one radio's was dumped, and the firmware of the file last installed: v0.89, one with three places, or
+    v0.106. It reads all of it, writes its own areas alone, and nothing of anybody else's may ever be written."""
+    AT, ROOM = 0, 4 << 20
+    BLANK = (range(0x0C6000, 0x0D2000), range(0x0F4000, 0x0FC000), range(0x343000, 0x352000), range(0x3DD000, 0x3FF000))
+    STOCK = bytes((a >> 12 ^ a * 13 ^ a >> 5) & 0x7F for a in range(1 << 16)) * 64
+
+    def __init__(self):
+        super().__init__()
+        self.mem[:] = self.STOCK
+        for b in self.BLANK:
+            self.mem[b.start:b.stop] = b"\xff" * len(b)
+
+    def runs(self, data):
+        """The firmware of `data` is installed and running."""
+        first, *more = pages_of(data)
+        self.at = home(first, more)
+        self.fonts_at = V106_FONTS if self.at == V106 else (0x0F4000, 0x8000)
+        self.places = [self.at] if self.at in (V106, V089) else list(V090)
+        self.stamp, self.build = struct.unpack("<I", data[SLOT - 16:SLOT - 12])[0], wants(data)
+        self.count = next(k for k in range(256) if struct.unpack_from("<I", first, 16 * k)[0] != self.stamp or 16 * k >= struct.unpack_from("<I", first, 8)[0] - self.at[0] > 0)
+        return self
+
+    def missing(self):
+        """What this firmware finds missing: (its fonts, how many pages)."""
+        at, room = self.fonts_at
+        n, crc = struct.unpack_from("<II", self.mem, at + 24)
+        letters = self.mem[at:at + 24] == b"FNMF\x01\0\0\0" + self.build and n <= room - 32 and zlib.crc32(self.mem[at + 32:at + 32 + n]) == crc
+        good = 0
+        for k in range(self.count):
+            st, crc, a, m = struct.unpack_from("<4I", self.mem, self.at[0] + 16 * k)
+            good += st == self.stamp and 0 < m <= 8192 and any(p <= a and a + m <= p + r for p, r in self.places) and zlib.crc32(self.mem[a:a + m]) == crc
+        return not letters, self.count - good
+
+    def ask(self, ty, p):
+        if ty == DATA_READ and len(p) == 1 and not self.silent:
+            letters, gone = self.missing()
+            if p == b"\x82" and len(self.places) > 1:
+                return 0, struct.pack("<4I", *V090[1], *V090[2])
+            return {b"\x80": (0, struct.pack("<BII16s", not letters, *self.fonts_at, self.build)), b"\x81": (0, struct.pack("<BBIII", self.count - gone, self.count, *self.at, self.stamp))}.get(p, (3, b""))
+        if ty == DATA_WRITE:
+            a, n = struct.unpack_from("<I", p, 1)[0], len(p) - 5 or 4096
+            assert any(at <= a and a + n <= at + room for at, room in [self.fonts_at, *self.places, *[(0x3AB000, 0x26000)][:self.at == V106]]), f"{n} bytes written at {a:#x}"
+        return super().ask(ty, p)
+
+
+class OneBlock(unittest.TestCase):
+    """v0.106's one place for all an install writes, most of it in the voice prompts of the original firmware: up to it, cut at any write, and
+    back to what was before."""
+    SIZES = (1000,) * 10 + (3000, 1460) + (4096, 2222, 3333, 4096)
+    ASKS = range(0x352000, 0x3DD000, 4096)  # what the owner is asked for, and a copy of which is saved: all of the prompts
+
+    @classmethod
+    def setUpClass(cls):
+        def file(name, fonts, **k):
+            img = image(BUILD, name)
+            return img + part(n=fonts) + framed(pages_part(struct.unpack("<I", img[-16:-12])[0], **{"sizes": cls.SIZES, **k}))
+        cls.new = file(b"v0.106", 30_000, at=V106[0])
+        cls.newer = file(b"v0.107", 30_000, at=V106[0], sizes=(4000,) * 57)
+        cls.v105 = file(b"v0.105", 30_000, more=2, last=4)
+        cls.v089 = file(b"v0.89", 26_000, at=V089[0], sizes=(3400,) * 14)
+
+    def asked(self):
+        """An owner who says yes, and what they were asked."""
+        found = []
+        return found, lambda what, there: found.append((what, there)) or True
+
+    def put(self, r, data, old=None, die=None, look=False):
+        """An install of `data`: the running firmware's own look at the place first when asked for, then `data`'s own firmware takes the rest."""
+        block = Block(old)
+        if look:
+            was = r.erased, r.programmed
+            first_look(r.ask, data, block, lambda s: None)
+            self.assertEqual((r.erased, r.programmed), was, "a look alone")
+        r.runs(data).on_again()
+        r.erases, r.die = [], die
+        rest(r.ask, data, "again", lambda s: None, block=block)
+        self.assertEqual(r.missing(), (False, 0))
+
+    def radio(self, *files):
+        """A radio that has had these, one after another; its owner said yes when asked."""
+        r = Whole()
+        for f in files:
+            self.put(r, f, lambda what, there: True)
+        r.on_again()
+        return r
+
+    def cuts(self, r):
+        """Which writes of an install to stop at: each erase and what follows it, the first of each part, some of the rest."""
+        n = r.erased + r.programmed
+        return sorted({1, 2, n, *(e + d for e in r.erases for d in (0, 1, 2) if e + d <= n), *range(3, n, 41)})
+
+    def test_the_first_look_changes_nothing(self):
+        for before in ((self.v105,), (self.v089,), (self.v089, self.v105)):
+            r = self.radio(*before)
+            was = bytes(r.mem)
+            for _ in range(2):
+                with self.assertRaisesRegex(Failed, "already some data at 0x352000, and it was left as it is"):
+                    first_look(r.ask, self.new, Block(), lambda s: None)
+            found, yes = self.asked()
+            block = Block(yes)
+            first_look(r.ask, self.new, block, lambda s: None)
+            self.assertTrue(block.ours(None), "not looked at twice")
+            (what, there), = found
+            self.assertEqual(there, {a: was[a:a + 4096] for a in self.ASKS}, "all of it given to be copied, nothing of this firmware's own")
+            self.assertEqual((bytes(r.mem), r.missing()), (was, (False, 0)))
+            # an older file has its own places: nothing to ask
+            first_look(r.ask, self.v105, Block(), lambda s: None)
+        # a radio that doesn't answer for it is looked at later
+        r.silent, said = True, []
+        first_look(r.ask, self.new, Block(), said.append)
+        self.assertIn("after the install", said[0])
+
+    def test_up_and_what_stays(self):
+        for before in ((), (self.v089,), (self.v105,), (self.v089, self.v105)):
+            with self.subTest(before=len(before)):
+                r = self.radio(*before)
+                was, (found, yes) = bytes(r.mem), self.asked()
+                self.put(r, self.new, yes, look=bool(before))
+                self.assertEqual([sorted(there) for _, there in found], [list(self.ASKS)], "asked once, for the screens and the letters")
+                f, (p,) = split(self.new)[1], pages_of(self.new)
+                want = bytearray(was)
+                want[V106[0]:sum(V106)] = p.ljust(V106[1], b"\xff")
+                want[V106_FONTS[0]:sum(V106_FONTS)] = f.ljust(V106_FONTS[1], b"\xff")
+                self.assertEqual(bytes(r.mem), bytes(want), "everything else as it was: the older version's too")
+                # the same again: nothing written. The next version: not asked again
+                self.put(r, self.new)
+                self.assertEqual((r.erased, r.programmed), (0, 0))
+                self.put(r, self.newer, look=True)
+                self.assertEqual(len(r.erases), V106[1] // 4096, "the letters are there already")
+
+    def test_not_without_a_yes(self):
+        for before in ((), (self.v105,)):
+            r = self.radio(*before)
+            was = bytes(r.mem)
+            r.runs(self.new)
+            said = []
+            for old in (None, lambda what, there: said.append(sorted(there))):
+                with self.assertRaisesRegex(Failed, "installed and works, but its fonts aren't on the radio .*left as it is.*; and some of its screens can't be opened .*left as it is"):
+                    rest(r.ask, self.new, "again", lambda s: None, old)
+                self.assertEqual((r.erased, r.programmed, bytes(r.mem), r.missing()), (0, 0, was, (True, len(self.SIZES))))
+            self.assertEqual(said, [list(self.ASKS)], "a no is a no for both")
+
+    def test_a_blank_block(self):
+        # nobody's voice prompts there: nothing is asked, and the first sector of each part is all that is erased
+        r = Whole()
+        r.mem[0x343000:0x3AB000] = b"\xff" * 0x68000
+        self.put(r, self.new)
+        self.assertEqual(r.erased, 2)
+        # a power cut in either of those leaves noise there: the next try is taken
+        for die in (1, r.erases[1]):
+            r = Whole()
+            r.mem[0x343000:0x3AB000] = b"\xff" * 0x68000
+            with self.assertRaises(Failed):
+                self.put(r, self.new, die=die)
+            self.put(r, self.new)
+
+    def test_the_power_gone_in_any_write_on_the_way_up(self):
+        for before in ((), (self.v105,)):
+            r = self.radio(*before)
+            start = bytes(r.mem)
+            self.put(r, self.new, lambda what, there: True)
+            letters = V106_FONTS[1] // 4096  # erased; the next write says whose the block is, even half done
+            for die in self.cuts(r):
+                with self.subTest(before=len(before), die=die):
+                    r.mem[:] = start
+                    with self.assertRaises(Failed):
+                        self.put(r, self.new, lambda what, there: True, die=die)
+                    self.assertNotEqual(r.missing(), (False, 0), "the radio says that something is missing")
+                    r.on_again()
+                    if die <= letters:  # some of the prompts are left and nothing says whose the block is: asked again, for what is left
+                        cut = bytes(r.mem)
+                        with self.assertRaisesRegex(Failed, "left as it is"):
+                            self.put(r, self.new)
+                        self.assertEqual(bytes(r.mem), cut)
+                        self.put(r, self.new, lambda what, there: self.assertTrue(set(there) <= {0x343000, *self.ASKS}) or True)
+                    else:
+                        self.put(r, self.new)
+
+    def test_the_power_gone_in_any_write_of_the_next_version(self):
+        r = self.radio(self.v105, self.new)
+        start = bytes(r.mem)
+        self.put(r, self.newer)
+        for die in self.cuts(r):
+            with self.subTest(die=die):
+                r.mem[:] = start
+                with self.assertRaises(Failed):
+                    self.put(r, self.newer, die=die)
+                self.put(r, self.newer)
+
+    def test_back_again(self):
+        # to what was there before, and to a version this radio never had; cut anywhere; and up again. Nobody is asked anything
+        for before, to in (((self.v105,), self.v105), ((), self.v105), ((self.v089, self.v105), self.v089), ((), self.v089)):
+            r = self.radio(*before, self.new)
+            start = bytes(r.mem)
+            self.put(r, to)
+            self.assertEqual(r.mem[V106_FONTS[0]:0x3DD000], start[V106_FONTS[0]:0x3DD000], "the block's letters, and what is after them")
+            if before and to is self.v105:
+                self.assertEqual(len(r.erases), sum(room for _, room in V090) // 4096)
+            for die in self.cuts(r):
+                with self.subTest(before=len(before), to=to is self.v089, die=die):
+                    r.mem[:] = start
+                    with self.assertRaises(Failed):
+                        self.put(r, to, die=die)
+                    self.put(r, to)
+                    self.put(r, self.new, look=True)
+                    if die % 5 == 0:  # or up at once from what the cut left
+                        r.mem[:] = start
+                        with self.assertRaises(Failed):
+                            self.put(r, to, die=die)
+                        self.put(r, self.new)
+
+    def test_the_voice_prompts_put_back(self):
+        for files in ((self.new,), (self.v105, self.newer), (self.v105, self.new, self.v105)):
+            r = self.radio(*files)
+            if files[-1] is self.v105:
+                r.runs(self.new)  # (v0.105 itself doesn't write there)
+            start = bytes(r.mem)
+            voice(r.ask, r.STOCK, lambda s: None)
+            want = bytearray(start)
+            want[0x343000:0x344000], want[0x352000:0x3AB000] = b"\xff" * 4096, r.STOCK[0x352000:0x3AB000]
+            self.assertEqual(bytes(r.mem), bytes(want))
+            n = r.erased + r.programmed
+            voice(r.ask, r.STOCK, lambda s: None)
+            self.assertEqual(r.erased + r.programmed, n, "there already")
+            # it is the original firmware's again: asked before the next install takes it
+            with self.assertRaisesRegex(Failed, "left as it is"):
+                self.put(r, self.new)
+            for die in (1, 2, 3, 70, 900, n):
+                r.mem[:] = start
+                r.on_again()
+                r.runs(self.new).die = die
+                with self.assertRaises(Failed):
+                    voice(r.ask, r.STOCK, lambda s: None)
+                r.on_again()
+                voice(r.ask, r.STOCK, lambda s: None)
+                self.assertEqual(bytes(r.mem[0x352000:0x3DD000]), r.STOCK[0x352000:0x3DD000], die)
+        for spi, why in ((r.STOCK[:-1], "nor a full backup"), (b"\xff" * (4 << 20), "nor a full backup"), (r.STOCK[:0x3D8000] + b"x" + r.STOCK[0x3D8001:], "at 0x3d8000, where this firmware never writes")):
+            r.on_again()
+            with self.assertRaisesRegex(Failed, why):
+                voice(r.ask, spi, lambda s: None)
+            self.assertEqual((r.erased, r.programmed), (0, 0))
+
+    def saved(self, r, *files, look=True):
+        """`files` installed with the owner's yes: the copies saved, as they are on the PC."""
+        copies = []
+        with tempfile.TemporaryDirectory() as d:
+            def old(what, there):
+                self.assertTrue(replace(what, there, lambda q: "yes", lambda s: None, d))
+                (name,) = os.listdir(d)
+                with open(os.path.join(d, name), "rb") as f:
+                    copies.append(f.read())
+                os.remove(os.path.join(d, name))
+                return True
+            for f in files:
+                self.put(r, f, old, look=look)
+        r.on_again()
+        return copies
+
+    def test_the_saved_copy_put_back(self):
+        # what an install takes from a radio, stock before or an older version, is put back by the copy it saved alone
+        for before in ((), (self.v105,), (self.v089, self.v105)):
+            r = self.radio(*before)
+            was = bytes(r.mem)
+            (copy,) = self.saved(r, self.new, look=bool(before))
+            self.assertEqual(self.saved(r, self.newer), [])
+            start = bytes(r.mem)
+            self.assertNotEqual(start[0x352000:0x3AB000], was[0x352000:0x3AB000])
+            voice(r.ask, copy, lambda s: None)
+            self.assertEqual(bytes(r.mem[0x352000:0x3DD000]), was[0x352000:0x3DD000])
+            self.assertEqual(bytes(r.mem[0x343000:0x344000]), b"\xff" * 4096)
+            self.assertEqual(bytes(r.mem[:0x343000]) + bytes(r.mem[0x3DD000:]), start[:0x343000] + start[0x3DD000:])
+            n = r.erased + r.programmed
+            voice(r.ask, copy, lambda s: None)
+            self.assertEqual(r.erased + r.programmed, n, "there already")
+            with self.assertRaisesRegex(Failed, "left as it is"):
+                self.put(r, self.new)
+            for die in (1, 2, 3, 70, 900, n):
+                r.mem[:] = start
+                r.on_again()
+                r.runs(self.newer).die = die
+                with self.assertRaises(Failed):
+                    voice(r.ask, copy, lambda s: None)
+                r.on_again()
+                voice(r.ask, copy, lambda s: None)
+                self.assertEqual(bytes(r.mem[0x352000:0x3DD000]), was[0x352000:0x3DD000], die)
+
+    def test_more_than_one_copy(self):
+        # an install whose first erases were cut asks again and saves what was left, a block the cut spoilt with it: so the oldest goes in
+        # last. The boot picture's place has a copy of its own
+        for die in (1, 5, 8, 9):
+            r, copies = self.radio(self.v105), []
+            was = bytes(r.mem)
+
+            def old(what, there):
+                with tempfile.TemporaryDirectory() as d:
+                    self.assertTrue(replace(what, there, lambda q: "yes", lambda s: None, d))
+                    with open(os.path.join(d, *os.listdir(d)), "rb") as f:
+                        copies.append(f.read())
+                return True
+            with self.assertRaises(Failed):
+                self.put(r, self.new, old, die=die, look=True)
+            self.put(r, self.new, old)
+            picture = {a: bytes(r.mem[a:a + 4096]) for a in range(0x3AB000, 0x3D1000, 4096)}
+            old("its boot picture", picture)
+            for a in picture:  # (another tool writes it: rt880_picture.py)
+                r.mem[a:a + 4096] = b"P" * 4096
+            self.assertGreaterEqual(len(copies), 2)
+            for c in reversed(copies):
+                r.on_again()
+                voice(r.ask, c, lambda s: None)
+            self.assertEqual(bytes(r.mem[0x352000:0x3DD000]), was[0x352000:0x3DD000])
+
+    def test_consoles_copy(self):
+        # it has all of the prompts, those that are never written over too: they have to be as on the radio
+        for change in (0, 1):
+            r = self.radio(self.v105, self.new)
+            r.mem[0x3AB000:0x3D1000] = b"P" * 0x26000  # (a boot picture)
+            blocks = [{"at": f"0x{a:06x}", "data": r.STOCK[a:a + 4096].hex()} for a in range(0x352000, 0x3DD000, 4096)]
+            if change:
+                blocks[-1]["data"] = "00" * 4096
+            copy = json.dumps({"format": "rt880-old-data", "version": 1, "blocks": blocks}, indent=1).encode()
+            if change:
+                with self.assertRaisesRegex(Failed, "at 0x3dc000, where this firmware never writes: it isn't a copy of this radio's"):
+                    voice(r.ask, copy, lambda s: None)
+                self.assertEqual((r.erased, r.programmed), (0, 0))
+            else:
+                voice(r.ask, copy, lambda s: None)
+                self.assertEqual(bytes(r.mem[0x352000:0x3DD000]), r.STOCK[0x352000:0x3DD000])
+
+    def test_a_full_backup(self):
+        r = self.radio(self.v105)
+        link = types.SimpleNamespace(ask=r.ask, read=lambda a, n: r.ask(DATA_READ, struct.pack("<BIB", 0, a, n))[1])
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "x.880spi")
+            rt880_link.full(link, path, say=lambda s: None)
+            with open(path, "rb") as f:
+                spi = f.read()
+            self.assertEqual(spi, bytes(r.mem))
+            with self.assertRaisesRegex(SystemExit, "already there"):
+                rt880_link.full(link, path)
+            good = link.read
+            link.read = lambda a, n: bytes(n) if a == 0x9000 else good(a, n)  # (the cable spoilt a piece)
+            with self.assertRaisesRegex(SystemExit, "0x009000 .*nothing saved"):
+                rt880_link.full(link, path + "2", say=lambda s: None)
+            self.assertEqual(os.listdir(d), ["x.880spi"])
+        self.put(r, self.new, lambda what, there: True)
+        voice(r.ask, spi, lambda s: None)
+        self.assertEqual(bytes(r.mem[0x352000:]), spi[0x352000:])
+
+    def test_a_copy_that_isnt_one(self):
+        r = self.radio(self.v105, self.new)
+        block = lambda at, n=4096: b'{"format": "rt880-old-data", "version": 1, "blocks": [{"at": "%#08x", "data": "%s"}]}' % (at, b"41" * n)  # noqa: E731
+        for copy, why in ((b"{", "damaged"), (b"{}", "damaged"), (block(0x352000)[:-9], "damaged"), (block(0x352000, 4095), "damaged"), (block(0x352001), "damaged"),
+                          (block(0x352000).replace(b"old-data", b"new-data"), "damaged"), (b'{"format": "rt880-old-data", "version": 1, "blocks": []}', "damaged"),
+                          (block(4 << 20), "damaged"), (block(-4096), "damaged"),
+                          (block(0x0), "at 0x000000, where this firmware never writes"), (block(0x3D1000), "at 0x3d1000, where"), (block(0x3DD000), "0x3dd000, where"), (block(0x0F4000), "0x0f4000, where")):
+            r.on_again()
+            with self.assertRaisesRegex(Failed, why):
+                voice(r.ask, copy, lambda s: None)
+            self.assertEqual((r.erased, r.programmed), (0, 0))
+        # an older firmware is running: it has no way to write there, and its own place isn't touched
+        r = self.radio(self.v105)
+        r.runs(self.v105)
+        for data in (block(0x352000), r.STOCK):
+            with self.assertRaisesRegex(Failed, "before v0.106"):
+                voice(r.ask, data, lambda s: None)
+            self.assertEqual((r.erased, r.programmed), (0, 0))
+
+    def test_what_the_owner_is_told(self):
+        said, found = [], {a: b"\x80" * 4096 for a in self.ASKS}
+        self.assertFalse(replace("the code of its screens", found, lambda q: "no", said.append))
+        self.assertRegex(said[0], "139 blocks of 4 KB, the first at 0x352000")
+        self.assertRegex(said[0], "original firmware keeps its voice prompts")
+        self.assertRegex(said[0], "put back \\(--voice\\), from the copy this saves")
+        self.assertRegex(said[0], "keep it, this tool can put it back")
+        self.assertRegex(said[0], "The copy has all of them")
+        replace("its boot picture", {a: b"\x80" * 4096 for a in range(0x3AB000, 0x3D1000, 4096)}, lambda q: "no", said.append)
+        self.assertRegex(said[-1], "38 blocks .*\n.*voice prompts(.|\n)*this tool can put it back")
+        self.assertNotIn("all of them", said[-1])
+        replace("the code of its screens", {0x3DD000: b"x" * 4096}, lambda q: "no", said.append)
+        self.assertRegex(said[-1], "no tool here puts that back")
+        self.assertNotIn("settings or records", said[0])
+        self.assertTrue(all(a in VOICE for a in self.ASKS))
+
+    def test_in_a_file(self):
+        self.assertEqual([check(f)[0] for f in (self.new, self.newer, self.v105, self.v089)], [[]] * 4)
+        self.assertEqual([home(f[0], f[1:]) for f in map(pages_of, (self.new, self.newer, self.v105, self.v089))], [V106, V106, V090[0], V089])
+        img, (p,) = self.new[:SLOT] + split(self.new)[1], pages_of(self.new)
+        stamp = struct.unpack("<I", p[:4])[0]
+        for what, parts, why in (("too long", [p + bytes(V106[1])], "cut short"), ("a page changed", [p[:-1] + b"\0"], "belong together"), ("a further place", [p, more_part(stamp, V090[1][0], b"abcd")], "cut short|belong together|doesn't know")):
+            with self.subTest(what):
+                self.assertRegex("; ".join(check(img + framed(parts))[0]), why)
+        self.assertRegex("; ".join(check(self.new[:-1])[0]), "cut short")
 
 
 class Files(unittest.TestCase):

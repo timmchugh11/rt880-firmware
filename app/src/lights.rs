@@ -144,7 +144,8 @@ pub(crate) fn tick(app: &mut App) {
     let tx = app.keyed();
     let s = &app.set;
     let l = &mut app.lights;
-    if rx && s.wake_on >= 1 || tx && (s.wake_on >= 2 || s.tx_light && l.lit != Lit::Dark) {
+    // (BOOT-20.3: a backlight time under Picture time would darken the boot picture)
+    if rx && s.wake_on >= 1 || tx && (s.wake_on >= 2 || s.tx_light && l.lit != Lit::Dark) || app.pic.get() != 0 {
         l.seen = now;
     }
     l.tx_dark = tx && !s.tx_light;

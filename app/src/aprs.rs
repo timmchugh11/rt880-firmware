@@ -90,7 +90,7 @@ pub struct Aprs {
     seen: [(u32, u32); SEEN],
     seen_at: u8,
     pub(crate) out: [Option<Out>; OUT],
-    /// The last number used (the next is one more, 1 to 99).
+    /// The last number used (the next is one more, 1 to 99); 0: none since the start ([`Aprs::go_on`]).
     id: u8,
     /// The last retry or automatic beacon.
     pub(crate) auto: Option<u32>,
@@ -243,6 +243,12 @@ pub(crate) fn message(mut info: &[u8]) -> Option<Msg<'_>> {
     Some(Msg { to, text: body, id: None, end: None, reply: &[] })
 }
 
+/// Who a message can be for. The addressee is a field of nine characters (APRS 1.0.1, chapter 14), not an address of AX.25: a
+/// callsign, or a service that isn't one (WHO-IS). As Ferrite's (`MSG_SEND`): capitals, digits and the hyphen.
+pub(crate) fn addressee(to: &[u8]) -> bool {
+    (1..=9).contains(&to.len()) && to.iter().all(|&c| matches!(c, b'A'..=b'Z' | b'0'..=b'9' | b'-'))
+}
+
 /// Our own callsign and SSID, or our callsign with none.
 fn to_me(to: &[u8], me: &Address) -> bool {
     Address::from_text(to).is_some_and(|a| a.same(me) || a.ssid == 0 && !to.contains(&b'-') && a.call() == me.call())
@@ -386,9 +392,18 @@ impl Aprs {
         false
     }
 
+    /// APRS-13.8: our numbers go on over a restart, or a station that had message 1 before it takes the next 1 for a retry of that.
+    /// `n`: the number the message log gives its next record. Each message of ours is one more there, and each to us, so what
+    /// comes next is past every number used before, until they go round at 99.
+    pub(crate) fn go_on(&mut self, n: u32) {
+        if self.id == 0 {
+            self.id = (n % 99) as u8;
+        }
+    }
+
     /// Ours, to be sent at the next `tick`. False: no room (four are being tried), or not to be carried by APRS.
     pub fn send(&mut self, to: &[u8], text: &[u8], now_s: u32) -> bool {
-        let bad = to.len() > 9 || Address::from_text(to).is_none() || text.is_empty() || text.len() > TEXT || text.iter().any(|c| b"|~{".contains(c));
+        let bad = !addressee(to) || text.is_empty() || text.len() > TEXT || text.iter().any(|c| b"|~{".contains(c));
         let Some(o) = self.out.iter_mut().find(|o| o.is_none()).filter(|_| !bad) else { return false };
         self.id = self.id % 99 + 1;
         *o = Some(Out { peer: Buf::from(to), text: Buf::from(text), from: Buf::new(), id: self.id, tries: 0, next_s: now_s });

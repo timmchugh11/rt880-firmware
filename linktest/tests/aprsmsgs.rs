@@ -3,6 +3,7 @@
 mod rig;
 use rig::Rig;
 use rt880_app::keys::{Ev, Key};
+use rt880_app::model::Item;
 use rt880_app::Screen;
 
 /// One to us, or to another.
@@ -65,6 +66,7 @@ fn a_row_for_each_station() {
 #[test]
 fn the_conversation() {
     let mut r = Rig::aprs("Q0AAA");
+    r.app.set_value(Item::MsgCard, 0); // (a word of the others' as a toast)
     let long = "a message as long as one may be, sixty-seven characters, to wrap it";
     for i in 0..12 {
         to_us(&mut r, "Q1BBB", &format!("{} {i}{{{i}", if i % 3 == 0 { long } else { "short" }).replace("wrap it 0", "wrap it"));
@@ -115,6 +117,134 @@ fn the_conversation() {
     }
     r.says("later");
     assert_eq!(r.app.new_messages(), 1, "read as the newest is got to");
+}
+
+/// APRS-6.6, APRS-6.7: the card of a message to us, over home alone: what comes elsewhere or while keyed waits until home is
+/// back, the newest of them, with no word of it before; it isn't read by its card. Off (0 4 8): a toast for 3 s and no card later.
+#[test]
+fn the_card_waits_for_home() {
+    let mut r = Rig::aprs("Q0AAA");
+    let exit = |r: &mut Rig| {
+        for _ in 0..8 {
+            if r.app.screen() == Screen::Home {
+                break;
+            }
+            r.app.key(Ev::Long(Key::Exit));
+        }
+        r.app.key(Ev::Up(Key::Exit));
+    };
+    let card = |r: &mut Rig, words: &[&str], new: u16| {
+        r.run(200);
+        assert_eq!(r.app.screen(), Screen::Msg, "{words:?}: {}", r.words());
+        in_order(r, words);
+        assert_eq!(r.app.new_messages(), new, "not read by its card");
+        r.tap(Key::Exit);
+        assert_eq!(r.app.screen(), Screen::Home, "once");
+        r.run(4000);
+        assert_eq!(r.app.screen(), Screen::Home, "once");
+    };
+    to_us(&mut r, "Q1BBB", "on home{1");
+    card(&mut r, &["Q1BBB", "on home"], 1);
+    // in a menu, in another's conversation, while a text is written: nothing said, and the newest at home
+    for (n, (path, at)) in [("", Screen::Quick), ("05", Screen::Group(5)), ("052", Screen::Msgs)].into_iter().enumerate() {
+        r.menu(path);
+        assert_eq!(r.app.screen(), at);
+        to_us(&mut r, "Q1CCC", &format!("older{{A{n}"));
+        to_us(&mut r, "Q1DDD", &format!("newer{{A{n}"));
+        r.run(1000);
+        assert_eq!(r.app.screen(), at);
+        assert!(r.app.new_messages() >= 2 && at == Screen::Msgs || !r.words().contains("newer"), "{path}");
+        exit(&mut r);
+        let new = r.app.new_messages();
+        card(&mut r, &["Q1DDD", "newer"], new);
+        r.menu("052");
+        r.hold(Key::Menu);
+        r.keys("4"); // all read
+        exit(&mut r);
+        r.run(1000);
+        assert_eq!((r.app.screen(), r.app.new_messages()), (Screen::Home, 0), "{path}");
+    }
+    // read before home is back: none
+    r.menu("05");
+    to_us(&mut r, "Q1BBB", "read there{2");
+    r.keys("2");
+    r.tap(Key::Menu);
+    r.says("read there");
+    assert_eq!(r.app.new_messages(), 0);
+    exit(&mut r);
+    r.run(1000);
+    assert_eq!(r.app.screen(), Screen::Home);
+    // its station's messages deleted, not read: none, nor an older one's
+    r.menu("05");
+    to_us(&mut r, "Q1CCC", "another{2");
+    to_us(&mut r, "Q1BBB", "deleted{3");
+    r.keys("2");
+    r.says("deleted");
+    r.hold(Key::Menu);
+    r.keys("5");
+    r.says("Chat deleted");
+    exit(&mut r);
+    r.run(1000);
+    assert_eq!((r.app.screen(), r.app.new_messages()), (Screen::Home, 1));
+    // one of ours to that station since, over it in the conversation: the card is still theirs
+    r.menu("05");
+    to_us(&mut r, "Q1BBB", "from them{4");
+    r.keys("2");
+    r.tap(Key::Hash);
+    r.text("Q1BBB");
+    r.tap(Key::Menu);
+    r.tap(Key::Star);
+    r.text("HI");
+    r.tap(Key::Menu);
+    r.run(4000);
+    exit(&mut r);
+    r.run(200);
+    assert_eq!(r.app.screen(), Screen::Msg);
+    r.says("from them");
+    assert!(!r.words().contains("hi"), "{}", r.words());
+    // a newer one, of another station, in its place; that alone
+    to_us(&mut r, "Q1DDD", "in its place{5");
+    r.says("in its place");
+    assert!(!r.words().contains("from them"));
+    r.tap(Key::Exit);
+    r.run(1000);
+    assert_eq!(r.app.screen(), Screen::Home);
+    // the keys locked: over home all the same, and # unlocks there
+    r.hold(Key::Hash);
+    assert!(r.app.locked());
+    r.run(4000);
+    to_us(&mut r, "Q1DDD", "locked{6");
+    card_locked(&mut r);
+    // off: a toast, 3 s, and no card at home
+    r.app.set_value(Item::MsgCard, 0);
+    for (n, path) in [None, Some("05")].into_iter().enumerate() {
+        if let Some(p) = path {
+            r.menu(p);
+        }
+        let at = r.app.screen();
+        r.hear("Q1DDD", "APRS", &[], format!(":Q0AAA-7  :a toast{{T{n}").as_bytes());
+        r.says("a toast");
+        assert_eq!(r.app.screen(), at);
+        r.run(2_700);
+        r.says("a toast");
+        r.run(400);
+        assert!(!r.words().contains("a toast"));
+        exit(&mut r);
+        r.run(1000);
+        assert_eq!(r.app.screen(), Screen::Home);
+    }
+}
+
+fn card_locked(r: &mut Rig) {
+    assert_eq!(r.app.screen(), Screen::Msg);
+    r.says("locked");
+    r.tap(Key::Exit);
+    assert_eq!(r.app.screen(), Screen::Msg, "EXIT is locked");
+    r.hold(Key::Hash);
+    assert!(!r.app.locked());
+    r.tap(Key::Exit);
+    assert_eq!(r.app.screen(), Screen::Home);
+    r.run(4000);
 }
 
 /// 0 5 2's list with more stations than the page has rows, and one conversation as long as the radio keeps.

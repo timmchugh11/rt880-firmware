@@ -1,7 +1,7 @@
 //! The waypoints (Ferrite's GPS-10) on the SPI flash: one sector of its own, 63 of them at the most (Ferrite's RT-950 has room for
 //! 2032). Kept off it as nothing: a radio without a receiver never writes here.
 //!
-//! **Where:** 0x0D5000-0x0D5FFF, blank in both dumps of this radio and named by no firmware (docs/HARDWARE.md). The first
+//! **Where:** 0x0D5000-0x0D5FFF ([`crate::flashmap`]), blank in both dumps of this radio and named by no firmware (docs/HARDWARE.md). The first
 //! waypoint writes the head, on a blank sector (or one whose head was cut short); anything else there is left alone.
 //!
 //! **A slot** (64 bytes, the first is the head): the state (0xFF empty, 0xFE in use, anything else gone), 'W', a number that counts
@@ -11,13 +11,13 @@
 //! the old one or the new one ([crate::store]).
 use crate::place::Pos;
 use crate::store::{blank, fnv, place, rewrite, Done, Flash, Store, EMPTY, SECTOR, SLOT, SLOTS, USED};
-use crate::App;
+use crate::{App, Screen};
 use ferrite_app::data::{Waypoint, WpSrc};
 use ferrite_core::link::{Status, ADD, WAYPOINT_LEN};
 use ferrite_ui::text::Buf;
 
-pub const WPS: u32 = 0x0D_5000;
-pub const WPS_END: u32 = WPS + SECTOR;
+pub const WPS: u32 = crate::flashmap::WAYPOINTS.at;
+const _: () = assert!(crate::flashmap::WAYPOINTS.room == SECTOR);
 pub const MANY: usize = SLOTS - 1;
 pub(crate) const HEAD: [u8; 8] = *b"RT880WP\x01";
 const REC: usize = 4;
@@ -184,8 +184,18 @@ pub(crate) fn put(app: &mut App, idx: u16, rec: &[u8]) -> Result<(), (Status, &'
             return Ok(());
         }
     }
+    let page = app.nav[..app.depth].iter().position(|k| k.s == Screen::Waypoints);
+    let on = page.and_then(|k| l[..n].get(app.nav[k].sel as usize).copied());
     write(&mut app.store, i, r).map_err(|e| (Status::Invalid, e))?;
-    (app.live_dirty, app.part) = (true, true);
+    // the pages open stay with the waypoint they are of, wherever in the list it is now; gone, to the list; "MENU again" was for before
+    if let (Some(k), Some(on)) = (page, on) {
+        let n = app.store.waypoints(&mut l);
+        match l[..n].iter().position(|&i| i == on) {
+            Some(at) => app.nav[k].sel = at as u16,
+            None => (app.depth, app.full, app.nav[k].sel) = (k + 1, true, app.nav[k].sel.min(n.saturating_sub(1) as u16)),
+        }
+    }
+    (app.live_dirty, app.part, app.gps.sure) = (true, true, false);
     Ok(())
 }
 

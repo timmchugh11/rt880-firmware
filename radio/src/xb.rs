@@ -98,6 +98,8 @@ pub struct Pair<'a> {
     pub side: &'a mut Side,
     /// The slot BK-A was on, for the main loop.
     pub on: usize,
+    /// The digits heard count (0 4 3).
+    pub dtmf: bool,
 }
 
 impl Pair<'_> {
@@ -167,7 +169,7 @@ impl Chips for Pair<'_> {
     fn listen(&mut self, now: u32, slot: usize, sl: &Slot, loud: bool) -> Heard {
         HUSH.store(!loud, Relaxed);
         let one = [*sl; rt880_app::SLOTS];
-        let quiet = Ctl { aprs: false, mark: false, dec: Kind::Off, watch: 0, monitor: 0, mute: 0, off: 0, tail_rx: false, bass: false, tone_scan: false, save: 0, input: 0, scan: false, zones: false };
+        let quiet = Ctl { aprs: false, mark: false, dec: Kind::Off, watch: 0, monitor: 0, mute: 0, off: 0, tail_rx: false, bass: false, tone_scan: false, save: 0, input: 0, scan: false, zones: false, dtmf: self.dtmf };
         self.on = self.rx.poll(now, &one, slot, quiet);
         let open = if self.rx.open { Some(true) } else { self.rx.verdict };
         Heard { open, wait: self.rx.tone_wait, dbm: self.rx.rssi[slot] }

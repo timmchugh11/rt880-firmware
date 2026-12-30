@@ -1,5 +1,6 @@
 //! A radio for the APRS pages' tests: the App on a made-up SPI flash, its keys, its clock and what it draws.
 #![allow(dead_code)]
+pub mod cable;
 use rt880_app::model::Item;
 use rt880_app::store::{Done, Flash, FAULT, SECTOR};
 use rt880_app::{App, Ev, Key, Live, Screen};

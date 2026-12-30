@@ -151,7 +151,7 @@ pub const POWER_CHIP: [&str; 3] = ["LOW", "MID", "HIGH"];
 pub const TONES: [&str; 52] = ["Off", "T 67.0", "T 69.3", "T 71.9", "T 74.4", "T 77.0", "T 79.7", "T 82.5", "T 85.4", "T 88.5", "T 91.5", "T 94.8", "T 97.4", "T 100.0", "T 103.5", "T 107.2", "T 110.9", "T 114.8", "T 118.8", "T 123.0", "T 127.3", "T 131.8", "T 136.5", "T 141.3", "T 146.2", "T 151.4", "T 156.7", "T 159.8", "T 162.2", "T 165.5", "T 167.9", "T 171.3", "T 173.8", "T 177.3", "T 179.9", "T 183.5", "T 186.2", "T 189.9", "T 192.8", "T 196.6", "T 199.5", "T 203.5", "T 206.5", "T 210.7", "T 218.1", "T 225.7", "T 229.1", "T 233.6", "T 241.8", "T 250.3", "T 254.1", "D 023N"];
 pub const TONE_IDS: [u16; 52] = [0, 670, 693, 719, 744, 770, 797, 825, 854, 885, 915, 948, 974, 1000, 1035, 1072, 1109, 1148, 1188, 1230, 1273, 1318, 1365, 1413, 1462, 1514, 1567, 1598, 1622, 1655, 1679, 1713, 1738, 1773, 1799, 1835, 1862, 1899, 1928, 1966, 1995, 2035, 2065, 2107, 2181, 2257, 2291, 2336, 2418, 2503, 2541, 0x8000 | 0o23];
 /// The shifts, and Split last, whose transmit frequency MENU types (VFO-16).
-pub const OFFSETS: [&str; 12] = ["Off", "+600k", "-600k", "+1.6M", "-1.6M", "+5M", "-5M", "+7.6M", "-7.6M", "+9M", "-9M", "Split"];
+pub const OFFSETS: [&str; 12] = ["Simplex", "+600k", "-600k", "+1.6M", "-1.6M", "+5M", "-5M", "+7.6M", "-7.6M", "+9M", "-9M", "Split"];
 pub(crate) const SPLIT: u8 = 11;
 pub const OFFSET_IDS: [i32; 11] = [0, 60_000, -60_000, 160_000, -160_000, 500_000, -500_000, 760_000, -760_000, 900_000, -900_000];
 
@@ -192,7 +192,7 @@ const fn place(l: &[u32], f: u32) -> u8 {
     }
     if k < l.len() { k as u8 } else { 0xFF }
 }
-const STEPS_BK: [u8; 7] = [0, 1, 2, 3, 4, 5, 6];
+const STEPS_BK: [u8; 9] = [0, 1, 2, 3, 9, 4, 5, 10, 6];
 /// How many of them there were up to v0.67.
 pub(crate) const STEPS_BEFORE: u8 = 7;
 const STEPS_AM: [u8; 6] = [7, 1, 8, 9, 10, 6];
@@ -220,16 +220,17 @@ pub const THEMES: [&str; 5] = ["Dark", "Daylight", "Night red", "Cyberpunk", "Co
 pub const LAYOUTS: [&str; 3] = ["Watch", "Single + scope", "Watch + activity"];
 /// Ferrite's (settings.rs AUTO_LOCK_TIMES, BACKLIGHT_TIMES, DIM_OFF_TIMES, WAKE_ON, MENU_TIMEOUTS_S), stored as their index.
 pub const AUTO_LOCK: [&str; 5] = ["Off", "30 s", "1 min", "2 min", "5 min"];
-pub const LIGHT: [&str; 9] = ["Always on", "5 s", "10 s", "15 s", "30 s", "1 min", "2 min", "5 min", "10 min"];
+pub const LIGHT: [&str; 9] = ["Never", "5 s", "10 s", "15 s", "30 s", "1 min", "2 min", "5 min", "10 min"];
 pub const DIM_OFF: [&str; 6] = ["Never", "1 min", "5 min", "15 min", "30 min", "1 h"];
-pub const WAKE: [&str; 3] = ["Keys", "Keys, RX", "Keys, RX, TX"];
-pub const MENU_TIME: [&str; 6] = ["Off", "10 s", "20 s", "30 s", "45 s", "1 min"];
+pub const WAKE: [&str; 3] = ["Keys", "Keys and RX", "Keys, RX and TX"];
+pub const MENU_TIME: [&str; 6] = ["Off", "10 s", "20 s", "30 s", "45 s", "60 s"];
 /// Ferrite's (settings.rs UNITS).
 pub const UNITS: [&str; 3] = ["Metric", "Imperial", "Nautical"];
-/// Time-out as Ferrite stores it (its 30 s steps).
-pub const TOT_30S: [u8; 4] = [1, 2, 4, 6];
-pub const TOT: [&str; 4] = ["30 s", "1 min", "2 min", "3 min"];
-pub const TOT_S: [u32; 4] = [30, 60, 120, 180];
+/// Time-out as Ferrite stores it, in its 30 s steps. No longer than 3 min here (Ferrite's go to 10): what this radio's
+/// transmitter has been held to, and what cuts it off if this doesn't (`TX_LIMIT_MS`) comes 5 s later.
+pub const TOT_30S: [u8; 6] = [1, 2, 3, 4, 5, 6];
+pub const TOT: [&str; 6] = ["30 s", "60 s", "90 s", "120 s", "150 s", "180 s"];
+pub const TOT_S: [u32; 6] = [30, 60, 90, 120, 150, 180];
 pub const DTMF_ID: [&str; 4] = ["Off", "Start", "End", "Both"];
 
 /// A mode's name (Ferrite's list).
@@ -390,7 +391,7 @@ pub enum Item {
     /// Its AGC and Radio monitor of the broadcast (0 2 6 2, 0 2 6 3; BCR-32, BCR-4).
     FmAgc,
     FmMonitor,
-    /// Its Airband 8.33 (0 7 3 4, VFO-18.3).
+    /// Its Airband 8.33 (0 7 3 5, VFO-18.3).
     AirFreq,
     /// Its S-meter (0 7 3 1, SQL-12.3).
     MeterDbm,
@@ -417,7 +418,7 @@ pub enum Item {
     /// Pager mode (0 4 2 2, DEC-20), and Named only (0 4 2 6, DEC-24.2).
     Pocsag,
     Named,
-    /// Ferrite's Advanced of the scan (0 1 6): how long # pauses watch (WATCH-6), the scan's direction (SCAN-26), its inputs
+    /// Ferrite's Advanced of the scan (0 1 7): how long # pauses watch (WATCH-6), the scan's direction (SCAN-26), its inputs
     /// (SCAN-22) and where a stopped one returns (SCAN-6); and the Local zone's range (0 2 5, CHAN-34).
     PauseTime,
     ScanDown,
@@ -469,10 +470,15 @@ pub enum Item {
     Lpm,
     LpmBelow,
     AutoOff,
+    /// DTMF decode (0 4 3, DEC-6), and a message to us on a card (0 4 8, APRS-6.7).
+    DtmfRx,
+    MsgCard,
+    /// How long the boot picture shows (0 7 3 4, BOOT-20.3).
+    PicTime,
 }
 pub const ITEMS: usize = 40;
 /// How many settings there are, those past `ITEMS` too.
-pub(crate) const COUNT: usize = Item::AutoOff as usize + 1;
+pub(crate) const COUNT: usize = Item::PicTime as usize + 1;
 
 /// Ferrite's lists for them (settings.rs's KEYPAD_LIGHTS, LED_MODES, TIME_ZONES; permit.rs's volumes).
 pub const KEY_LIGHTS: [&str; 4] = ["Off", "With screen", "On key press", "Always"];
@@ -500,7 +506,7 @@ pub(crate) static FIELD: [u16; COUNT] = {
         TxHpf tx_hpf, Preemph preemph, RxHpf rx_hpf, PowerOn pon, BootScreen boot_card, CoordFmt coord_fmt, Units units, PosSource aprs_fixed, MutePackets aprs_mute,
         Popups popups, CwRx cw_rx, Named pocsag_named, Tz tz,
         KeyLight keypad_light, Leds leds, BeepVol beep_vol 1, AlertTones alert_tones, MsgVol msg_vol, PermitVol permit_vol,
-        ToneLevel tone_level, Sidetone dtmf_sidetone, PinMode pin_mode, ChanOnly chan_only, Lpm lpm, AutoOff auto_off,
+        ToneLevel tone_level, Sidetone dtmf_sidetone, PinMode pin_mode, ChanOnly chan_only, Lpm lpm, AutoOff auto_off, DtmfRx dtmf_rx, MsgCard msg_card, PicTime picture_time,
         PauseTime pause_time, ScanDown scan_down, ScanTx scan_tx, ReturnTo scan_return_hit, LocalRange local,
     }
     t
@@ -514,6 +520,7 @@ pub const fn ours(mut s: Settings) -> Settings {
     s.leds = 1;
     s.dtmf_sidetone = false;
     s.lpm = 0;
+    s.tx_timeout = 2; // (1 min)
     s
 }
 /// The fields this radio ignored before v0.90, as it starts with them.
@@ -526,6 +533,11 @@ pub(crate) fn unused(s: &mut Settings) {
     (s.popups, s.cw_rx, s.pocsag_on, s.pocsag_named, s.pocsag_freq, s.pocsag_cap) = (f.popups, f.cw_rx, false, false, f.pocsag_freq, f.pocsag_cap);
     (s.pause_time, s.scan_down, s.scan_tx, s.scan_return_hit, s.local) = (f.pause_time, f.scan_down, f.scan_tx, f.scan_return_hit, f.local);
 }
+/// And before v0.97: DTMF was always decoded, and a message on home always had its card; and the time-out counted was the
+/// values' own `tot`, one of four.
+pub(crate) fn before_97(s: &mut Settings, tot: u8) {
+    (s.dtmf_rx, s.msg_card, s.tx_timeout) = (true, true, *[1, 2, 4, 6].get(tot as usize).unwrap_or(&FRESH.tx_timeout));
+}
 /// The settings of a radio that has none.
 pub const FRESH: Settings = ours(Settings::DEFAULT);
 
@@ -536,10 +548,13 @@ pub use ferrite_app::slot::{CTCSS, DCS};
 pub const SCOPE_BARS: usize = 240;
 /// The scope's steps (10 Hz), 5 kHz and up (SCOPE-9), and its speeds: the dwell a point in 0.1 ms (Ferrite's 0 3 1 3;
 /// 10 ms stock's).
-pub const SCOPE_STEP_LIST: [&str; 6] = ["5 kHz", "6.25 kHz", "8.33 kHz", "12.5 kHz", "25 kHz", "100 kHz"];
-pub const SCOPE_STEPS: [u32; 6] = [500, 625, 833, 1250, 2500, 10_000];
+pub const SCOPE_STEP_LIST: [&str; 8] = ["5 kHz", "6.25 kHz", "8.33 kHz", "12.5 kHz", "25 kHz", "100 kHz", "10 kHz", "50 kHz"];
+pub const SCOPE_STEPS: [u32; 8] = [500, 625, 833, 1250, 2500, 10_000, 1_000, 5_000];
 /// Their places in Ferrite's list of steps, as its settings record has the scope's.
-pub const SCOPE_STEP_SET: [u8; 6] = [6, 7, 8, 10, 11, 13];
+pub const SCOPE_STEP_SET: [u8; 8] = [6, 7, 8, 10, 11, 13, 9, 12];
+/// And the order they are chosen in, the smallest first (a setting is stored as its place in the lists above, so new ones
+/// go at their end).
+pub(crate) const SCOPE_STEP_ORDER: [u8; 8] = [0, 1, 2, 6, 3, 4, 7, 5];
 pub const SCOPE_DWELL_LIST: [&str; 5] = ["0.5 ms", "1 ms", "2 ms", "5 ms", "10 ms"];
 pub const SCOPE_DWELL: [u8; 5] = [5, 10, 20, 50, 100];
 pub const SCOPE_BARS_LIST: [&str; 4] = ["30", "60", "120", "240"];
@@ -583,10 +598,14 @@ pub const END_TONE_LIST: [&str; 6] = ["Off", "Beep", "Two-tone up", "Two-tone do
 pub const TAIL_LIST: [&str; 4] = ["Off", "Receive", "Transmit", "Both"];
 pub const CW_ID_LIST: [&str; 3] = ["Off", "Every 10 min", "On unkey"];
 pub const PHASE_LIST: [&str; 4] = ["55 Hz", "120\u{b0}", "180\u{b0}", "240\u{b0}"];
-pub const DTMF_MS_LIST: [&str; 5] = ["50 ms", "70 ms", "100 ms", "150 ms", "200 ms"];
-pub const DTMF_MS: [u8; 5] = [50, 70, 100, 150, 200];
-pub const DTMF_DELAY_LIST: [&str; 5] = ["None", "100 ms", "300 ms", "500 ms", "1 s"];
-pub const DTMF_DELAY: [u8; 5] = [0, 10, 30, 50, 100];
+/// Ferrite's steps (0 8 5 3, 0 8 5 5): 10 ms, and 50 ms kept in units of 10.
+pub const DTMF_MS_LIST: [&str; 16] = ["50 ms", "60 ms", "70 ms", "80 ms", "90 ms", "100 ms", "110 ms", "120 ms", "130 ms", "140 ms", "150 ms", "160 ms", "170 ms", "180 ms", "190 ms", "200 ms"];
+pub const DTMF_MS: [u8; 16] = [50, 60, 70, 80, 90, 100, 110, 120, 130, 140, 150, 160, 170, 180, 190, 200];
+pub const DTMF_DELAY_LIST: [&str; 21] = [
+    "0 ms", "50 ms", "100 ms", "150 ms", "200 ms", "250 ms", "300 ms", "350 ms", "400 ms", "450 ms", "500 ms",
+    "550 ms", "600 ms", "650 ms", "700 ms", "750 ms", "800 ms", "850 ms", "900 ms", "950 ms", "1000 ms",
+];
+pub const DTMF_DELAY: [u8; 21] = [0, 5, 10, 15, 20, 25, 30, 35, 40, 45, 50, 55, 60, 65, 70, 75, 80, 85, 90, 95, 100];
 
 /// Mic gain 1-12 as the BK4819 has it (REG_7D's low 5 bits, 0.5 dB each; Ferrite's own values are the BK4829's, whose
 /// field is wider): 8, the default, is what this radio has always sent (10, fagci's), and a step above it Ferrite's
@@ -652,7 +671,7 @@ pub fn rx_af(sl: &Slot, tail: bool, bass: bool) -> Option<u16> {
 }
 
 /// Ferrite's regions in their stored order (settings.region: 1 + the index in `txplan::Region::ALL`; 0 not set).
-pub const REGIONS: [&str; 12] = ["Not set", "US", "Canada", "UK", "Europe", "Australia", "New Zealand", "Japan", "Other", "China", "Latin America", "Philippines"];
+pub const REGIONS: [&str; 12] = ["Not set", "United States", "Canada", "United Kingdom", "Europe", "Australia", "New Zealand", "Japan", "Other", "China", "Latin America", "Philippines"];
 
 /// v0.40: transmit through the A2 connector (HF, 18-32 MHz, through the HF gate; 800 MHz through the UHF PA), built
 /// and OFF: there is no antenna on A2, and a key-up into nothing there risks the PA. Turning it on is this line and
@@ -804,6 +823,9 @@ impl Item {
             Item::Lpm => "Low Power Mode",
             Item::LpmBelow => "Auto below",
             Item::AutoOff => "Auto power off",
+            Item::DtmfRx => "DTMF decode",
+            Item::MsgCard => "Message card",
+            Item::PicTime => "Picture time",
         }
     }
 
@@ -819,7 +841,7 @@ impl Item {
             Item::BattSave => Opts::List(&BATT_SAVE),
             Item::Resume => Opts::List(&RESUME),
             Item::Priority => Opts::List(&PRIORITY),
-            Item::Beep | Item::Spare | Item::BusyLock | Item::TxLight | Item::Dim | Item::FmMonitor | Item::Popups | Item::CwRx | Item::Pocsag | Item::Named | Item::ScanTx | Item::AlertTones | Item::Sidetone | Item::ChanOnly => Opts::List(&OFF_ON),
+            Item::Beep | Item::Spare | Item::BusyLock | Item::TxLight | Item::Dim | Item::FmMonitor | Item::Popups | Item::CwRx | Item::Pocsag | Item::Named | Item::ScanTx | Item::AlertTones | Item::Sidetone | Item::ChanOnly | Item::DtmfRx | Item::MsgCard => Opts::List(&OFF_ON),
             Item::PauseTime => Opts::List(&["30 s", "1 min", "5 min"]),
             Item::ScanDown => Opts::List(&["Up", "Down"]),
             Item::ReturnTo => Opts::List(&["Start", "Last hit"]),
@@ -861,7 +883,7 @@ impl Item {
             Item::CwId => Opts::List(&CW_ID_LIST),
             Item::TxHpf | Item::Preemph | Item::RxHpf => Opts::List(&OFF_ON),
             Item::PowerOn => Opts::List(&["Off", "Callsign", "Text"]),
-            Item::BootScreen => Opts::List(&ferrite_app::settings::BOOT_SCREENS),
+            Item::BootScreen => Opts::List(&["Logo", "Owner card", "Picture"]),
             Item::Gps => Opts::List(&["Off", "Auto", "On"]),
             Item::GpsRxTx => Opts::List(&["Never", "Receive", "Transmit", "Both"]),
             Item::ArrivalTone => Opts::List(&OFF_ON),
@@ -869,6 +891,7 @@ impl Item {
             Item::Units => Opts::List(&UNITS),
             Item::Symbol => Opts::List(&acfg::SYMBOLS),
             Item::PosSource => Opts::List(&acfg::SOURCES),
+            Item::PicTime => Opts::List(&["2.5 s", "5 s", "10 s"]),
             Item::Ambiguity => Opts::List(&up::AMBIGUITY_NAMES),
             Item::MicE => Opts::List(&up::MIC_E_NAMES),
             Item::Beacon => Opts::List(&acfg::BEACONS),
@@ -950,7 +973,7 @@ impl Item {
             Item::Preemph => "Treble lift on transmit, as FM expects. Off: flatter.",
             Item::RxHpf => "Off: more bass. Not with a tone or RX tail removal.",
             Item::PowerOn => "Off, callsign or text.",
-            Item::BootScreen => "Logo, or the owner card.",
+            Item::BootScreen => "Logo, the owner card, or your picture: Console sends one.",
             Item::Ssid => "0-15 after your callsign.",
             Item::Gps => "Off, Auto (when something needs it) or On.",
             Item::GpsRxTx => "Turn the GPS off while receiving, transmitting or both.",
@@ -1000,11 +1023,21 @@ impl Item {
             Item::Lpm => "One VFO, everything else off. SIDE1+SIDE2 hold: leave.",
             Item::LpmBelow => "Auto turns it on below this battery.",
             Item::AutoOff => "Nothing heard or pressed this long: off until a key.",
+            Item::DtmfRx => "DTMF digits heard, on the slot's card.",
+            Item::MsgCard => "APRS messages to you: a card over home, or a 3 s toast.",
+            Item::PicTime => "How long your picture shows; any key ends it.",
         }
     }
 
     pub const fn per_slot(self) -> bool {
         matches!(self, Item::Squelch | Item::Power | Item::Mode | Item::Tones | Item::Offset | Item::Step)
+    }
+
+    /// The settings that do more on the way through their choices than EXIT puts back: APRS mode, KISS and the pager end one another
+    /// (slot C is one's at a time) and drop what waits to be sent, the watch has hold 4's memory, Low Power Mode comes on, a GPS
+    /// receiver switched off loses its fix. (And the PIN's two: nothing here is off without it.)
+    pub(crate) const fn at_menu(self) -> bool {
+        matches!(self, Item::PinMode | Item::ChanOnly | Item::AprsMode | Item::Pocsag | Item::Watch | Item::Lpm | Item::LpmBelow | Item::Gps)
     }
 
     pub const fn default(self) -> u8 {
@@ -1018,8 +1051,8 @@ impl Item {
             Item::Bright => 7,
             Item::Beep | Item::TxHpf | Item::Preemph | Item::RxHpf | Item::PowerOn => 1,
             Item::Tot => 1,
-            Item::DtmfMs => 2,
-            Item::DtmfDelay => 2,
+            Item::DtmfMs => 5,
+            Item::DtmfDelay => 6,
             Item::ScopeBars => 1,
             Item::ScopeStep => 4,
             Item::ScopeDwell => 4,
@@ -1029,7 +1062,7 @@ impl Item {
             Item::MenuTime => 3,
             Item::MicGain => 8,
             Item::FmStep => 1,
-            Item::TxLight | Item::FmMonitor | Item::Popups | Item::AlertTones | Item::Leds | Item::ToneLevel | Item::LpmBelow => 1,
+            Item::TxLight | Item::FmMonitor | Item::Popups | Item::AlertTones | Item::Leds | Item::ToneLevel | Item::LpmBelow | Item::DtmfRx | Item::MsgCard => 1,
             Item::Ssid => 7,
             Item::Gps | Item::ArrivalTone | Item::PauseTime | Item::ReturnTo => 1,
             Item::LocalRange => 4,

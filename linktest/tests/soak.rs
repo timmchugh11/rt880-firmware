@@ -12,11 +12,13 @@
 use ferrite_app_c::persist::{Persist, Sink};
 use ferrite_core_c::link::{msg, what, Status, MAX_PAYLOAD};
 use ferrite_console_core::session::{Session, CTRL_C};
+use rt880_app::overlay::TX_ARMED;
 use rt880_app::decoders::Kind;
 use rt880_app::link::{Link, Port};
 use rt880_app::model::{Cmd, Item, DEMO};
 use rt880_app::store::{channel_save, Done, Flash, Mounted, FAULT, SECTOR};
 use rt880_app::{App, Ev, Key, Live, Screen, SLOTS_SAVE_MS};
+use std::sync::atomic::Ordering::Relaxed;
 use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::rc::Rc;
@@ -29,6 +31,13 @@ fn alone() -> std::sync::MutexGuard<'static, ()> {
 
 fn times() -> u32 {
     std::env::var("SOAK").ok().and_then(|v| v.parse().ok()).unwrap_or(1)
+}
+
+/// The seeds of a test that has `n` of them: SOAK times as many, or (SOAK_PART=2/8) the second eighth of those, to run side by side.
+fn seeds(n: u64) -> Vec<u64> {
+    let all = 0..n * times() as u64;
+    let part = std::env::var("SOAK_PART").ok().and_then(|v| v.split_once('/').and_then(|(k, n)| Some((k.parse::<u64>().ok()?, n.parse::<u64>().ok()?))));
+    all.filter(|s| part.is_none_or(|(k, n)| s % n == k - 1)).collect()
 }
 
 struct Rnd(u64);
@@ -69,10 +78,10 @@ struct Chip {
 #[derive(Clone, Default)]
 struct Spi(Rc<RefCell<Chip>>);
 
-/// The channels' positions and the lists, the store, the APRS messages, the satellites, the logs, the name fonts and what the decoders
+/// The channels' positions and the lists, the store, the APRS messages, the satellites, the logs, what APRS keeps and what the decoders
 /// heard.
 fn ours(a: u32) -> bool {
-    (0x0D_2000..0x0D_5000).contains(&a) || (0x0D_8000..0x0F_C000).contains(&a) || (0x0F_E000..0x10_0000).contains(&a)
+    (0x0D_2000..0x0D_5000).contains(&a) || (0x0D_8000..0x0F_4000).contains(&a) || (0x3A_3000..0x3A_B000).contains(&a) || (0x0F_C000..0x10_0000).contains(&a)
 }
 
 impl Spi {
@@ -199,6 +208,7 @@ impl Radio {
     fn off(&mut self) {
         self.tx = None;
         self.spi.0.borrow_mut().keyed = false;
+        TX_ARMED.store(false, Relaxed);
     }
 
     /// Once round the main loop, dt ms after the last.
@@ -257,6 +267,7 @@ impl Radio {
                     } else {
                         (self.tx, self.live.tx_state, self.overs) = (Some(t), 1, self.overs + 1);
                         self.spi.0.borrow_mut().keyed = true;
+                        TX_ARMED.store(true, Relaxed); // (as `Rx::tx_on`: at once, not at the next tick)
                     }
                 }
                 Cmd::Tx(false) | Cmd::TxCut => {
@@ -428,7 +439,7 @@ const STARTS: [u32; 3] = [5_000, u32::MAX - 400_000, 0x7FFF_FFFF - 400_000];
 fn hours_of_random_keys_and_calls() {
     let _one = alone();
     let mut overs = 0;
-    for (i, seed) in (0..6 * times() as u64).enumerate() {
+    for (i, seed) in seeds(6).into_iter().map(|s| (s as usize, s)) {
         let mut r = Rnd(seed + 1);
         let mut o = Radio::on(Spi::new(), STARTS[i % 3]);
         o.pass(10, &mut r);
@@ -494,7 +505,7 @@ fn hours_of_random_keys_and_calls() {
         assert_eq!(o.spi.0.borrow().sectors[&0], calib);
         overs += o.overs;
     }
-    assert!(overs > 60 * times(), "{overs} overs");
+    assert!(overs > 10 * seeds(6).len() as u32, "{overs} overs");
 }
 
 fn session(o: &mut Radio) -> Session {
@@ -518,7 +529,7 @@ fn anything_at_all_over_the_cable() {
     let _one = alone();
     let kinds: Vec<u8> = (0x01..0x7F).filter(|&t| t != msg::REBOOT).collect();
     let usual = [msg::HELLO, msg::INFO, msg::READ, msg::WRITE, msg::DELETE, msg::USED, msg::READ_MANY, msg::WRITE_MANY, msg::STREAM, msg::LOG_READ, msg::SLOT, msg::BAUD, msg::KEY, msg::UI, msg::MORE, msg::STATE, msg::TUNE, msg::AUDIO, msg::DATA_READ, msg::DATA_WRITE, msg::CLOCK];
-    for (i, seed) in (0..6 * times() as u64).enumerate() {
+    for (i, seed) in seeds(6).into_iter().map(|s| (s as usize, s)) {
         let mut r = Rnd(seed + 101);
         let mut o = Radio::on(Spi::new(), STARTS[i % 3]);
         o.pass(10, &mut r);
@@ -633,7 +644,7 @@ fn anything_at_all_over_the_cable() {
 fn the_cable_keys_nothing() {
     let _one = alone();
     let (mut packets, mut pages) = (0, std::collections::BTreeSet::new());
-    for seed in 0..3 * times() as u64 {
+    for seed in seeds(3) {
         let mut r = Rnd(seed + 301);
         let mut o = Radio::on(Spi::new(), 5_000);
         o.app.set_value(Item::Region, 3);
@@ -708,13 +719,21 @@ fn the_cable_keys_nothing() {
         assert_eq!(o.overs, 0, "keyed with nobody at the radio");
         // and the radio could have: by its own PTT it does
         o.home(&mut r);
+        if o.app.scanning() {
+            // (a slot isn't set under a scan: SIDE2 stops it)
+            o.down(18);
+            o.pass(30, &mut r);
+            o.up(18);
+            o.pass(1100, &mut r);
+        }
         (set.aprs_mode, o.live) = (false, Live::new());
         o.app.set_all(&set);
         o.app.set_value(Item::Region, 3);
         o.pass(10, &mut r);
         // (145.500 FM, no tones, no shift, on the VFO)
         let p = [&[o.app.active() as u8, 0xBB][..], &14_550_000u32.to_le_bytes(), &[0; 10]].concat();
-        assert_eq!(ask(&mut o, &mut s, &mut at, msg::SLOT, &p).map(|a| a.0), Some(0));
+        let a = ask(&mut o, &mut s, &mut at, msg::SLOT, &p);
+        assert_eq!(a.as_ref().map(|a| a.0), Some(0), "{:?} on {:?}, scanning {}", a.as_ref().map(|a| String::from_utf8_lossy(&a.1).into_owned()), o.app.screen(), o.app.scanning());
         for _ in 0..20 {
             // (a page or a prompt closed first; one key-up in twelve is refused by this side)
             o.down(PTT);
@@ -725,8 +744,9 @@ fn the_cable_keys_nothing() {
         }
         assert!(o.overs > 0, "seed {seed}: {:?}, {:?}", o.app.screen(), o.app.slot(o.app.active()));
     }
-    assert!(packets > 20, "{packets} packets");
-    assert!(["Home", "Dtmf", "Text", "Edit", "Scan"].iter().all(|p| pages.contains(*p)), "{pages:?}");
+    assert!(packets as usize > 6 * seeds(3).len(), "{packets} packets");
+    // (a part has three seeds: too few to have been on each)
+    assert!(std::env::var("SOAK_PART").is_ok() || ["Home", "Dtmf", "Text", "Edit", "Scan"].iter().all(|p| pages.contains(*p)), "{pages:?}");
 }
 
 /// Power cut in the middle of any erase or program, again and again on the same flash: everything but the channel being
@@ -734,7 +754,7 @@ fn the_cable_keys_nothing() {
 #[test]
 fn power_cuts_lose_only_the_change_they_cut() {
     let _one = alone();
-    for seed in 0..4 * times() as u64 {
+    for seed in seeds(4) {
         let mut r = Rnd(seed + 201);
         let spi = Spi::new();
         let mut app = App::new();

@@ -16,7 +16,7 @@ use ferrite_ui::text::Buf;
 /// Its members' numbers, and what they were found for.
 #[derive(Clone, Copy)]
 pub(crate) struct Local {
-    nums: [u16; LOCAL_MAX],
+    pub nums: [u16; LOCAL_MAX],
     pub n: u8,
     /// The range's place in the list plus 1; 0: nothing found (off, or no position).
     range: u8,
@@ -78,8 +78,11 @@ pub(crate) fn tick(app: &mut App) {
         }
     }
     if !app.find_local() {
-        // (on the air, or without its page: again in a while)
+        // on the air, or without its page: again in SETTLE_MS, and nothing new to draw. (To v0.107 it asked again in every pass from
+        // then on, each with all of the screen drawn: a new version's pages were written 25 times slower.)
         (app.local.range, app.local.at, app.local.ver) = (range, here, !ver);
+        (app.local.seen, app.local.seen_at) = (ver, app.now);
+        return;
     }
     app.full |= matches!(app.cur().s, crate::Screen::Channels(_) | crate::Screen::Zones | crate::Screen::Home);
 }

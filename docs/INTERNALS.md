@@ -56,13 +56,15 @@ A change to a record's field order fails these tests (checked by swapping two fi
 
 ## SPI flash layout (layout 1)
 
+`app/src/flashmap.rs` has every address, and the firmware doesn't compile if two areas overlap or one is in the calibration or in the original firmware's data. The one exception is made on purpose: **what an install writes** is in one block since v0.109
+(the private v0.106), 0x343000-0x3D0FFF, and from 0x352000 on the original firmware had its voice prompts there. An installer asks before it replaces them.
+
 On the one radio read, 0x0C6000-0x0D5FFF, 0x0D8000-0x0FFFFF, 0x343000-0x351FFF and 0x3DD000-0x3FFFFF were free: outside every area stock and nicFW use (another radio may have data there from before: [RECOVERY.md](RECOVERY.md)), far from the factory
 calibration at 0x000000 and 0x001000. On a radio where the store's part isn't blank nothing is saved. The fonts' area is only written
-over the cable: `tools/rt880_flash.py` looks at it first, but the firmware itself doesn't, so another program on the cable has to.
+over the cable, and so are the screens' and the picture's: `tools/rt880_flash.py` looks at them first, but the firmware itself doesn't, so another program on the cable has to.
 
 | Sectors | What |
 |---|---|
-| 0x0C6000-0x0D1FFF | Screens that run from RAM, the third place (v0.96) |
 | 0x0D2000-0x0D3FFF | The channels' positions, 504 of 8 bytes in each sector (v0.96) |
 | 0x0D4000 | The range presets, HF mode's memory, the presets' skipped frequencies (v0.96) |
 | 0x0D5000 | Waypoints, 63 (v0.96; a radio with a GPS receiver) |
@@ -73,14 +75,15 @@ over the cable: `tools/rt880_flash.py` looks at it first, but the firmware itsel
 | 0x0EE000-0x0EFFFF | The satellites, two lists by turns (v0.96) |
 | 0x0F0000-0x0F1FFF | The event log (v0.57) |
 | 0x0F2000-0x0F3FFF | The slots' log (v0.49) |
-| 0x0F4000-0x0FBFFF | The fonts of the channel names (v0.67), the large digits (v0.72) and the help texts (v0.85, the page of the keys and more hints since v0.88): 27.1 KB of 32 |
 | 0x0FC000-0x0FDFFF | APRS: settings, contacts, quick messages, the stations heard; two copies by turns (v0.96) |
 | 0x0FE000-0x0FFFFF | The texts of long pages, and ACARS's blocks (v0.96) |
-| 0x343000-0x351FFF | Screens that run from RAM, the second place (v0.96) |
-| 0x3DD000-0x3FEFFF | The same, the first place: their table, then the screens, then the pixels of three text fonts (v0.96) |
+| 0x343000-0x3A2FFF | Screens that run from RAM: their table, then the screens, then the pixels of three text fonts: 231 KB of 384 |
+| 0x3A3000-0x3AAFFF | The fonts of the channel names (v0.67), the large digits (v0.72) and the help texts (v0.85, the page of the keys and more hints since v0.88): 29.7 KB of 32 |
+| 0x3AB000-0x3D0FFF | The boot picture (v0.109), 153,640 bytes in Ferrite's layout |
+| 0x3D1000-0x3FEFFF | Not used. v0.96 had screens in 0x3DD000-0x3FEFFF, 0x343000-0x351FFF and 0x0C6000-0x0D1FFF and its fonts at 0x0F4000-0x0FBFFF; what it left there stays |
 
 Each of v0.96's areas has a head of its own and is written only when it is blank or already this firmware's. Anything else there is left alone, and what belongs there isn't
-kept. An older version knows nothing of them and leaves them. The reset (MENU 0 9 7 2) empties all but the fonts and the screens.
+kept. An older version knows nothing of them and leaves them. The reset (MENU 0 9 7 2) empties all but the fonts and the screens; the boot picture goes with it.
 
 - **Slots** are 64 bytes: a state byte (empty, in use, deleted), the length, then Ferrite's record (a channel is 41 bytes, a zone 26). Slot 0 of each sector is its header.
 - **Writes:** a record into an empty slot is programmed in place, with no erase. Any other change rewrites the sector through the scratch: the new copy, its marker last; then the sector erased and copied back; then the scratch marked done. A rewrite cut short is finished at the next start. A delete clears one byte.
@@ -93,7 +96,7 @@ kept. An older version knows nothing of them and leaves them. The reset (MENU 0 
   active slot and the antenna connector. It is saved 5 s after the slots settle, and before a REBOOT. Since v0.49 it
   goes to a log of 64 records in two sectors of its own: one erase in 32 saves, and the settings' sector left alone.
 - **Watch on Zones** (v0.60, MENU 0 1 1): the app makes one list from the slots' zones (at most 64 channels a slot) and
-  the receiver looks at each in turn, as long as a scan's step (some 80 ms). Each frequency is looked at once: an
+  the receiver looks at each in turn, as long as a scan's step (some 80 ms; since v0.109 some 20 to 30 when its noise says that it is empty). Each frequency is looked at once: an
   untoned channel hears whatever is there, so toned ones on its frequency are left out. So are channels marked Skip and
   muted or off slots. A slot's own channel is always its own card's (v0.61); the rest of a zone two slots share is the
   active slot's. The slot that hears something goes to that channel
@@ -111,7 +114,7 @@ kept. An older version knows nothing of them and leaves them. The reset (MENU 0 
 
 ## Screens that run from RAM
 
-Since v0.96 (the private v0.89) nearly every screen's code, in 76 parts, isn't in the MCU's flash but on the SPI flash. The one that is opened is copied into 4 KB of RAM that nothing
+Since v0.96 (the private v0.89) nearly every screen's code, in 77 parts, isn't in the MCU's flash but on the SPI flash. The one that is opened is copied into 4 KB of RAM that nothing
 else uses (0x2000B000-0x2000BFFF, above the stack) and runs there. It takes under 10 ms.
 
 - **What needs none of it:** the start, home, tuning, receiving, transmitting, the menus' lists, the cable's reads, and the next install. A setting's value is changed on such a part, and the cable's writes run from one.
@@ -120,8 +123,8 @@ else uses (0x2000B000-0x2000BFFF, above the stack) and runs there. It takes unde
 - **Never while transmitting:** then none is loaded and none runs. PTT over such a screen shows Transmit, which is in the MCU's flash.
 - **Built** by `tools/pages.py`: it reads the table of screens in `app/src/overlay.rs`, links their code apart, and stops the build if anything but App's own dispatchers refers to it, an address in it is wrong, an
   interrupt could reach a part, the loader or the SPI flash, or something could keep a pointer into a part that is gone. `tools/test_pages.py` breaks each of these rules in the finished build and has to see it found.
-- **Where:** the first place begins with the table, 16 bytes a part: the image's CRC-32, the part's own, where it is, how long. What doesn't fit goes to the second place, then the third, each behind a mark of its own
-  (`RT880PG2`). An installer looks at each place the file has something for before it writes any.
+- **Where:** 0x343000, 384 KB. It begins with the table, 16 bytes a part: the image's CRC-32, the part's own, where it is, how long. The fonts have the 32 KB after it. v0.96 had three places; the tools still read its file and install it there.
+  An installer looks at the place before anything is changed, when a version of this firmware is running: blank or this firmware's own, and it goes on; else it asks, once for the screens and the fonts together.
 - **Installed** after the image and the fonts, from the same file. An install cut short is finished with `rt880_flash.py PORT FILE --fonts`, or RT880 Console's "Write what is missing". An older installer refuses the file, before it changes anything.
 - **The stack** has the rest of the RAM, about 23 KB. Its deepest use is worked out by `tools/stack_report.py`, and the radio restarts with "out of stack" if it ever gets into the last 4 KB.
 

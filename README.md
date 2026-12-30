@@ -18,6 +18,8 @@ doesn't support it: please don't take its faults to them. What is known of the R
 - **Transmitting is switched off in this release.** Not because it doesn't work: see [below](#why-it-doesnt-transmit).
 - **Your factory calibration and the stock bootloader are never written.** So you can go back to Radtel's firmware: V1.16 was put back on
   one radio and works, and this firmware went on again after it. Do it the way [RECOVERY.md](docs/RECOVERY.md) says, with PTT held at switch-on. Your stock channels stay in the radio but aren't read: this firmware keeps its own.
+- **From v0.109 on it takes the place of the original firmware's voice prompts.** This firmware doesn't use them; without them the original one says nothing, or noise. The installer asks first and saves them on your computer:
+  **keep that file.** It goes back in before you return to the original firmware ([RECOVERY.md](docs/RECOVERY.md)). Putting it back has been tried in an emulator, not on a radio yet.
 - No warranty of any kind. It's free, for noncommercial use ([LICENSE.md](LICENSE.md)).
 
 ## What it does
@@ -27,6 +29,8 @@ doesn't support it: please don't take its faults to them. What is known of the R
 | Receive FM and NFM, squelch, CTCSS, DCS, DTMF decoding, S-meter | Daily use |
 | FM broadcast with RDS | Daily use |
 | Watch over three slots, scan, monitor, mute, band scope with waterfall, frequency counter, tone search | Used on the radio |
+| **[New in v0.109](CHANGELOG.md)**: much faster scans and Watch on Zones | Timed on the radio: 14 channels a second before, 52 now. No real call caught with it yet, only made-up ones |
+| [A picture of your own at the start](docs/SYSTEM.md), v0.109 | Sent to the radio and read back the same |
 | **[New in v0.96](CHANGELOG.md)** | **Much of it has only been opened on the radio and tested on a PC** |
 | [Pager](docs/DECODERS.md) (POCSAG 512, 1200, 2400) and Morse IDs, read off the air | Test signals: 48 of 48 pages, 2 of 2 IDs. No other radio's yet |
 | [ACARS](docs/DECODERS.md) | Built; not tried on the radio |
@@ -90,7 +94,7 @@ Nothing here says the radio meets any standard, with this firmware or without it
 - **Nothing sent over the cable makes it transmit,** with one exception in the build that transmits: a message Console writes goes out when APRS mode is on.
   APRS mode is also the one thing that transmits with nobody at PTT. It is off until you turn it on, and sends nothing without a callsign.
 - **A crash** turns the transmitter off and restarts the radio.
-- **It writes only its own part of the flash memory.** Where that holds data it doesn't know, it saves nothing there, and the installer leaves it alone and says so.
+- **It writes only its own part of the flash memory.** Where that holds data it doesn't know, the firmware saves nothing, and the installer asks before it replaces it, and saves a copy first.
 - **The screens' code on the flash memory is checked each time** before it runs: a damaged or foreign one is never run, and the screen says "Page missing".
 
 ## Layout

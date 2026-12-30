@@ -7,7 +7,7 @@
 //! The Listener follows ferrite-app's (uistate.rs): the same line format, rows and limits.
 use crate::draw::{head_text, Draw};
 use ferrite_ui::panel::Panel;
-use crate::labels::word;
+use crate::screens;
 use crate::menu;
 use crate::model::*;
 use crate::{home, App, Screen};
@@ -74,71 +74,6 @@ fn key_text(k: &str) -> &str {
         "\x18\x19" => "▲▼",
         k => k,
     }
-}
-
-fn screen_id(s: Screen) -> &'static str {
-    let l = match s {
-        Screen::Home | Screen::Cable => const { word("Home") },
-        Screen::Quick => const { word("Quick") },
-        Screen::More => const { word("More") },
-        Screen::Group(_) => const { word("Group") },
-        Screen::Edit(_) => const { word("Edit") },
-        Screen::Entry => const { word("Entry") },
-        Screen::Zones => const { word("Zones") },
-        Screen::Channels(_) => const { word("Channels") },
-        Screen::Zone(_) => const { word("Zone") },
-        Screen::Confirm => const { word("Confirm") },
-        Screen::Dtmf => const { word("Dtmf") },
-        Screen::DtmfMems => const { word("DtmfMems") },
-        Screen::Events | Screen::Event => const { word("Log") },
-        Screen::Msgs | Screen::Msg => const { word("Msgs") },
-        Screen::Heard | Screen::Station => const { word("Heard") },
-        Screen::Acars | Screen::AcarsMsg => const { word("ACARS") },
-        Screen::Traffic => const { word("Traffic") },
-        Screen::Contacts => const { word("Contacts") },
-        Screen::Sent => const { word("Sent") },
-        Screen::Scan => const { word("Scan") },
-        Screen::Hits => const { word("Hits") },
-        Screen::Ranges => const { word("Ranges") },
-        Screen::Range(_) => const { word("Range") },
-        Screen::Skips => const { word("Skips") },
-        Screen::Lists | Screen::Near => const { word("Local") },
-        Screen::Status => const { word("Status") },
-        Screen::About => const { word("About") },
-        Screen::KeyTest => const { word("KeyTest") },
-        Screen::Help => const { word("Help") },
-        Screen::Tones => const { word("Tones") },
-        Screen::Counter => const { word("Counter") },
-        Screen::Emergency => const { word("Emergency") },
-        Screen::Scope => const { word("Scope") },
-        Screen::ToneSearch => const { word("ToneSearch") },
-        Screen::Fox => const { word("Fox hunt") },
-        Screen::Hf => const { word("HF") },
-        Screen::HfRecent => const { word("HF recent") },
-        Screen::ChEdit => const { word("ChEdit") },
-        Screen::Text => const { word("Text") },
-        Screen::QuickMsgs => const { word("Quick messages") },
-        Screen::Save => const { word("Save") },
-        Screen::Tx => const { word("Transmit") },
-        Screen::PosEntry | Screen::AprsIn | Screen::AprsHeard | Screen::AprsTraffic | Screen::AprsOut | Screen::AprsBeacon | Screen::AprsTake | Screen::AprsKeep | Screen::AprsDo | Screen::AprsAsk | Screen::AprsDigi | Screen::StationTop => const { word("PosEntry") },
-        Screen::Crossband | Screen::Repeat => const { word("Crossband") },
-        Screen::Smart => const { word("Smart beacon") },
-        Screen::Sats => const { word("SatList") },
-        Screen::SatPass => const { word("SatPass") },
-        Screen::SatPoint => const { word("SatPoint") },
-        Screen::SatOpts => const { word("SatOptions") },
-        Screen::SatAlarm => const { word("SatAlarm") },
-        Screen::GpsPos => const { word("Position") },
-        Screen::GpsSky => const { word("Satellites") },
-        Screen::Waypoints => const { word("Waypoints") },
-        Screen::GoTo => const { word("Go to") },
-        Screen::WpOpts => const { word("Options") },
-        Screen::GpsRx => const { word("Receiver") },
-        Screen::Permit => const { word("Talk permit") },
-        Screen::Pin(_) => const { word("PIN") },
-        Screen::Alert => const { word("Alert") },
-    };
-    l.get()
 }
 
 /// The readback's lines from `from` on, each to `put` until it takes no more: the one to go on from then, None after the
@@ -228,7 +163,7 @@ fn structured(app: &App, i: usize, l: &mut Line) -> bool {
     match i {
         0 => {
             l.push(b"screen ");
-            l.push(screen_id(s).as_bytes());
+            l.push(screens::about(s).id.get().as_bytes());
             l.push(b" ");
             q(l, if app.name().is_empty() { b"Home" } else { app.name().as_bytes() });
             kq(l, "title", app.title());
@@ -243,6 +178,9 @@ fn structured(app: &App, i: usize, l: &mut Line) -> bool {
             let letter = [b'A' + app.sent_slot()];
             kq(l, "keyed", if app.keyed() { &letter } else { b"-" });
             kn(l, "remote", 0);
+            if app.pic.get() != 0 {
+                l.push(b" picture=1"); // BOOT-20: the owner's picture is over the screen named above
+            }
             kn(l, "heat", app.over.heat());
             kn(l, "theme", app.vals[Item::Theme as usize] as i32);
             true

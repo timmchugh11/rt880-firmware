@@ -777,6 +777,14 @@ fn text(b: &[u8]) -> String {
     String::from_utf8_lossy(b).into_owned()
 }
 
+/// A message page's Check, and where the words after it begin (its value goes over two lines when it has the parity in it, the
+/// second drawn first).
+fn checked(w: &[String]) -> (String, usize) {
+    let at = w.iter().position(|s| s == "Check").unwrap() + 1;
+    let two = w[at].starts_with("mode ");
+    (w[at + two as usize].clone(), at + 1 + two as usize)
+}
+
 /// What Ferrite says a message is: its label's meaning, or a data report's kind.
 fn means(m: &Msg, t: &[u8]) -> String {
     match data_kind(m.label, t) {
@@ -957,7 +965,17 @@ fn acars_messages_are_joined_as_ferrites() {
             r.run((1 + rnd(13)) * 1000);
             let old = sent.iter().rev().take(4).find(|s| r.now / 1000 - s.1 < 55).map(|s| s.0.clone());
             let b = match rnd(6) {
-                0 if old.is_some() => old.unwrap(),
+                // (now and then the copy is damaged, in its text or its check: ACARS-2.6)
+                0 if old.is_some() => {
+                    let mut b = old.unwrap();
+                    let n = b.len() - 1;
+                    match rnd(4) {
+                        0 => b[n - 1] ^= 0x5A,
+                        1 => (0..1 + rnd(3) as usize).for_each(|k| b[n - 5 - k] ^= 1),
+                        _ => {}
+                    }
+                    b
+                }
                 1 | 2 => frame(&Fields { mode: b'2', reg: b"QA-XYZ", ack: NAK, label: *b"Q0", block: b'0' + rnd(10) as u8, msgno: &[b'S', b'0' + rnd(10) as u8, b'1', b'A'], flight: b"QQ0001", ..Default::default() }, rnd(9) == 0),
                 _ => {
                     let who = rnd(2) as usize;
@@ -966,7 +984,9 @@ fn acars_messages_are_joined_as_ferrites() {
                     let no = [b'M', b'0', b'0' + n.1 % 10, n.0];
                     let up = who == 1;
                     let f = Fields { mode: b'2', reg: if up { b"QA-UP" } else { b"QA-DN" }, ack: NAK, label: *b"H1", block: if up { b'A' + rnd(26) as u8 } else { b'0' + rnd(10) as u8 }, msgno: if up { b"" } else { &no }, flight: if up { b"" } else { b"QQ0777" }, text: body.as_bytes(), more };
-                    let b = frame(&f, rnd(9) == 0);
+                    // (Ferrite puts two messages together at a time, this radio any number: so an aircraft's last block isn't damaged,
+                    // which would leave its message open beside the next)
+                    let b = frame(&f, rnd(9) == 0 && (up || more || n.0 == b'A'));
                     // the next block's letter, now and then one skipped
                     *n = if more { (n.0 + 1 + (rnd(8) == 0) as u8, n.1) } else { (b'A', n.1 + 1) };
                     b
@@ -1006,11 +1026,11 @@ fn acars_messages_are_joined_as_ferrites() {
             // the text's lines, all of them scrolled through
             let (mut w, mut lines) = (r.all_words(), Vec::new());
             let val = |w: &[String], name: &str| w[w.iter().position(|s| s == name).unwrap() + 1].clone();
-            let (from, no, heard, check) = (val(&w, "From"), val(&w, "Message"), val(&w, "Heard"), val(&w, "Check"));
+            let (from, no, heard, check) = (val(&w, "From"), val(&w, "Message"), val(&w, "Heard"), checked(&w).0);
             let reg = w.iter().find(|s| s.starts_with("QA-")).unwrap().clone();
             let sel = r.app.sel();
             loop {
-                let at = w.iter().position(|s| s == "Check").unwrap() + 2;
+                let at = checked(&w).1;
                 let end = w.iter().rposition(|s| s == "Next").unwrap(); // (the hints: the arrows are drawn)
                 let now: Vec<String> = w[at..end].to_vec();
                 if lines.is_empty() { lines = now } else { lines.push(now.last().unwrap().clone()) }
@@ -1031,6 +1051,59 @@ fn acars_messages_are_joined_as_ferrites() {
     }
     println!("{joined} messages of several blocks, {again} rows of repeats, {gaps} with blocks missing");
     assert!(joined > 200 && again > 50 && gaps > 100);
+}
+
+/// ACARS-2.6 (ferrite#853): an aircraft's block heard twice, once or both times damaged: one row, the better one's, whichever
+/// came first. Another message number, one after a minute and a ground station's are rows of their own.
+#[test]
+fn acars_bad_copies_make_one_row() {
+    let _t = drawing();
+    let down = Fields { mode: b'2', reg: b"QA-XYZ", ack: NAK, label: *b"10", block: b'3', msgno: b"M01A", flight: b"QQ0001", text: b"POSITION AND WEATHER", more: false };
+    let damaged = |f: &Fields, n: usize| {
+        let mut b = frame(f, false);
+        (30..30 + n).for_each(|i| b[i] ^= 1);
+        b
+    };
+    let good = frame(&down, false);
+    let check = |r: &mut Radio| {
+        r.tap(Key::Menu);
+        let w = r.all_words();
+        r.tap(Key::Exit);
+        checked(&w).0
+    };
+    let on = || {
+        let mut r = Radio::on(Spi(Rc::new(RefCell::new((vec![0xFF; 4 << 20], None)))));
+        r.menu("038");
+        r
+    };
+    let mut r = on();
+    r.acars(&damaged(&down, 3));
+    assert!(check(&mut r).starts_with("CRC bad"));
+    r.acars(&good);
+    assert_eq!(r.app.acars_rows(), 1);
+    assert!(check(&mut r).starts_with("CRC ok"));
+    r.acars(&damaged(&down, 1));
+    assert_eq!(r.app.acars_rows(), 1);
+    assert!(check(&mut r).starts_with("CRC ok"), "the good one stays");
+    // two bad ones: the one with fewer wrong characters
+    for (a, b) in [(3, 1), (1, 3)] {
+        let mut r = on();
+        r.acars(&damaged(&down, a));
+        let one = r.all_words();
+        r.acars(&damaged(&down, b));
+        assert_eq!((r.app.acars_rows(), r.all_words() == one), (1, a == 1), "{a} {b}");
+    }
+    // not copies
+    let mut r = on();
+    r.acars(&damaged(&down, 1));
+    r.acars(&damaged(&Fields { msgno: b"M02A", ..down }, 1));
+    r.run(61_000);
+    r.acars(&damaged(&down, 3));
+    assert_eq!(r.app.acars_rows(), 3);
+    let up = Fields { block: b'A', msgno: b"", flight: b"", text: b"UPLINK FOR THE FLIGHT DECK", ..down };
+    let mut r = on();
+    (1..3).for_each(|n| r.acars(&damaged(&up, n)));
+    assert_eq!(r.app.acars_rows(), 2);
 }
 
 /// Whether ▼ scrolled the page (a single message goes round to itself).

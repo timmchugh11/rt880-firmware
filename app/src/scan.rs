@@ -10,14 +10,16 @@
 //! two, then the channels flagged Priority. As Ferrite does it, during a call too, and this radio has one receiver: the
 //! sound has a gap each time, by the scan's times about 0.15 s for one channel, 0.08 s more for each other, and as long
 //! as the call's own tone takes to be heard again (Off in the menu, or no priority channels: none). Only the receiver
-//! goes there ([`crate::App::scan_look`]); the slot stays where it is unless something is heard.
+//! goes there ([`crate::App::scan_look`]); the slot stays where it is unless something is heard. The scan goes on from where it
+//! was then, first back to a call it left (Ferrite's `back`): a busy priority channel doesn't keep it from the rest of a long
+//! list. One skipped with \* or # isn't looked at.
 //!
-//! **Scan inputs (SCAN-22, 0 1 6 3):** a channel whose transmit frequency isn't its receive one is listened to there too,
+//! **Scan inputs (SCAN-22, 0 1 7 3):** a channel whose transmit frequency isn't its receive one is listened to there too,
 //! right after, by the same look with the slot reversed. Heard there, the slot stays on the channel and its receiver on the
 //! input.
 //!
 //! **Skips:** \* leaves a hit out of this scan (SCAN-11, up to 8 of them, as Ferrite's `NUISANCE`; MENU 0 1 5 lists them),
-//! # for good: the channel's Skip flag, or the preset's own list (SCAN-17).
+//! # for good: the channel's Skip flag, or the preset's own list (SCAN-17). With nothing left the scan ends where it began.
 //!
 //! **Hits (SCAN-23):** the last 16, how often each stopped the scan, how long the last time lasted; MENU lists them.
 use crate::digits::{DIG_28, DIG_46};
@@ -89,6 +91,8 @@ pub(crate) struct Scan {
     /// The priority channels' numbers (0xFFFF none), and when they were last looked at.
     pub prio: [u16; PRIO_MAX],
     prio_at: u32,
+    /// A priority channel's call took the scan from another: `at` and `pos` are still that one's, and it is next.
+    again: bool,
     /// The look going on: at which of them, since when, and the slot as it would be there.
     pub look: Option<(u8, u32, Slot)>,
     /// Where the slot was when the scan started (SCAN-6: stopped between hits, it goes back).
@@ -129,6 +133,7 @@ impl Scan {
             second: 0,
             prio: [u16::MAX; PRIO_MAX],
             prio_at: 0,
+            again: false,
             look: None,
             from: Slot { f: 0, mode: 0, sq: 0, power: 0, tone: 0, rx_tone: 0, offset: 0, split: false, reverse: false, step: 0, chan: None, local: false, marks: 0 },
         }
@@ -214,11 +219,11 @@ const VERDICT_MS: u32 = 2500;
 /// gives it a second) would leave the call unheard. Ferrite's longest wait for a tone, after the retune's settle.
 const LOOK_MS: u32 = TONE_WAIT_DCS_MS + 50;
 
-/// A VFO scan's range: the band plan's piece the slot is in (PMR446, 2 m, 70 cm, airband, marine), else 1 MHz
-/// either side, inside what BK-A receives.
+/// A VFO scan's range: the band plan's piece the slot is in (PMR446 from its first channel, 2 m, 70 cm, airband,
+/// marine), else 1 MHz either side, inside what BK-A receives.
 fn range(f: u32) -> (u32, u32) {
     const PLAN: [(u32, u32); 6] = [
-        (44_600_000, 44_620_000),
+        (44_600_625, 44_620_000),
         (14_400_000, 14_600_000),
         (43_000_000, 44_000_000),
         (11_800_000, 13_700_000),
@@ -325,7 +330,9 @@ fn preset(app: &mut App, i: u8) {
     if !bk_receives(f, p.mode) || si_receives(f, p.mode) {
         return app.note("No scan here", "the broadcast receiver");
     }
-    crate::chans::to_vfo(app, a, f);
+    if !crate::chans::to_vfo(app, a, f) {
+        return;
+    }
     let step = ferrite_app::slot::STEPS[p.step as usize % ferrite_app::slot::STEPS.len()].0;
     app.slots[k].mode = p.mode;
     if let Some(n) = app.slots[k].steps().iter().find(|&&n| STEP_F[n as usize] == step) {
@@ -338,7 +345,10 @@ fn preset(app: &mut App, i: u8) {
 fn run(app: &mut App, s: Scan) {
     let a = app.active;
     let sl = app.slots[a as usize];
-    app.scan = Scan { on: true, from: sl, f: sl.f, since: app.now, prio_at: app.now, up: !app.set.scan_down, ..s };
+    // (from where a call has the slot, but back to its own)
+    let from = *app.own_slot(a as usize);
+    app.zw.back[a as usize] = None;
+    app.scan = Scan { on: true, from, f: sl.f, since: app.now, prio_at: app.now, up: !app.set.scan_down, ..s };
     app.trail.fill(0);
     priorities(app);
     // a latched monitor would hold the receiver open on every step
@@ -348,7 +358,7 @@ fn run(app: &mut App, s: Scan) {
     next(app);
 }
 
-/// SCAN-6: SIDE2 stops: the slot goes to the last hit, or with Return to Start (0 1 6 4) back where it was.
+/// SCAN-6: SIDE2 stops: the slot goes to the last hit, or with Return to Start (0 1 7 4) back where it was.
 pub(crate) fn stop(app: &mut App) {
     let to = hit_at(app, 0).filter(|_| app.set.scan_return_hit);
     end(app, to);
@@ -426,15 +436,20 @@ fn last(app: &App) -> Option<Hit> {
 /// SCAN-11: \* leaves the hit, and this scan doesn't stop there again.
 pub(crate) fn skip(app: &mut App) {
     let Some(h) = last(app) else { return app.note("Nothing to skip", "") };
-    let s = &mut app.scan;
-    s.skipped = s.skipped.saturating_add(1);
+    app.scan.skipped = app.scan.skipped.saturating_add(1);
+    leave_out(app, &h);
+    app.note("Skipped", "for this scan");
+    go_on(app);
+}
+
+/// `h` among this scan's skips.
+fn leave_out(app: &mut App, h: &Hit) {
     let it = if h.chan != u16::MAX { SKIP_CHAN | h.chan as u32 } else { h.f };
+    let s = &mut app.scan;
     let n = s.kept();
     if n < SKIPS && !s.skips.contains(&it) {
         s.skips[n] = it;
     }
-    app.note("Skipped", "for this scan");
-    go_on(app);
 }
 
 fn go_on(app: &mut App) {
@@ -454,6 +469,9 @@ fn skip_always(app: &mut App) {
         c.set_scan(1); // Skip alone: a record with Priority too reads as Priority
         if !crate::chans::put(app, c) {
             return;
+        }
+        if app.scan.prio.contains(&h.chan) {
+            leave_out(app, &h); // the flag alone doesn't keep its looks away
         }
         ferrite_app::slot::chan_label(c.num, &mut l);
         l.push(b" skipped");
@@ -489,13 +507,21 @@ fn zone_key(app: &mut App, d: u8) {
     app.part = true;
 }
 
+/// Nothing left to stop on: every channel skipped, or every frequency of its range. The scan ends, back where it started
+/// (a hit just skipped isn't gone to).
+fn none_left(app: &mut App) {
+    end(app, None);
+    app.note("Nothing to scan", "all skipped");
+}
+
 /// The next channel of its zones: past those marked Skip (CHAN-4) and this scan's skips. None: there is none.
 fn next_chan(app: &mut App) -> Option<u16> {
     let sets = app.scan.sets();
     let total: usize = (0..sets).map(|k| app.zlen(app.scan.set(k))).sum();
-    for _ in 0..total {
+    for _ in 0..=total {
         let s = app.scan;
-        let (mut at, mut pos) = (s.at.min(sets - 1), s.pos as i32 + if s.up { 1 } else { -1 });
+        let by = if core::mem::take(&mut app.scan.again) { 0 } else if s.up { 1 } else { -1 };
+        let (mut at, mut pos) = (s.at.min(sets - 1), s.pos as i32 + by);
         if !(0..app.zlen(s.set(at)) as i32).contains(&pos) {
             for _ in 0..sets {
                 at = if s.up { (at + 1) % sets } else { (at + sets - 1) % sets };
@@ -514,24 +540,29 @@ fn next_chan(app: &mut App) -> Option<u16> {
     None
 }
 
-/// The next frequency of its range by its step, past what no receiver here takes, the preset's skips and this scan's.
+/// The next frequency of its range by its step, counted from the range's start as Ferrite counts them (its `range_pos`): from a
+/// frequency between two steps, on to the range's own, not all of the way beside them. Past what no receiver here takes, the preset's skips and this scan's.
 fn next_f(app: &App) -> Option<u32> {
     let s = &app.scan;
     let mode = app.slots[app.active as usize].mode;
     let mut f = s.f;
-    // (the longest gap in what BK-A tunes, 180 MHz, by the smallest step a range is worth: more is no scan)
-    for _ in 0..100_000 {
+    // once round, all of it (at the most the longest gap in what BK-A tunes, 180 MHz, by the smallest step a range is
+    // worth: more is no scan)
+    for _ in 0..=((s.hi - s.lo) / s.step).min(100_000) {
         f = if s.step == STEP_833 {
             // the airband's channels, round the range
             match stepped(f, s.step, if s.up { 1 } else { -1 }) {
                 f if f >= s.hi => stepped(s.lo, s.step, 0),
-                f if f < s.lo => stepped(s.hi, s.step, -1),
+                f if f < s.lo => match stepped(s.hi, s.step, 0) {
+                    last if last < s.hi => last,
+                    past => stepped(past, s.step, -1),
+                },
                 f => f,
             }
         } else {
-            let span = (s.hi - s.lo).div_ceil(s.step).max(1) * s.step;
-            let off = f.saturating_sub(s.lo) % span;
-            s.lo + if s.up { (off + s.step) % span } else { (off + span - s.step) % span }
+            let n = (s.hi - s.lo).div_ceil(s.step).max(1);
+            let at = f.saturating_sub(s.lo) / s.step % n;
+            s.lo + (at + if s.up { 1 } else { n - 1 }) % n * s.step
         };
         if bk_receives(f, mode) && !s.skips.contains(&f) && !(s.preset != NO_PRESET && app.store.preset_skipped(s.preset, f)) {
             return Some(f);
@@ -545,14 +576,11 @@ fn next(app: &mut App) {
     let a = app.active;
     (app.scan.look, app.scan.hit) = (None, false);
     if app.scan.chans {
-        if let Some(num) = next_chan(app) {
-            crate::chans::tune(app, a, num);
-        } else if app.scan.sets() == 1 && app.zlen(app.scan.zone) == 0 {
-            return stop(app);
-        }
+        let Some(num) = next_chan(app) else { return none_left(app) };
+        crate::chans::tune(app, a, num);
         app.scan.f = app.slots[a as usize].f;
     } else {
-        let Some(f) = next_f(app) else { return stop(app) };
+        let Some(f) = next_f(app) else { return none_left(app) };
         app.scan.f = f;
         app.slots[a as usize].f = f;
         let mode = app.slots[a as usize].mode;
@@ -626,7 +654,7 @@ fn look(app: &mut App, k: u8) -> bool {
         }
         let Some(c) = app.store.get(n) else { continue };
         let sl = crate::chans::slot_on(&here, app.own_sq[a], &c).air();
-        let skip = c.flags & FLAG_SKIP != 0 && c.zone == app.scan.zone;
+        let skip = c.flags & FLAG_SKIP != 0 && c.zone == app.scan.zone || app.scan.skips.contains(&(SKIP_CHAN | n as u32));
         if skip || !bk_receives(sl.f, sl.mode) || (sl.f, sl.rx_tone) == (here.air().f, here.air().rx_tone) {
             continue;
         }
@@ -688,14 +716,11 @@ pub(crate) fn tick(app: &mut App) {
                 app.scan.f = sl.f;
                 hit(app);
             }
-            // heard: a hit there, and the scan goes on from there when it is one of its zones'
+            // heard: a hit there; the scan's own place stays
             Some(true) => {
                 let n = app.scan.prio[k as usize];
                 app.scan.look = None;
-                let s = app.scan;
-                if let Some((k, p)) = (0..s.sets()).find_map(|k| app.zpos(s.set(k), n).map(|p| (k, p))) {
-                    (app.scan.at, app.scan.pos) = (k, p as u16);
-                }
+                app.scan.again |= app.scan.hit;
                 crate::chans::tune(app, app.active, n);
                 app.scan.f = app.slots[app.active as usize].f;
                 hit(app);
@@ -806,8 +831,8 @@ fn hits_key(app: &mut App, ev: Ev) {
                 end(app, Some(h));
             } else if h.chan != u16::MAX {
                 crate::chans::tune(app, app.active, h.chan);
-            } else {
-                crate::chans::to_vfo(app, app.active, h.f);
+            } else if !crate::chans::to_vfo(app, app.active, h.f) {
+                return;
             }
             if save {
                 crate::save::open(app, false);

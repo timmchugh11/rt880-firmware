@@ -36,6 +36,8 @@ struct Chip {
     sectors: BTreeMap<u32, Vec<u8>>,
     ops: u32,
     cut: Option<u32>,
+    /// The one write that fails, the power staying on.
+    bad: Option<u32>,
     /// Writes in the satellites' area.
     sat_ops: u32,
 }
@@ -49,7 +51,7 @@ impl Spi {
         assert!(OURS.contains(&a), "{a:#x}");
         c.ops += 1;
         c.sat_ops += AREA.contains(&a) as u32;
-        if c.cut.is_some_and(|n| c.ops > n) {
+        if c.cut.is_some_and(|n| c.ops > n) || c.bad == Some(c.ops) {
             return Err(FAULT);
         }
         f(c.sectors.entry(a & !(SECTOR - 1)).or_insert_with(|| vec![0xFF; SECTOR as usize]));
@@ -60,6 +62,12 @@ impl Spi {
     fn cut_in(&self, n: Option<u32>) {
         let mut c = self.0.borrow_mut();
         c.cut = n.map(|n| c.ops + n);
+    }
+
+    /// The write after the next `n` fails, and only that one.
+    fn bad_in(&self, n: u32) {
+        let mut c = self.0.borrow_mut();
+        c.bad = Some(c.ops + n + 1);
     }
 
     fn copy(&self) -> Spi {
@@ -648,6 +656,243 @@ fn a_full_list() {
     assert_eq!(r.read(), small);
 }
 
+/// A list of 32 with these many transponders each, as records.
+fn many(tps: impl Fn(usize) -> u8) -> Vec<Vec<u8>> {
+    (0..32).map(|k| one_of(k as u32, tps(k))).collect()
+}
+
+fn one_of(k: u32, tps: u8) -> Vec<u8> {
+    let mut s = sats()[k as usize % 6];
+    (s.id, s.ntp) = (1000 + k, tps);
+    (1..tps as usize).for_each(|i| s.tps[i] = s.tps[0]);
+    enc(&s)
+}
+
+/// One record written by itself: the status, and a refusal's words.
+fn write_one(r: &mut Radio, k: u16, b: &[u8]) -> (u8, String) {
+    let (s, why) = r.ask(msg::WRITE_MANY, &[vec![what::SAT], rec(k, b)].concat());
+    (s, String::from_utf8_lossy(&why[1..]).into())
+}
+
+fn write_all(r: &mut Radio, l: &[Vec<u8>]) {
+    sync(l, &INFO.encode()).iter().for_each(|f| assert_eq!(r.ask(msg::WRITE_MANY, f).0, 0));
+}
+
+/// What it has now, five seconds later, and after a restart: the same each time.
+fn stays(r: &mut Radio, want: &[(u16, Vec<u8>)], what: &str) {
+    let info = vec![(0, INFO.encode().to_vec())];
+    r.run(5_000);
+    let now = r.read();
+    assert_eq!((now.0.len(), &now.1), (want.len(), &info), "{what}");
+    assert!(now.0 == want, "{what}");
+    r.run(5_000);
+    assert!(Radio::on(r.spi.copy()).read() == now, "{what}: after a restart");
+}
+
+const NO_ROOM: &str = "no room: fewer satellites or transponders";
+
+/// A satellite that is refused changes nothing: not the one in its place, not the others, not what was sent just before it. (To
+/// v0.108 the one in its place was gone two seconds later.)
+#[test]
+fn a_refused_satellite_changes_nothing() {
+    let places = |l: &[Vec<u8>]| l.iter().cloned().enumerate().map(|(k, b)| (k as u16, b)).collect::<Vec<_>>();
+    let no = (Status::Invalid as u8, NO_ROOM.to_string());
+    // full: 128 transponders among 32 is all there is room for
+    let full = many(|_| 4);
+    let mut r = Radio::new();
+    write_all(&mut r, &full);
+    for k in [0, 5, 31] {
+        let n = r.spi.sat_ops();
+        assert_eq!(write_one(&mut r, k, &one_of(k as u32, 5)), no);
+        stays(&mut r, &places(&full), "one replaced by a bigger one, full");
+        assert_eq!(r.spi.sat_ops(), n, "and nothing written");
+    }
+    // one no bigger takes its place, full or not, and makes room for another's
+    let mut list = places(&full);
+    for (k, tps) in [(7, 4), (7, 3), (9, 5)] {
+        let b = one_of(200 + k as u32, tps);
+        assert_eq!(write_one(&mut r, k, &b).0, 0);
+        list[k as usize].1 = b;
+        stays(&mut r, &list, "replaced");
+    }
+    assert_eq!(write_one(&mut r, 7, &one_of(7, 4)), no);
+    stays(&mut r, &list, "full again");
+    // not a record at all
+    let mut bad = one_of(3, 4);
+    bad[40..52].fill(0xFF);
+    assert_eq!(write_one(&mut r, 3, &bad).0, Status::Invalid as u8);
+    assert_eq!(write_one(&mut r, 3, &bad[..100]).0, Status::BadArg as u8);
+    stays(&mut r, &list, "a bad record");
+    // one place left: too big for it, then one that fits
+    let mut list = places(&full[..31]);
+    let mut r = Radio::new();
+    write_all(&mut r, &full[..31]);
+    assert_eq!(write_one(&mut r, 31, &one_of(31, 5)), no);
+    stays(&mut r, &list, "the last place");
+    assert_eq!(write_one(&mut r, 31, &full[31]).0, 0);
+    list.push((31, full[31].clone()));
+    stays(&mut r, &list, "the last place taken");
+    // with others sent just before it, not the list yet: those stay as they were answered (3 and 4 out, 3 in again bigger)
+    list.retain(|x| x.0 != 3 && x.0 != 4);
+    list.insert(3, (3, one_of(33, 5)));
+    for (k, b) in [(3, vec![]), (4, vec![]), (3, one_of(33, 5))] {
+        assert_eq!(write_one(&mut r, k, &b).0, 0);
+    }
+    assert_eq!(write_one(&mut r, 4, &one_of(4, 4)), no, "3,485 bytes, 112 more, 3,588 there");
+    stays(&mut r, &list, "after others");
+    // and after three that each finish the list before them
+    list[0].1 = one_of(50, 1);
+    assert_eq!(write_one(&mut r, 0, &one_of(50, 1)).0, 0);
+    list[1].1 = one_of(51, 5);
+    assert_eq!(write_one(&mut r, 1, &one_of(51, 5)).0, 0);
+    assert_eq!(write_one(&mut r, 4, &one_of(4, 5)).0, 0);
+    list.insert(4, (4, one_of(4, 5)));
+    assert_eq!(write_one(&mut r, 5, &one_of(5, 5)), no);
+    stays(&mut r, &list, "after three others");
+}
+
+/// Console's whole list, too long for the radio: the one before stays. (To v0.108 as many of the new as fitted were the list.)
+#[test]
+fn a_list_too_long() {
+    let mut r = Radio::new();
+    let old = many(|k| 1 + k as u8 % 4);
+    write_all(&mut r, &old);
+    let before = r.read();
+    let last = sync(&many(|_| 5), &INFO.encode()).iter().map(|f| r.ask(msg::WRITE_MANY, f)).find(|a| a.0 != 0).unwrap();
+    assert_eq!(String::from_utf8_lossy(&last.1[1..]), NO_ROOM);
+    stays(&mut r, &before.0, "the list before");
+    // and one that fits goes in
+    write_all(&mut r, &many(|_| 4));
+    assert_eq!(r.read().0.len(), 32);
+}
+
+/// A satellite replaced in a full list, added in the last place, taken out: the power off at any write of it, or any one write
+/// failing with the radio staying on. The old list or the new one, whole, now and after a restart; and then it can be done.
+#[test]
+fn a_save_cut_short() {
+    let full = many(|_| 4);
+    let mut seen = [0; 2];
+    for (n, k, b) in [(32, 5, one_of(77, 4)), (31, 31, full[31].clone()), (32, 9, vec![])] {
+        let mut r = Radio::new();
+        write_all(&mut r, &full[..n]);
+        let (from, before) = (r.spi.copy(), r.read());
+        let ops = { let n = r.spi.0.borrow().ops; assert_eq!(write_one(&mut r, k, &b).0, 0); r.run(5_000); let k = r.spi.0.borrow().ops - n; k };
+        let after = r.read();
+        assert!(after != before && ops > 30);
+        for power in [true, false] {
+            for at in 0..ops {
+                let mut r = Radio::on(from.copy());
+                if power { r.spi.cut_in(Some(at)) } else { r.spi.bad_in(at) }
+                let said = write_one(&mut r, k, &b).0;
+                r.run(5_000);
+                if !power {
+                    let got = r.read();
+                    assert!(got == before || got == after, "a write failing at {at} of {ops}: {} held", got.0.len());
+                    assert!(said == 0 || got == before, "refused, and changed");
+                }
+                r.spi.cut_in(None);
+                let mut r = Radio::on(r.spi.copy());
+                let got = r.read();
+                assert!(got == before || got == after, "{at} of {ops}, after a restart: {} held", got.0.len());
+                seen[(got == after) as usize] += 1;
+                assert_eq!(write_one(&mut r, k, &b).0, 0);
+                assert!(r.read() == after, "{at}: then again");
+            }
+        }
+    }
+    println!("{seen:?}");
+}
+
+/// A place sent twice, which finishes the list before it: a write failing there is said, and what the answers said is held.
+#[test]
+fn a_place_sent_twice() {
+    let mut r = Radio::new();
+    write_all(&mut r, &many(|_| 3)[..8]);
+    let (from, before) = (r.spi.copy(), r.read().0);
+    let (a, b) = (one_of(90, 2), one_of(91, 3));
+    let mut want = before.clone();
+    want[2].1 = a.clone();
+    let first = want.clone();
+    want[2].1 = b.clone();
+    let mut seen = [0; 3];
+    for at in 0..60 {
+        let mut r = Radio::on(from.copy());
+        assert_eq!(write_one(&mut r, 2, &a).0, 0);
+        r.spi.bad_in(at);
+        let n = r.spi.sat_ops();
+        let said = write_one(&mut r, 2, &b);
+        let later = r.spi.sat_ops() - n <= at;
+        r.run(5_000);
+        let got = r.read().0;
+        if said.0 == 0 {
+            // (failing once it was answered, when the list is finished: the list before it stays, whole)
+            assert!(got == want || later && got == first, "{at}");
+            seen[0] += (got == want) as u32;
+        } else {
+            // (the list before, or that with the first of the two)
+            assert!(got == before || got == first, "{at}: {said:?}");
+            seen[1 + (got == first) as usize] += 1u32;
+        }
+    }
+    assert!(seen.iter().all(|&n| n > 0), "{seen:?}");
+}
+
+/// The 40th choice since the list was written, which writes the list again: any one write of that failing, or the power off
+/// there, loses no satellite.
+#[test]
+fn a_choice_that_rewrites_the_list() {
+    let (one, t, _) = near(0, PLACES[0], 1, 300);
+    let list = [one[0], sats()[3], sats()[4]];
+    let mut r = Radio::with(&list, PLACES[0], t);
+    r.predict();
+    while r.app.screen() != Screen::SatPass || !r.words().contains("SAT-1") {
+        r.tap(if r.app.screen() == Screen::SatPass { Key::Exit } else { Key::Star });
+        if r.app.screen() == Screen::Sats {
+            r.tap(Key::Menu);
+            r.run(200);
+        }
+    }
+    for k in 0..39 {
+        r.tap(if k % 2 == 0 { Key::Up } else { Key::Down });
+        r.run(3_000);
+    }
+    let before = r.read();
+    r.app.unmount();
+    let from = r.spi.copy();
+    let start = |bad: Option<(bool, u32)>| {
+        let mut r = Radio::on(from.copy());
+        r.place(PLACES[0]);
+        r.clock(t);
+        r.predict();
+        r.tap(Key::Star);
+        while !r.words().contains("SAT-1") {
+            r.tap(Key::Star);
+        }
+        r.tap(Key::Menu);
+        r.run(200);
+        r.tap(Key::Down);
+        let n = r.spi.0.borrow().sat_ops;
+        match bad {
+            Some((true, n)) => r.spi.cut_in(Some(n)),
+            Some((_, n)) => r.spi.bad_in(n),
+            None => {}
+        }
+        r.run(8_000);
+        let n = r.spi.sat_ops() - n;
+        (r, n)
+    };
+    let (_, ops) = start(None);
+    assert!(ops > 5, "the list again: {ops} writes");
+    for power in [true, false] {
+        for at in 0..ops {
+            let (mut r, _) = start(Some((power, at)));
+            assert!(power || r.read() == before, "a write failing at {at}");
+            r.spi.cut_in(None);
+            assert!(Radio::on(r.spi.copy()).read() == before, "{at} of {ops}");
+        }
+    }
+}
+
 /// A power cut at any write of a sync: the old list with its info, or the new one with its.
 #[test]
 fn a_power_cut() {
@@ -867,6 +1112,62 @@ fn the_slot_is_as_it_was() {
     assert!(!s.app.sat_on());
 }
 
+/// The same while a scan ran in the background: where the scan started, not the step it was on.
+#[test]
+fn the_slot_is_as_it_was_before_a_scan() {
+    let (one, t, _) = near(0, PLACES[0], 1, 60);
+    let mut r = Radio::with(&one, PLACES[0], t);
+    r.app.set_freq(0, 14_512_500);
+    let own = r.app.slot(0);
+    r.tap(Key::Side2);
+    r.run(6_000);
+    assert!(r.app.scanning() && r.app.slot(0).f != own.f);
+    r.predict();
+    r.tap(Key::Menu);
+    r.run(2_000);
+    assert!(r.app.sat_on() && !r.app.scanning());
+    r.tap(Key::Exit);
+    r.tick(20);
+    assert_eq!((r.app.sat_on(), r.app.slot(0).f), (false, own.f));
+}
+
+/// The slot's own channel gets another number from Console (deleted, and written there) while a pass has the slot: it goes back to its
+/// channel, there; and to the VFO when the channel is gone for good.
+#[test]
+fn the_slots_channel_renumbered() {
+    let channel = |num: u16, rx: u32| Channel { num, zone: ferrite_app_c::chan::NO_ZONE, rx, name: *b"HOME\0\0\0\0\0\0\0\0\0\0\0\0", cfg: ferrite_app_c::slot::DEFAULT_CFG, flags: 0, tones: 0 };
+    struct B(Vec<u8>);
+    impl ferrite_app_c::persist::Sink for B {
+        fn put(&mut self, b: &[u8]) {
+            self.0.extend_from_slice(b);
+        }
+    }
+    for (rx, want) in [(14_512_500, Some(730)), (14_600_000, None)] {
+        let (one, t, _) = near(0, PLACES[0], 1, 60);
+        let mut r = Radio::with(&one, PLACES[0], t);
+        r.app.store_mut().put(channel(700, 14_512_500)).unwrap();
+        assert_eq!(r.ask(msg::TUNE, &[0, ferrite_core_c::link::tune::CHANNEL, 0xBC, 0x02]).0, 0);
+        r.run(500);
+        assert_eq!((r.app.slot(0).chan, r.app.slot(0).f), (Some(700), 14_512_500));
+        r.predict();
+        r.tap(Key::Menu);
+        r.run(2_000);
+        assert!(r.app.sat_on() && r.app.slot(0).chan.is_none());
+        let mut b = B(vec![]);
+        rt880_app::store::channel_save(&channel(730, rx), &mut b);
+        assert_eq!(r.ask(msg::BEGIN, &[2, 0]).0, 0);
+        for p in [vec![0xBC, 0x02, 0], [&[0xDA, 0x02, b.0.len() as u8][..], &b.0].concat()] {
+            assert_eq!(r.ask(msg::WRITE_MANY, &[&[what::CHANNEL][..], &p].concat()).0, 0);
+            r.run(200);
+        }
+        assert_eq!(r.ask(msg::END, &[]).0, 0);
+        assert!(r.app.sat_on());
+        r.tap(Key::Exit);
+        r.run(500);
+        assert_eq!((r.app.sat_on(), r.app.slot(0).chan, r.app.slot(0).f), (false, want, 14_512_500));
+    }
+}
+
 /// The trim, the transponder, the power and Doppler's side: used at once, kept by the satellite's number, there after a restart
 /// and after Console writes the list again.
 #[test]
@@ -997,6 +1298,365 @@ fn transmitting() {
     r.tap(Key::Exit);
     r.run(300);
     assert!(r.app.sat_passes().iter().any(|q| q.aos == p.aos) && !r.app.sat_on());
+}
+
+// ---- The satellite followed, whatever happens to the list ----
+
+/// The six, each with frequencies that tell which it is: 500 kHz apart down, 200 up.
+fn told_apart() -> Vec<Sat> {
+    let mut l = sats();
+    for (k, s) in l.iter_mut().enumerate() {
+        (s.tps[0].down, s.tps[0].up) = (43_500_000 + 50_000 * k as u32, 14_450_000 + 20_000 * k as u32);
+        (s.tps[0].arm, s.ntp) = (0, 1);
+    }
+    l
+}
+
+/// Whose downlink (or uplink) the frequency is, within 20 kHz.
+fn whose(f: u32) -> Option<usize> {
+    (0..6).find(|&k| f.abs_diff(43_500_000 + 50_000 * k as u32) < 2_000 || f.abs_diff(14_450_000 + 20_000 * k as u32) < 2_000)
+}
+
+/// With these of them in this order, a minute into a pass of satellite `k`, its page open; and that pass.
+fn following(order: &[usize], k: usize) -> (Radio, Pass) {
+    let (all, at) = (told_apart(), PLACES[0]);
+    let p = near(k, at, 1, 0).2;
+    let mut r = Radio::with(&order.iter().map(|&i| all[i]).collect::<Vec<_>>(), at, p.aos + 60);
+    r.predict();
+    let place = order.iter().position(|&i| i == k).unwrap() as u8;
+    let row = r.app.sat_passes().iter().position(|q| q.sat == place && q.aos.abs_diff(p.aos) < 120).unwrap();
+    (0..row).for_each(|_| r.tap(Key::Down));
+    r.tap(Key::Menu);
+    r.run(1_500);
+    assert_eq!((r.app.screen(), whose(r.app.slot(0).f), r.title()), (Screen::SatPass, Some(k), format!("SAT-{}", k + 1)));
+    (r, p)
+}
+
+/// Console's Write of these, all of its messages or only the first `n`.
+fn console_writes(r: &mut Radio, order: &[usize], n: usize) {
+    let all = told_apart();
+    let recs: Vec<Vec<u8>> = order.iter().map(|&k| enc(&all[k])).collect();
+    for f in sync(&recs, &INFO.encode()).iter().take(n) {
+        assert_eq!(r.ask(msg::WRITE_MANY, f).0, 0);
+        r.run(40);
+    }
+}
+
+impl Radio {
+    /// The satellite in the pass page's bar.
+    fn title(&mut self) -> String {
+        self.view().screen.unwrap().title
+    }
+
+    /// Which satellite the slot is on, if any, for this long: always the same one.
+    fn on_for(&mut self, ms: u32) -> Option<usize> {
+        let on = |r: &Radio| r.app.sat_on().then(|| whose(r.app.slot(0).f).expect("nobody's downlink"));
+        let first = on(self);
+        for _ in 0..ms / 20 {
+            self.tick(20);
+            assert_eq!(on(self), first);
+        }
+        first
+    }
+
+    /// PTT pressed and let go: nothing is keyed.
+    fn ptt_keys_nothing(&mut self, what: &str) {
+        assert!(!self.ptt(), "{what}");
+        self.app.key(Ev::Up(Key::Ptt));
+        assert!(!self.app.on_air(), "{what}");
+    }
+}
+
+/// Console's Write puts the satellites in another order, with others before them and some gone: the pass open stays on its
+/// satellite, its page, its frequencies and its trim, at every step of the Write. (To v0.108 it went on with whichever
+/// satellite had its place now.)
+#[test]
+fn a_list_in_another_order() {
+    for (was, now, k) in [(&[0, 1, 2, 3][..], &[3, 2, 1, 0][..], 0), (&[1, 2], &[5, 4, 3, 1, 2], 2), (&[0, 1, 2, 3, 4, 5], &[4, 5], 5), (&[2, 0], &[2, 0], 0)] {
+        let (mut r, _) = following(was, k);
+        r.app.set_sat_tx(true);
+        r.tap(Key::Up);
+        let steps = now.len() + 2;
+        for n in 1..=steps {
+            console_writes(&mut r, now, n);
+            assert_eq!(whose(r.app.slot(0).f), Some(k), "{was:?} to {now:?} after {n} of {steps}");
+        }
+        // a key and PTT before anything else is done: still its own
+        console_writes(&mut r, was, 99);
+        console_writes(&mut r, now, steps - 1);
+        let all = told_apart();
+        let info = [vec![what::SAT_INFO], rec(0, &INFO.encode())].concat();
+        assert_eq!(r.ask(msg::WRITE_MANY, &info).0, 0);
+        r.app.key(Ev::Short(Key::Up));
+        assert!(r.ptt());
+        assert_eq!(whose(r.app.slot(0).tx_f()), Some(k), "keyed on its own uplink");
+        r.app.key(Ev::Up(Key::Ptt));
+        assert_eq!(r.on_for(5_000), Some(k), "{was:?} to {now:?}");
+        assert_eq!((r.app.screen(), r.title()), (Screen::SatPass, format!("SAT-{}", k + 1)));
+        for (i, s) in all.iter().enumerate() {
+            assert_eq!(r.app.store().sat_choice(s.id).map(|p| p.trim), (i == k).then_some(20), "SAT-{} of {k}", i + 1);
+        }
+        r.finish();
+        assert_eq!(r.on_for(30_000), Some(k));
+        r.tap(Key::Exit);
+        r.run(100);
+        assert_eq!((r.app.screen(), r.app.sat_on()), (Screen::Sats, false));
+    }
+}
+
+/// The satellite of the pass open isn't in the list Console wrote: the slot is as it was, nothing else is tuned to, the page and
+/// a message say so, PTT keys nothing there. (To v0.108 the slot went to the first satellite's next pass.)
+#[test]
+fn the_satellite_is_gone() {
+    for page in [Screen::SatPass, Screen::SatPoint, Screen::SatOpts, Screen::SatAlarm] {
+        let (mut r, _) = following(&[0, 1, 2, 3], 2);
+        r.app.set_sat_tx(true);
+        let own = Radio::new().app.slot(0);
+        match page {
+            Screen::SatPoint => r.tap(Key::Digit(0)),
+            Screen::SatOpts => r.hold(Key::Menu),
+            Screen::SatAlarm => r.tap(Key::Hash),
+            _ => {}
+        }
+        assert_eq!(r.app.screen(), page);
+        console_writes(&mut r, &[0, 1, 3, 4], 99);
+        assert_eq!((r.app.sat_on(), r.app.slot(0)), (false, own), "{page:?}");
+        assert_eq!(r.toast(), ("Satellite gone".into(), "not in the list now".into()));
+        r.ptt_keys_nothing("gone");
+        assert_eq!(r.on_for(20_000), None);
+        r.finish();
+        assert_eq!(r.on_for(60_000), None);
+        assert_eq!((r.app.screen(), r.app.slot(0)), (Screen::SatPass, own), "{page:?}");
+        assert!(r.words().contains("Pass gone"), "{}", r.words());
+        r.ptt_keys_nothing("on its page");
+        // a key on that page is for no satellite
+        let n = r.spi.sat_ops();
+        r.tap(Key::Up);
+        r.run(5_000);
+        assert_eq!(r.spi.sat_ops(), n);
+        // back in the list: not taken up again
+        console_writes(&mut r, &[2, 0, 1], 99);
+        assert_eq!(r.on_for(20_000), None);
+        r.tap(Key::Exit);
+        r.run(100);
+        assert_eq!(r.app.screen(), Screen::Sats);
+        r.finish();
+        r.tap(Key::Menu);
+        r.run(1_500);
+        assert!(r.app.sat_on(), "another pass opened by hand");
+    }
+}
+
+/// What Console does as it connects: each satellite's newer elements into its own place, one at a time, then the info. The pass goes on. Its
+/// own record taken out, or another satellite written in its place: gone.
+#[test]
+fn a_satellite_written_by_itself() {
+    let all = told_apart();
+    let (mut r, _) = following(&[0, 1, 2, 3], 2);
+    for k in 0..4 {
+        let mut s = all[k as usize];
+        s.el.epoch_ms ^= 1;
+        assert_eq!(write_one(&mut r, k, &enc(&s)).0, 0);
+        assert_eq!(r.on_for(200), Some(2), "{k}");
+    }
+    assert_eq!(r.ask(msg::WRITE_MANY, &[vec![what::SAT_INFO], rec(0, &Info { written: 9, ..INFO }.encode())].concat()).0, 0);
+    assert_eq!((r.on_for(20_000), r.title()), (Some(2), "SAT-3".into()));
+    for b in [vec![], enc(&all[5])] {
+        let (mut r, _) = following(&[0, 1, 2, 3], 2);
+        assert_eq!(write_one(&mut r, 2, &b).0, 0);
+        r.run(3_000);
+        assert_eq!(r.toast().0, "Satellite gone");
+        assert_eq!(r.on_for(20_000), None);
+    }
+}
+
+/// Console's Write broken off before the satellite of the pass open was sent: the slot goes back and nothing else is tuned to. The Write
+/// done again, the pass goes on where it was, with what was chosen for it; not once the pass is over, not when that list is without it,
+/// and not after a restart.
+#[test]
+fn a_write_broken_off() {
+    let own = Radio::new().app.slot(0);
+    let broken = || {
+        let (mut r, p) = following(&[0, 1, 2, 3], 3);
+        r.tap(Key::Up);
+        r.run(3_000);
+        console_writes(&mut r, &[4, 0, 1, 2, 3], 3); // (4, 0 and 1 are in)
+        assert_eq!(r.on_for(1_500), Some(3), "the list isn't finished: the one before");
+        r.run(1_000);
+        assert_eq!(r.read().0.len(), 3, "what came is the list, as Ferrite's");
+        assert_eq!((r.on_for(5_000), r.app.slot(0)), (None, own));
+        assert!(r.words().contains("Pass gone"), "{}", r.words());
+        r.ptt_keys_nothing("broken off");
+        r.run(9_000); // (its words gone)
+        (r, p)
+    };
+    let (mut r, _) = broken();
+    console_writes(&mut r, &[4, 0, 1, 2, 3], 99);
+    r.run(1_500);
+    assert_eq!((r.on_for(20_000), r.title()), (Some(3), "SAT-4".into()));
+    assert!(r.words().contains("trim") && !r.words().contains("Pass gone"), "{}", r.words());
+    r.tap(Key::Exit);
+    r.run(100);
+    assert_eq!(r.app.slot(0), own);
+    // without it: given up, and said
+    let (mut r, _) = broken();
+    console_writes(&mut r, &[4, 0, 1, 2], 99);
+    assert_eq!(r.toast().0, "Satellite gone");
+    console_writes(&mut r, &[3, 4, 0, 1, 2], 99);
+    assert_eq!((r.on_for(20_000), r.app.slot(0)), (None, own));
+    // the pass over meanwhile
+    let (mut r, p) = broken();
+    r.clock(p.los() + 5);
+    r.run(3_000);
+    console_writes(&mut r, &[0, 1, 2, 3], 99);
+    assert_eq!((r.on_for(20_000), r.app.slot(0)), (None, own));
+    // the power off meanwhile: nothing is followed, the slot is its own, and what was chosen is there with the list
+    let (mut r, p) = broken();
+    r.app.unmount();
+    let mut r = Radio::on(r.spi.copy());
+    r.place(PLACES[0]);
+    r.clock(p.aos + 200);
+    assert_eq!((r.on_for(5_000), r.app.slot(0)), (None, own));
+    console_writes(&mut r, &[4, 0, 1, 2, 3], 99);
+    assert_eq!((r.on_for(5_000), r.app.slot(0)), (None, own));
+    assert_eq!(r.app.store().sat_choice(told_apart()[3].id).map(|p| p.trim), Some(10));
+}
+
+/// The alarm is its satellite's too: through a list in another order, through a Write broken off and done again; and off, with a message,
+/// when the list is without it.
+#[test]
+fn the_alarm_stays_its_satellites() {
+    let at = PLACES[0];
+    let p = near(3, at, 1, 0).2;
+    let set = |order: &[usize], clock: u32| {
+        let (all, place) = (told_apart(), order.iter().position(|&k| k == 3).unwrap() as u8);
+        let mut r = Radio::with(&order.iter().map(|&k| all[k]).collect::<Vec<_>>(), at, clock);
+        r.predict();
+        let row = r.app.sat_passes().iter().position(|q| q.sat == place && q.aos.abs_diff(p.aos) < 120).unwrap();
+        (0..row).for_each(|_| r.tap(Key::Down));
+        r.tap(Key::Hash);
+        r.tap(Key::Menu);
+        assert_eq!(r.app.sat_alarm().unwrap().sat, place);
+        r.hold(Key::Exit);
+        r
+    };
+    let rings = |r: &mut Radio| {
+        for _ in 0..300 {
+            r.run(1_000);
+            if !r.toast().0.is_empty() {
+                break;
+            }
+        }
+        assert_eq!(r.toast().0, "SAT-4 5 min");
+        r.tap(Key::Menu);
+        r.run(1_500);
+        assert_eq!((r.app.screen(), r.title(), r.on_for(2_000)), (Screen::SatPass, "SAT-4".into(), Some(3)));
+    };
+    let mut r = set(&[0, 1, 2, 3, 4], p.aos - 400);
+    console_writes(&mut r, &[3, 5, 2, 0], 99);
+    rings(&mut r);
+    let mut r = set(&[3, 0, 1], p.aos - 400);
+    console_writes(&mut r, &[0, 1, 2, 3], 3);
+    r.run(20_000);
+    assert_eq!((r.toast().0, r.app.sat_mark_up()), (String::new(), false));
+    console_writes(&mut r, &[0, 1, 2, 3], 99);
+    assert!(r.app.sat_mark_up());
+    rings(&mut r);
+    let mut r = set(&[3, 0, 1], p.aos - 400);
+    console_writes(&mut r, &[0, 1, 2], 99);
+    assert_eq!(r.toast(), ("Alarm off".into(), "its satellite is gone".into()));
+    r.run(10_000);
+    assert!(r.app.sat_alarm().is_none() && !r.app.sat_mark_up());
+    for _ in 0..500 {
+        r.run(1_000);
+        assert_eq!(r.toast().0, "", "nobody's alarm");
+    }
+}
+
+/// Two satellites with one number, or none: which one was meant can't be told once the list is written again, so neither is followed.
+#[test]
+fn numbers_that_dont_tell() {
+    for (id, both) in [(0, false), (25_544, true)] {
+        let (mut r, _) = following(&[0, 1, 2], 1);
+        let mut l: Vec<Sat> = told_apart()[..3].to_vec();
+        l[1].id = id;
+        if both {
+            l[2].id = id;
+        }
+        r.load(&l);
+        r.tap(Key::Exit);
+        r.finish();
+        while !(r.app.screen() == Screen::SatPass && r.title() == "SAT-2") {
+            if r.app.screen() == Screen::SatPass { r.tap(Key::Exit) }
+            r.tap(Key::Down);
+            r.tap(Key::Menu);
+            r.run(1_500);
+        }
+        assert_eq!(r.on_for(5_000), Some(1), "as any other until then");
+        l.swap(0, 2);
+        r.load(&l);
+        r.run(40);
+        assert_eq!(r.on_for(20_000), None);
+    }
+}
+
+/// Satellites can't be transmitted to: whatever is written, opened, pressed and when, with the version as it is no key-up comes of PTT
+/// while a pass is open; and as if uplinks were allowed, one only ever goes to the satellite whose page was opened.
+#[test]
+fn never_another_satellites_uplink() {
+    assert!(!rt880_app::model::SAT_TX_ENABLED);
+    let mut s = 0x2545_F491u32;
+    let mut rnd = move |n: u32| {
+        (s ^= s << 13, s ^= s >> 17, s ^= s << 5);
+        s % n
+    };
+    let (mut keyed, mut gone, mut tuned) = (0, 0, 0);
+    for round in 0..60 {
+        let k = rnd(6) as usize;
+        let allowed = round % 2 == 1;
+        let (mut r, p) = following(&[0, 1, 2, 3, 4, 5], k);
+        let own = Radio::new().app.slot(0);
+        r.app.set_sat_tx(allowed);
+        for _ in 0..40 {
+            match rnd(9) {
+                0..=2 => {
+                    let mut order: Vec<usize> = (0..6).collect();
+                    (0..6).for_each(|i| order.swap(i, rnd(6) as usize));
+                    order.truncate(1 + rnd(6) as usize);
+                    let n = if rnd(3) == 0 { 1 + rnd(order.len() as u32 + 1) as usize } else { 99 };
+                    let all = told_apart();
+                    for f in sync(&order.iter().map(|&k| enc(&all[k])).collect::<Vec<_>>(), &INFO.encode()).iter().take(n) {
+                        assert_eq!(r.ask(msg::WRITE_MANY, f).0, 0);
+                        r.run(20 * rnd(3));
+                    }
+                }
+                3 => r.app.key(Ev::Short([Key::Up, Key::Down, Key::Digit(1)][rnd(3) as usize])),
+                4 => r.tap(Key::Digit(0)),
+                5 => { r.read(); }
+                6 => r.clock((p.aos + rnd(p.dur as u32)).max(1)),
+                _ => r.run(rnd(4_000)),
+            }
+            if r.app.sat_on() {
+                assert_eq!(whose(r.app.slot(0).f), Some(k), "round {round}");
+                tuned += 1;
+            } else {
+                gone += 1;
+                assert_eq!(r.app.slot(0), own);
+            }
+            if r.ptt() {
+                assert!(allowed, "round {round}: keyed");
+                assert_eq!(whose(r.app.slot(0).tx_f()), Some(k), "round {round}");
+                keyed += 1;
+            }
+            r.app.key(Ev::Up(Key::Ptt));
+            r.run(20);
+        }
+        r.hold(Key::Exit);
+        r.run(1_000);
+        assert_eq!(r.app.slot(0), own, "round {round}");
+    }
+    println!("{tuned} times on it, {gone} without it, {keyed} key-ups as if allowed");
+    assert!(keyed > 100 && gone > 100 && tuned > 300);
 }
 
 /// The alarm: its box, its toast at the lead before the rise with the light on, MENU on that opens the pass, gone at the set. A

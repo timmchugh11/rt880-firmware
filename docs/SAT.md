@@ -39,7 +39,18 @@ Different here:
 record byte for byte as it was sent. A list goes into the sector that isn't read, and counts once its header is there, the last thing
 written: a power cut leaves the old list or the new one. The area is written only when it is blank or has this list's own mark.
 Each satellite's choices (transponder, trim, power, Doppler) are kept by its catalogue number, through a new list too, and written
-2 s after the last change. A list with more transponders than fit is refused with "no room". Layout: app/src/satstore.rs.
+2 s after the last change. A satellite there is no room for is refused with "no room", before anything is written: the one in its place stays, and a whole list that turns out too long leaves the one before it. Layout: app/src/satstore.rs.
+
+**Which satellite.** Passes name a satellite by its place in the list, as Ferrite's do, and Console's Write is a new list each time. So with
+every list the open pass, the alarm and the one satellite listed are looked for again by catalogue number (bytes 4-7 of a record, there in every
+version's records) before anything else is done:
+
+- In another place: the pass goes on there, in the same second.
+- Not in the list: the slot goes back as it was, the page says "Pass gone", a message says so, and an alarm is off. Ferrite's alarm
+  waits for its satellite instead: its list is empty while Console writes, this one's is whole until the new one is.
+- The Write broken off part way (no SAT_INFO at its end): what came is the list, as Ferrite's, and the pass or the alarm waits for the next
+  one, until the pass is over. Nothing is tuned meanwhile. The choices of all of them are kept for it. After a restart nothing is followed.
+- A record without a number (0), or two with the same one: which was meant can't be told in a new list, so it counts as gone.
 
 ## The calculation
 

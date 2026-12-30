@@ -344,7 +344,7 @@ fn said(a: &str, b: &str) -> Option<(String, String)> {
 fn each_new_setting_is_ferrites_field_both_ways() {
     type Get = fn(&Settings) -> u8;
     type Set = fn(&mut Settings, u8);
-    let all: [(Item, u8, Get, Set); 14] = [
+    let all: [(Item, u8, Get, Set); 18] = [
         (Item::Tz, 38, |s| s.tz, |s, v| s.tz = v),
         (Item::KeyLight, 4, |s| s.keypad_light, |s, v| s.keypad_light = v),
         (Item::Leds, 3, |s| s.leds, |s, v| s.leds = v),
@@ -359,6 +359,10 @@ fn each_new_setting_is_ferrites_field_both_ways() {
         (Item::Lpm, 3, |s| s.lpm, |s, v| s.lpm = v),
         (Item::LpmBelow, 4, |s| s.lpm_below / 10 - 1, |s, v| s.lpm_below = 10 * v + 10),
         (Item::AutoOff, 5, |s| s.auto_off, |s, v| s.auto_off = v),
+        (Item::DtmfRx, 2, |s| s.dtmf_rx as u8, |s, v| s.dtmf_rx = v != 0),
+        (Item::MsgCard, 2, |s| s.msg_card as u8, |s, v| s.msg_card = v != 0),
+        (Item::BootScreen, 3, |s| s.boot_card, |s, v| s.boot_card = v),
+        (Item::PicTime, 3, |s| s.picture_time, |s, v| s.picture_time = v),
     ];
     for (it, n, get, set) in all {
         let mut r = Rt880::new();
@@ -401,7 +405,7 @@ fn what_an_older_version_ignored_starts_afresh() {
     });
     r.app.save_now();
     let seen = (META % SECTOR) as usize + 64 + 63;
-    assert_eq!(r.spi.sector(META)[seen], 4);
+    assert_eq!(r.spi.sector(META)[seen], 5);
     r.spi.sector(META)[seen] = 3; // (as v0.89 leaves it)
     r.restart();
     let s = settings(&mut r);
@@ -413,6 +417,38 @@ fn what_an_older_version_ignored_starts_afresh() {
     r.app.save_now();
     r.restart();
     assert_eq!(settings(&mut r).leds, 2);
+}
+
+/// DTMF decode and Message card count from v0.97 on: whatever an older version's record says of them, they start on; v0.90's
+/// own stay as they were set.
+#[test]
+fn what_v0_96_ignored_starts_on() {
+    let mut r = Rt880::new();
+    assert_eq!((r.app.value(Item::DtmfRx), r.app.value(Item::MsgCard)), (1, 1), "a new radio");
+    console_sets(&mut r, |s| (s.dtmf_rx, s.msg_card, s.leds) = (false, false, 2));
+    r.app.save_now();
+    r.restart();
+    assert_eq!((r.app.value(Item::DtmfRx), r.app.value(Item::MsgCard)), (0, 0), "set, and kept");
+    r.spi.sector(META)[(META % SECTOR) as usize + 64 + 63] = 4;
+    r.restart();
+    assert_eq!((r.app.value(Item::DtmfRx), r.app.value(Item::MsgCard), settings(&mut r).leds), (1, 1, 2));
+}
+
+/// 0 4 3, DEC-6: what the radio asks before a digit it heard counts. On to begin with; never in Low Power Mode.
+#[test]
+fn dtmf_decode_off_and_on() {
+    let mut r = Rt880::new();
+    r.app.tick(10_000, &quiet());
+    assert!(r.app.dtmf_wanted());
+    r.app.set_value(Item::DtmfRx, 0);
+    assert!(!r.app.dtmf_wanted());
+    r.app.set_value(Item::DtmfRx, 1);
+    r.app.set_value(Item::Lpm, 1);
+    r.app.tick(20_000, &quiet());
+    assert!(r.app.low_power() && !r.app.dtmf_wanted());
+    r.app.set_value(Item::Lpm, 0);
+    r.app.tick(30_000, &quiet());
+    assert!(r.app.dtmf_wanted());
 }
 
 fn notes(r: &Rt880, s: u8) -> Vec<(u16, u32, u16)> {
@@ -1013,14 +1049,14 @@ fn low_power_mode() {
     assert_eq!((r.app.low_power(), r.app.watch(), r.app.save_level(), r.app.aprs_on(), r.app.backlight_duty()), (false, 2, 1, true, 1000));
     assert_eq!(r.app.lamps(false, false), 4, "the key light always");
     let before = settings(&mut r);
-    // 0 7 7 2: nothing yet while the editor is open (Auto is past On), in at MENU
+    // 0 7 7 2: nothing yet while the editor is open, in at MENU
     tap(&mut r, Key::Menu);
     typed(&mut r, "0772");
     assert_eq!(r.app.screen(), Screen::Edit(Item::Lpm));
     tap(&mut r, Key::Up);
     let t = r.app.now();
     until(&mut r, &live, t + 500);
-    assert_eq!((r.app.value(Item::Lpm), r.app.low_power()), (1, false));
+    assert_eq!((r.app.value(Item::Lpm), r.app.low_power()), (0, false));
     tap(&mut r, Key::Menu);
     until(&mut r, &live, t + 1000);
     assert!(r.app.low_power());

@@ -78,7 +78,7 @@ pub(crate) fn key(app: &mut App, ev: Ev) {
             app.note("Watch on", "");
         }
         Ev::Short(Key::Hash) if app.watched_rx() => {
-            // WATCH-6: as long as 0 1 6 1 says
+            // WATCH-6: as long as 0 1 7 1 says
             (app.paused_until, app.tx_pause, app.part) = (Some(app.now.wrapping_add(app.set.pause_s() as u32 * 1000)), false, true);
             let mut b = Buf::<16>::from(b"for ");
             b.push(app.set.pause_name().as_bytes());
@@ -308,8 +308,8 @@ fn toggle_vfo(app: &mut App) {
     }
     let a = app.active as usize;
     match app.slots[a].chan {
-        Some(n) => {
-            app.last_chan[a] = Some(n);
+        Some(_) => {
+            chans::leaving(app, a);
             chans::off(&mut app.slots[a], app.own_sq[a]);
             app.note("VFO", "on the channel's frequency");
         }
@@ -330,7 +330,8 @@ fn toggle_vfo(app: &mut App) {
 /// VFO's. Not while it transmits, nor to a side this radio can't tune.
 fn reverse(app: &mut App) {
     let a = app.active;
-    if app.tx_since.is_some() || app.live.tx_state == 1 {
+    // (PIN-5: it is kept in the channel, and is in the quick menu on Ferrite's radios)
+    if app.tx_since.is_some() || app.live.tx_state == 1 || app.chan_only() {
         return;
     }
     let mut sl = app.slots[a as usize];

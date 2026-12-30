@@ -105,6 +105,9 @@ pub(crate) enum Job<'a> {
 
 #[inline(never)]
 pub(crate) fn serve(app: &mut App, j: Job) -> Result<(), Refused> {
+    if matches!(j, Job::Record(..)) {
+        flush(app); // (after it another preset may be in that place)
+    }
     match j {
         Job::Record(w, i, Some(rec)) => return crate::lists::apply(app, w, i, rec),
         Job::Record(_, i, None) => {

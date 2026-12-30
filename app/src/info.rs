@@ -148,7 +148,7 @@ fn about_row(app: &App, i: usize) -> (&'static str, Buf<24>) {
         5 => ("SPI flash", "4 MB"),
         6 => ("Calibration", "Factory, read only"),
         // (its release and the commits since: Cargo.toml's pin)
-        _ => ("UI", "ferrite-ui 0.9.18+312"),
+        _ => ("UI", "ferrite-ui 0.9.20"),
     };
     v.push(s.as_bytes());
     (l, v)

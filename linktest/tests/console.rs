@@ -312,7 +312,7 @@ fn ferrite_radio_with(c: &mut Console, r: &mut Rt880) -> RadioSide {
 
 #[test]
 fn console_builds_against_the_ferrite_the_prototype_pins() {
-    assert_eq!(ferrite_core_c::VERSION, "v0.9.18", "the Ferrite clone beside Console is at the pinned commit's release");
+    assert_eq!(ferrite_core_c::VERSION, "v0.9.20", "the Ferrite clone beside Console is at the pinned commit's release");
 }
 
 #[test]
@@ -422,7 +422,7 @@ fn used_answers_match_ferrites() {
 #[test]
 fn the_settings_record_is_ferrites_default_record() {
     let mut r = Rt880::new();
-    r.app.set_value(rt880_app::model::Item::Tot, 2); // Ferrite's 2 min; this radio starts at 1
+    r.app.set_value(rt880_app::model::Item::Tot, 3); // Ferrite's 2 min; this radio starts at 1
     // and what it starts without, or at another value (tests/system.rs has those)
     for (it, v) in [(rt880_app::model::Item::Lpm, 2), (rt880_app::model::Item::KeyLight, 1), (rt880_app::model::Item::Leds, 2), (rt880_app::model::Item::Sidetone, 1), (rt880_app::model::Item::BeepVol, 1)] {
         r.app.set_value(it, v);
@@ -1497,6 +1497,11 @@ fn the_band_scope() {
     assert_eq!(r.app.screen(), Screen::Scope);
     r.app.key(Ev::Short(Key::Digit(1)));
     assert_eq!(r.app.scoping().unwrap().n, 120, "1: the next Bars");
+    let steps = [(); 8].map(|_| {
+        r.app.key(Ev::Short(Key::Digit(3)));
+        r.app.scoping().unwrap().step
+    });
+    assert_eq!(steps, [5_000, 10_000, 500, 625, 833, 1_000, 1_250, 2_500], "3: the next Step, round from the smallest");
     r.app.key(Ev::Down(Key::Up));
     r.app.key(Ev::Short(Key::Menu));
     assert_eq!(r.app.screen(), Screen::Home);
@@ -1959,11 +1964,16 @@ fn a_damaged_settings_record_is_repaired_with_extend_tx_off() {
     }
     app.save_now();
     app.unmount();
-    spi.sector(META)[3 * 64..10 * 64].fill(0xFF);
+    {
+        let mut m = spi.sector(META);
+        m[3 * 64..10 * 64].fill(0xFF);
+        // (the values' own slot as those had it: no version, and 2 is 2 min)
+        (m[64 + 2 + Item::Tot as usize], m[64 + 63]) = (2, 0xFF);
+    }
     let mut app = App::new();
     assert_eq!(spi.mount(&mut app), Mounted::Found);
     assert_eq!(app.get(Item::ExtendTx), 0, "a blanked byte isn't a yes");
-    assert_eq!((app.get(Item::Region), app.get(Item::Tot), app.get(Item::Bright)), (3, 2, 7));
+    assert_eq!((app.get(Item::Region), app.get(Item::Tot), app.get(Item::Bright)), (3, 3, 7), "UK, 120 s, 7");
     let a = app.active();
     app.set_freq(a, 15_600_000);
     assert_eq!(rt880_app::tx_refusal(&app).map(|r| r.0), Some("Out of band"), "156 MHz in the UK");
@@ -2685,6 +2695,7 @@ fn the_keys_lock_and_menus_go_home_when_left() {
     r.app.tick(45_000, &Live { tx_state: 1, ..Live::new() });
     assert!(!r.app.locked(), "not while keyed");
     r.app.key(Ev::Up(Key::Ptt));
+    r.app.tick(45_010, &quiet); // (the transmitter off: until then the keys do nothing)
     typed(&mut r, "145");
     r.app.tick(70_000, &quiet);
     assert_eq!(r.app.screen(), Screen::Entry, "what is typed stays");
@@ -2772,6 +2783,8 @@ fn the_settings_are_at_ferrites_numbers() {
     };
     for (keys, it) in [
         (&[0, 1, 1][..], Item::Watch),
+        (&[0, 4, 3], Item::DtmfRx),
+        (&[0, 4, 8], Item::MsgCard),
         (&[0, 6, 6], Item::Clock),
         (&[0, 7, 1, 1], Item::Theme),
         (&[0, 7, 2], Item::Layout),
@@ -2835,9 +2848,7 @@ fn the_menus_are_ferrites() {
     for g in 1..=9u8 {
         let theirs = names(src.find(&format!("const G{g}: Items = items!(")).expect("Ferrite's group"));
         assert!(theirs.len() >= 6, "{g}: read {theirs:?}");
-        if g != 5 {
-            assert_eq!(ours(g), theirs, "MENU 0 {g}"); // (APRS: greyed whole)
-        }
+        assert_eq!(ours(g), theirs, "MENU 0 {g}");
         known.push(g);
         for s in 1..=9u8 {
             let Some(at) = src.find(&format!("(({g}, {s}), items!(")) else { continue };
@@ -3095,7 +3106,7 @@ fn consoles_settings_reach_the_radios_own() {
     s.scan_prio = 4;
     (s.auto_lock, s.backlight, s.wake_on, s.menu_timeout) = (2, 3, 0, 5);
     write_settings(&mut r, &mut con, &s);
-    let want = [(Item::Bright, 3), (Item::Beep, 0), (Item::Tot, 2), (Item::Resume, 11), (Item::Priority, 4), (Item::BusyLock, 1), (Item::AutoLock, 2), (Item::Light, 3), (Item::Wake, 0), (Item::MenuTime, 5)];
+    let want = [(Item::Bright, 3), (Item::Beep, 0), (Item::Tot, 4), (Item::Resume, 11), (Item::Priority, 4), (Item::BusyLock, 1), (Item::AutoLock, 2), (Item::Light, 3), (Item::Wake, 0), (Item::MenuTime, 5)];
     for (it, v) in want {
         assert_eq!(r.app.value(it), v, "{it:?}");
     }
@@ -3795,7 +3806,7 @@ fn the_sleep_timer_leaves_the_rest_alone() {
     const MIN: u32 = 60_000;
     let mut r = ready_to_talk();
     r.app.set_value(Item::Light, 0);
-    r.app.set_value(Item::Tot, 3);
+    r.app.set_value(Item::Tot, 5);
     r.app.set_value(Item::FmSleep, 1);
     // never while keyed, even were the slot a broadcast (it can't be: receive only) whose time is up just then
     let put = |r: &mut Rt880, f: u32, mode: u8| {
@@ -5191,7 +5202,7 @@ fn am_below_30_mhz_has_ferrites_steps() {
     r.app.set_value(Item::Step, 4);
     let steps = |r: &mut Rt880| choices(r, 6).iter().map(|&k| STEPS[k as usize]).collect::<Vec<_>>();
     let modes = |r: &mut Rt880| choices(r, 3).iter().map(|&k| MODES[k as usize]).collect::<Vec<_>>();
-    let vhf = ["12.5 kHz", "25 kHz", "100 kHz", "2.5 kHz", "5 kHz", "6.25 kHz", "8.33 kHz"];
+    let vhf = ["12.5 kHz", "25 kHz", "50 kHz", "100 kHz", "2.5 kHz", "5 kHz", "6.25 kHz", "8.33 kHz", "10 kHz"];
     assert_eq!(steps(&mut r), vhf);
     assert_eq!(modes(&mut r), ["FM", "NFM", "AM", "NAM"], "WFM only in its band");
     // HF-10: no FM below 18 MHz
@@ -5232,7 +5243,7 @@ fn am_below_30_mhz_has_ferrites_steps() {
     // back on VHF: AM stays (BK-A has it there), with the VHF steps
     type_mhz(&mut r, "120");
     assert_eq!(r.app.slot(a).mode, 2);
-    assert_eq!(steps(&mut r).len(), 7);
+    assert_eq!(steps(&mut r).len(), vhf.len());
     r.app.set_value(Item::Step, 6);
     assert_eq!(held(&mut r, 6), said("Step", "2.5 kHz"), "not on into the ones below 30 MHz");
     // off the end of WFM's band: FM (HF-10's rule)
@@ -5242,6 +5253,39 @@ fn am_below_30_mhz_has_ferrites_steps() {
     r.app.set_value(Item::Step, 6);
     tap(&mut r, Key::Up);
     assert_eq!((r.app.slot(a).f, r.app.slot(a).mode), (10_810_000, 0));
+}
+
+/// Ferrite's 10 and 50 kHz on VHF and UHF too, and in the scope's menu: tuned by, kept over a restart, and what an older
+/// version reads of the slot (it would turn the whole record down for one) is 12.5 kHz.
+#[test]
+fn ten_and_fifty_khz() {
+    use rt880_app::model::{Item, SCOPE_STEPS, STEPS};
+    let f = 43_350_000;
+    for (name, step) in [("10 kHz", 1_000), ("50 kHz", 5_000)] {
+        let k = STEPS.iter().position(|&s| s == name).unwrap() as u8;
+        let mut r = ready_to_talk();
+        let a = r.app.active();
+        r.app.set_freq(a, f);
+        r.app.set_value(Item::Step, k);
+        tap(&mut r, Key::Up);
+        assert_eq!(r.app.slot(a).f, f + step, "{name} up");
+        tap(&mut r, Key::Down);
+        tap(&mut r, Key::Down);
+        assert_eq!(r.app.slot(a).f, f - step, "{name} down");
+        r.app.save_now();
+        let mut b = [0u8; 64];
+        let n = r.app.store().load_slots(&mut b);
+        assert_eq!((n, b[2 + 18 * a as usize + 7] & 0x7F), (61, 4), "{name}: 12.5 kHz for an older version");
+        r.restart();
+        assert_eq!((r.app.slot(a).f, r.app.slot(a).step), (f - step, k), "{name} kept");
+    }
+    let mut r = ready_to_talk();
+    assert_eq!(menu(&mut r, "0312").0, Screen::Edit(Item::ScopeStep));
+    let steps = [(); 8].map(|_| {
+        tap(&mut r, Key::Up);
+        SCOPE_STEPS[r.app.value(Item::ScopeStep) as usize]
+    });
+    assert_eq!(steps, [5_000, 10_000, 500, 625, 833, 1_000, 1_250, 2_500], "from 25 kHz, round from the smallest");
 }
 
 /// USB, LSB and CW, below 30 MHz with the SSB patch only: Ferrite's rules for the modes a frequency has (HF-10), its
@@ -6569,6 +6613,7 @@ fn the_scopes_settings_go_both_ways() {
         let near = SCOPE_STEPS.iter().map(|x| x.abs_diff(STEPS[k as usize].0)).min().unwrap();
         let got = SCOPE_STEPS[r.app.value(Item::ScopeStep) as usize];
         assert_eq!(got.abs_diff(STEPS[k as usize].0), near, "{}", STEPS[k as usize].1);
+        assert!(near == 0 || STEPS[k as usize].0 < 500, "every one of Ferrite's from 5 kHz up: {}", STEPS[k as usize].1);
         assert_eq!(STEPS[read_settings(&mut r, &mut con).scope_step as usize].0, got);
     }
     for (d, here) in [(1, 5), (5, 5), (8, 10), (14, 10), (16, 20), (30, 20), (40, 50), (70, 50), (80, 100), (100, 100)] {
@@ -6586,18 +6631,82 @@ fn the_scopes_settings_go_both_ways() {
     assert_eq!(read_settings(&mut r, &mut con).scope_step, 13);
 }
 
-/// DTMF's times the same way: Console steps finer than this radio's lists, and gets the nearest instead of nothing.
+/// DTMF's times: every step Ferrite has (0 8 5 3, 0 8 5 5), from Console and by the keys; one between two is the nearest.
 #[test]
-fn consoles_dtmf_times_are_the_nearest() {
+fn dtmf_times_are_ferrites() {
+    use rt880_app::model::Item;
     let mut r = Rt880::new();
     let mut con = Console::open(&mut r);
     let mut s = ferrite_app_c::settings::Settings::DEFAULT;
-    (s.dtmf_ms, s.dtmf_delay) = (190, 45);
-    write_settings(&mut r, &mut con, &s);
-    let now = read_settings(&mut r, &mut con);
-    let x = r.app.tx_extras();
-    assert_eq!((x.dtmf_ms, x.dtmf_delay_ms), (200, 500));
-    assert_eq!((now.dtmf_ms, now.dtmf_delay), (200, 50), "what is sent");
+    let mut set = |r: &mut Rt880, ms: u8, delay: u8| {
+        (s.dtmf_ms, s.dtmf_delay) = (ms, delay);
+        write_settings(r, &mut con, &s);
+        let (now, x) = (read_settings(r, &mut con), r.app.tx_extras());
+        assert_eq!((now.dtmf_ms as u16, now.dtmf_delay as u16 * 10), (x.dtmf_ms, x.dtmf_delay_ms), "what is sent is what it says");
+        (x.dtmf_ms, x.dtmf_delay_ms)
+    };
+    let text = |r: &Rt880, it| String::from_utf8(rt880_app::item_text(it, r.app.value(it)).1.as_bytes().to_vec()).unwrap();
+    for ms in (50..=200u8).step_by(10) {
+        for delay in (0..=100u8).step_by(5) {
+            assert_eq!(set(&mut r, ms, delay), (ms as u16, delay as u16 * 10));
+            assert_eq!((text(&r, Item::DtmfMs), text(&r, Item::DtmfDelay)), (format!("{ms} ms"), format!("{} ms", delay as u16 * 10)));
+        }
+    }
+    assert_eq!([(61, 47), (199, 48)].map(|(m, d)| set(&mut r, m, d)), [(60, 450), (200, 500)]);
+    // by the keys, from where it starts, and it lasts
+    let mut r = Rt880::new();
+    assert_eq!((r.app.tx_extras().dtmf_ms, r.app.tx_extras().dtmf_delay_ms), (100, 300));
+    for path in [&[0, 8, 5, 3][..], &[0, 8, 5, 5]] {
+        while r.app.screen() != Screen::Home {
+            hold(&mut r, Key::Exit);
+        }
+        tap(&mut r, Key::Menu);
+        path.iter().for_each(|&d| tap(&mut r, Key::Digit(d)));
+        tap(&mut r, Key::Up);
+        tap(&mut r, Key::Menu);
+    }
+    r.app.save_now();
+    r.restart();
+    assert_eq!((r.app.tx_extras().dtmf_ms, r.app.tx_extras().dtmf_delay_ms), (110, 350));
+}
+
+/// Timeout (0 8 1) in Ferrite's 30 s steps, no longer than 3 minutes here: from Console and in the words; and a store from
+/// before v0.97, which had four of them, keeps the one it had.
+#[test]
+fn the_timeout_in_ferrites_steps() {
+    use rt880_app::model::{Item, TOT_S};
+    let mut r = Rt880::new();
+    let mut con = Console::open(&mut r);
+    let text = |r: &Rt880| String::from_utf8(rt880_app::item_text(Item::Tot, r.app.value(Item::Tot)).1.as_bytes().to_vec()).unwrap();
+    assert_eq!(text(&r), "60 s", "a new radio's");
+    let mut s = ferrite_app_c::settings::Settings::DEFAULT;
+    for k in 1..=20u8 {
+        s.tx_timeout = k;
+        write_settings(&mut r, &mut con, &s);
+        let here = k.min(6);
+        assert_eq!((text(&r), TOT_S[r.app.value(Item::Tot) as usize], read_settings(&mut r, &mut con).tx_timeout), (format!("{} s", here as u32 * 30), here as u32 * 30, here), "{k}");
+    }
+    // (the values' own byte, in their slot after the store's first, counted 30 s, 1, 2 and 3 min)
+    for (was, k) in [(0u8, 1u8), (1, 2), (2, 4), (3, 6)] {
+        let mut r = Rt880::new();
+        r.app.set_value(Item::Tot, k - 1);
+        r.app.save_now();
+        {
+            let mut m = r.spi.sector(META);
+            assert_eq!((m[64 + 2 + Item::Tot as usize], m[64 + 63]), (k - 1, 5));
+            (m[64 + 2 + Item::Tot as usize], m[64 + 63]) = (was, 4);
+        }
+        r.restart();
+        assert_eq!(text(&r), format!("{} s", k as u32 * 30), "as it was in v0.96");
+        r.app.set_value(Item::Bright, 3);
+        r.app.save_now();
+        r.restart();
+        assert_eq!(text(&r), format!("{} s", k as u32 * 30));
+    }
+    // (one that never saved a setting has no byte for it, and Ferrite's 2 min in the record it was made with)
+    let mut r = Rt880::new();
+    r.restart();
+    assert_eq!((text(&r), r.spi.sector(META)[64 + 63]), ("60 s".into(), 0xFF));
 }
 
 /// HOME-5: a green border round a slot that receives, the active one's stays blue; gone with the signal.
@@ -7613,7 +7722,7 @@ fn the_key_locks_modes() {
     // the keypad
     hold(&mut r, Key::Hash);
     popup(&mut r, "Keypad locked", "* all \u{b7} 0 all but PTT");
-    wait(&mut r, 2_600);
+    wait(&mut r, 3_100);
     drawn(&mut r);
     tap(&mut r, Key::Digit(0)); // too late to choose
     tap(&mut r, Key::Star);
@@ -7753,7 +7862,7 @@ fn a_broadcasts_agc_and_radio_monitor() {
     assert_eq!((r.app.value(Item::FmAgc), r.app.value(Item::FmMonitor)), (0, 1));
 }
 
-/// The airband's 8.33 kHz channels (VFO-18.2, VFO-18.3; MENU 0 7 3 4): on that step home shows their names, 118.010 for
+/// The airband's 8.33 kHz channels (VFO-18.2, VFO-18.3; MENU 0 7 3 5): on that step home shows their names, 118.010 for
 /// 118.00833, in each layout and while it scans, and a name typed is its channel; on another step, or with Frequency
 /// chosen, the frequency itself. The radio's setting is Console's; what an older record says of it was never seen.
 #[test]
@@ -7817,7 +7926,7 @@ fn the_airbands_channel_names() {
         assert!(has(&mut r, "118.008"));
         r.app.set_value(Item::Step, 3);
         if !freq {
-            assert_eq!(menu(&mut r, "0734").0, Screen::Edit(Item::AirFreq));
+            assert_eq!(menu(&mut r, "0735").0, Screen::Edit(Item::AirFreq));
             r.app.key(Ev::Down(Key::Up));
             tap(&mut r, Key::Menu);
         }
@@ -7983,7 +8092,7 @@ fn cw_id_ends_an_over_when_ferrites_would() {
     for mode in 0..3u8 {
         let mut r = ready_to_talk();
         type_mhz(&mut r, "145.5");
-        r.app.set_value(Item::Tot, 3);
+        r.app.set_value(Item::Tot, 5);
         console_sets(&mut r, |s| {
             s.set_callsign(b"q0test");
             s.cw_id = mode;
@@ -8161,7 +8270,7 @@ fn the_heat_limit_is_ferrites() {
     let cfg = Cfg { timeout_s: 180, prealert_s: 0, end_tone: false, cw_id: false, cw_each: false, tail: false };
     let mut r = ready_to_talk();
     type_mhz(&mut r, "145.5");
-    r.app.set_value(Item::Tot, 3); // 3 min
+    r.app.set_value(Item::Tot, 5); // 3 min
     let (mut seq, mut path) = (TxSeq::new(), Path::new());
     path.rx(Rx::Bk(Sel::rx(f)), Cause::ActiveSlot, 0, &mut Steps::default()).unwrap();
     let mut t = 60_000;
@@ -8312,7 +8421,7 @@ fn the_heat_counts_every_key_up() {
     let mut r = ready_to_talk();
     type_mhz(&mut r, "145.5");
     r.app.set_value(Item::Power, 2);
-    r.app.set_value(Item::Tot, 3);
+    r.app.set_value(Item::Tot, 5);
     console_sets(&mut r, |s| {
         s.set_callsign(b"Q0TEST");
         s.cw_id = 2;
@@ -8535,11 +8644,11 @@ fn the_usual_shift_is_the_regions() {
     let a = r.app.active();
     let uk = [
         ("29*65", "-100k"), ("50*77", "+500k"), ("145600", "-600k"), ("145787", "-600k"), ("430825", "+7.6M"), ("433000", "+1.6M"),
-        ("433375", "+1.6M"), ("439112", "-9M"), ("439650", "-9M"), ("438387", "-7.6M"), ("435500", "Off"), ("446006", "Off"),
+        ("433375", "+1.6M"), ("439112", "-9M"), ("439650", "-9M"), ("438387", "-7.6M"), ("435500", "Simplex"), ("446006", "Simplex"),
         // each stretch's ends, and what lies beside them: SSB, inputs, simplex, 4 m, and 1085.610, not 430.250's again
-        ("50*720", "+500k"), ("50*870", "+500k"), ("50*150", "Off"), ("51*250", "Off"), ("70*450", "Off"), ("430250", "+9M"),
-        ("430300", "+9M"), ("430812", "+7.6M"), ("430975", "+7.6M"), ("430990", "Off"), ("433400", "Off"), ("434600", "Off"),
-        ("439137", "-9M"), ("439250", "Off"), ("439400", "-9M"), ("439775", "-9M"), ("439900", "Off"), ("1085*61", "Off"),
+        ("50*720", "+500k"), ("50*870", "+500k"), ("50*150", "Simplex"), ("51*250", "Simplex"), ("70*450", "Simplex"), ("430250", "+9M"),
+        ("430300", "+9M"), ("430812", "+7.6M"), ("430975", "+7.6M"), ("430990", "Simplex"), ("433400", "Simplex"), ("434600", "Simplex"),
+        ("439137", "-9M"), ("439250", "Simplex"), ("439400", "-9M"), ("439775", "-9M"), ("439900", "Simplex"), ("1085*61", "Simplex"),
     ];
     let eu = [("145600", "-600k"), ("438650", "-7.6M")];
     let us = [("146940", "-600k"), ("147060", "+600k"), ("443100", "+5M")];
@@ -8571,7 +8680,7 @@ fn the_usual_shift_is_the_regions() {
 #[test]
 fn the_shift_proposed_can_be_changed() {
     let _t = theme_lock();
-    for (steps, shows, offset) in [(0, "+1.6M", 160_000), (1, "-1.6M", -160_000), (-3, "Off", 0)] {
+    for (steps, shows, offset) in [(0, "+1.6M", 160_000), (1, "-1.6M", -160_000), (-3, "Simplex", 0)] {
         let mut r = ready_to_talk();
         let a = r.app.active();
         r.app.set_freq(a, 14_550_000);
@@ -8734,7 +8843,7 @@ fn the_startup_screen() {
     use ferrite_app_c::settings::{Settings, BOOT_SCREENS, POWER_ON};
     use rt880_app::model::{Item, Opts};
     let _t = theme_lock();
-    for (it, names) in [(Item::PowerOn, POWER_ON.iter().collect::<Vec<_>>()), (Item::BootScreen, BOOT_SCREENS.to_vec())] {
+    for (it, names) in [(Item::PowerOn, POWER_ON.iter().collect::<Vec<_>>()), (Item::BootScreen, BOOT_SCREENS.iter().collect::<Vec<_>>())] {
         assert!(matches!(it.opts(), Opts::List(l) if l == names), "Ferrite's choices");
     }
     let version = format!("RT-880 v{}", rt880_app::link::VERSION.rsplit('v').next().unwrap().strip_suffix(".0").unwrap());
@@ -8798,7 +8907,7 @@ fn the_startup_screen() {
 
     // the owner card: eight seconds, and the logo while there is nothing on it
     let card = |s: &mut Settings| {
-        s.boot_card = true;
+        s.boot_card = 1;
         s.set_callsign(b"Q0TEST");
         for (i, l) in ["A. Person", "01632 960000", "someone@radio.example"].iter().enumerate() {
             s.set_owner_line(i, l.as_bytes());
@@ -8812,7 +8921,7 @@ fn the_startup_screen() {
     r.app.tick(8_500, &quiet());
     assert!(home(&shows(&mut r)));
     let empty = |s: &mut Settings| {
-        s.boot_card = true;
+        s.boot_card = 1;
         s.set_callsign(b"N0CALL");
     };
     assert_eq!(shows(&mut start(&empty)), ["RT-880", version.as_str()]);
@@ -8968,15 +9077,15 @@ fn the_startup_screens_settings() {
     tap(&mut r, Key::Menu);
     let mut con = Console::open(&mut r);
     let mut s = read_settings(&mut r, &mut con);
-    assert_eq!((s.boot_card, s.pon, s.pon_text.as_bytes()), (true, 2, &b"TAM"[..]));
+    assert_eq!((s.boot_card, s.pon, s.pon_text.as_bytes()), (1, 2, &b"TAM"[..]));
     r.app.save_now();
     r.restart();
     let mut con = Console::open(&mut r);
     assert_eq!((r.app.value(Item::BootScreen), read_settings(&mut r, &mut con).pon_text.as_bytes()), (1, &b"TAM"[..]));
-    (s.boot_card, s.pon) = (false, 0);
+    (s.boot_card, s.pon) = (0, 0);
     write_settings(&mut r, &mut con, &s);
     assert_eq!((r.app.value(Item::BootScreen), r.app.value(Item::PowerOn)), (0, 0));
-    (s.boot_card, s.pon) = (true, 2);
+    (s.boot_card, s.pon) = (1, 2);
     from_an_older_version(&mut r, &s);
     assert_eq!((r.app.value(Item::BootScreen), r.app.value(Item::PowerOn)), (0, 1));
 }
@@ -9237,7 +9346,10 @@ fn consoles_aprs_messages() {
     s.aprs_mode = true;
     r.app.set_all(&s);
     run(&mut r, 10);
-    assert_eq!(no(&mut c, &mut r, "Q0ABC-99", "hello"), "to: a callsign, -0 to -15");
+    // (Console asks the same first; another program might not)
+    assert!(msg_send_payload("Q0ABC/99", "hello").is_err());
+    let a = c.one(&mut r, msg::MSG_SEND, b"\x08Q0ABC/99\x05hello");
+    assert_eq!((a.status, a.rest.as_slice()), (Status::Invalid as u8, &b"to: 1-9 capitals, digits and -"[..]));
     // one sent, from Console: on the radio's list, and out by its rules
     let a = c.one(&mut r, msg::MSG_SEND, &msg_send_payload("Q0ABC-9", "Hello from Console").unwrap());
     assert_eq!((a.status, a.rest), (0, vec![1]));

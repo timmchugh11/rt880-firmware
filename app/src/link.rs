@@ -400,13 +400,17 @@ impl Link {
             },
             msg::BEGIN => match p.get(..2) {
                 Some(_) => {
-                    self.session = true;
+                    (self.session, app.gone) = (true, Default::default());
                     Status::Ok
                 }
                 None => Status::BadArg,
             },
             msg::END => {
                 (self.session, self.asm_len) = (false, 0);
+                if app.gone.iter().any(|g| g.0 != 0) {
+                    let _ = app.work(Work::Found);
+                    app.gone = Default::default();
+                }
                 Status::Ok
             }
             // v0.47: what writes the flash or moves a slot waits until PTT is let go (Ferrite's Busy: try again)
@@ -418,7 +422,7 @@ impl Link {
                 return many(p, a, &mut |w, i, rec| match w {
                     what::CONTACT => contact(app, rec),
                     what::QUICK => phrase(app, i, rec),
-                    what::SAT | what::SAT_INFO => app.work(Work::SatPut(w, i, rec)),
+                    what::SAT | what::SAT_INFO => crate::satstore::write(app, w, i, rec),
                     _ => app.serve(Screen::Lists, Job::Record(w, i, Some(rec))),
                 })
             }
@@ -497,12 +501,15 @@ impl Link {
                 o.put(&stamp.to_le_bytes());
                 Status::Ok
             }
-            msg::DATA_READ if *p == [crate::overlay::ASK_MORE] => {
-                for (at, room) in &crate::overlay::PLACES[1..] {
-                    o.put(&at.to_le_bytes());
-                    o.put(&room.to_le_bytes());
+            // (a stored one is read whole for it: 0.35 s)
+            msg::DATA_READ if *p == [crate::bootpic::ASK] => {
+                if app.on_air() {
+                    Status::Busy
+                } else {
+                    o.put(&[crate::bootpic::good(&app.store) as u8]);
+                    o.put(&crate::bootpic::WHERE);
+                    Status::Ok
                 }
-                Status::Ok
             }
             msg::DATA_READ => data_read(app, p, &mut o),
             msg::DATA_WRITE => data_write(app, p, &mut o),
@@ -749,13 +756,14 @@ fn data_read(app: &App, p: &[u8], o: &mut Out) -> Status {
     use ferrite_core::link::data;
     if let [data::CRC, a0, a1, a2, a3, n0, n1, n2, n3] = *p {
         let (addr, n) = (u32::from_le_bytes([a0, a1, a2, a3]), u32::from_le_bytes([n0, n1, n2, n3]));
-        if n == 0 || n > 0x2_0000 || addr > 0x40_0000 - n {
+        // up to the flash's end, as Ferrite's. (To v0.108 128 KB at most: Console sums a boot picture at once, which is more. 1 MB takes 2.4 s)
+        if n == 0 || n > 0x40_0000 || addr > 0x40_0000 - n {
             return Status::BadArg;
         }
         if app.on_air() {
             return Status::Busy;
         }
-        o.put(&crate::overlay::crc32(|a, b| app.store.read_raw(a, b), addr, n).to_le_bytes());
+        o.put(&crate::bootpic::sum(&app.store, addr, n).to_le_bytes());
         return Status::Ok;
     }
     let [op, a0, a1, a2, a3, n] = *p else { return Status::BadArg };
@@ -791,12 +799,16 @@ fn data_write(app: &mut App, p: &[u8], o: &mut Out) -> Status {
         return Status::BadArg;
     }
     let n = if erase { data::SECTOR } else { d.len() as u32 };
-    let page = crate::overlay::ours(addr, n);
+    let pic = crate::bootpic::ours(addr, n);
+    let page = crate::overlay::ours(addr, n) || pic;
     if !page && !fonts::ours(addr, n) {
         return Status::Refused;
     }
     if app.on_air() {
         return Status::Busy;
+    }
+    if pic {
+        crate::hello::end(app); // (it may be on the screen)
     }
     app.full |= !page && part::ok(&part::NAMES); // from the first write on none count: all of the screen in the plain ones
     match app.store.fonts_write(addr, (!erase).then_some(d)) {
@@ -1026,8 +1038,8 @@ fn message(app: &mut App, ty: u8, p: &[u8], o: &mut Out) -> Status {
         msg::MSG_SEND => {
             let mut to = Buf::new();
             call.iter().for_each(|c| to.push(&[c.to_ascii_uppercase()]));
-            if call.len() > 9 || !msgs::call_ok(to.as_bytes()) {
-                b"to: a callsign, -0 to -15"
+            if call.len() > 9 || !crate::aprs::addressee(to.as_bytes()) {
+                b"to: 1-9 capitals, digits and -"
             } else if text.len() > crate::aprs::TEXT {
                 b"message: up to 67 characters"
             } else if let Err((head, body)) = msgs::queue(app, &to, text) {
@@ -1239,9 +1251,9 @@ fn slot_write(app: &mut App, p: &[u8], o: &mut Out) -> Status {
         }
     } else if edits {
         if let Some(f) = v[0] {
-            crate::chans::to_vfo(app, s, f);
-        } else if let Some(n) = was.chan {
-            app.last_chan[a] = Some(n);
+            let _ = crate::chans::to_vfo(app, s, f); // (refused above in channel-only mode)
+        } else if was.chan.is_some() {
+            crate::chans::leaving(app, a);
             crate::chans::off(&mut app.slots[a], app.own_sq[a]);
         }
         let sl = &mut app.slots[a];
@@ -1892,6 +1904,7 @@ const USED_MAX: u16 = ((MAX_PAYLOAD - 5) * 8) as u16;
 fn sats_settled(app: &mut App, p: &[u8]) {
     if matches!(p.first(), Some(&(what::SAT | what::SAT_INFO))) && app.store.sats.stale() {
         let _ = app.work(Work::SatKeep(true));
+        crate::sats::follow(app);
     }
 }
 

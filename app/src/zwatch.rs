@@ -6,6 +6,11 @@
 //! One look a frequency: an untoned channel hears whatever is there, so the others on its frequency are left out (a
 //! PMR zone of tones: 39 channels, one frequency). A slot's own channel is always its own; the rest of a zone two slots share
 //! is the active slot's, else the next one's.
+//!
+//! What is listened with isn't what is answered on: a call on the frequency of a slot's own channel is that slot's,
+//! whichever channel heard it, and the slot stays on its own, with its tones, shift and power for PTT. Only a call on
+//! another frequency takes the slot along, to the channel that heard it, which its card then shows. A channel chosen by
+//! hand meanwhile, the one heard too, is the slot's own from then on ([`crate::chans::tune`]).
 use crate::model::*;
 use crate::{App, Cmd};
 use ferrite_app::chan::FLAG_SKIP;
@@ -126,10 +131,13 @@ pub(crate) fn next(app: &mut App, carrier: bool) -> Option<(usize, Slot)> {
             continue;
         }
         app.zw.pos += 1;
-        let sl = match app.zw.list[k][p] {
-            OWN => app.slots[k].air(),
+        let (k, sl) = match app.zw.list[k][p] {
+            OWN => (k, app.slots[k].air()),
             n => match app.store.get(n) {
-                Some(c) => crate::chans::slot_on(&app.slots[k], app.own_sq[k], &c).air(),
+                Some(c) => {
+                    let k = whose(app, k, c.cfg.rx_of(c.rx));
+                    (k, crate::chans::slot_on(&app.slots[k], app.own_sq[k], &c).air())
+                }
                 None => continue,
             },
         };
@@ -142,31 +150,50 @@ pub(crate) fn next(app: &mut App, carrier: bool) -> Option<(usize, Slot)> {
     None
 }
 
-/// The slot that hears something goes to that channel; quiet long enough, back to its own. Moved by hand meanwhile (a
-/// channel chosen, typed, from Console), it stays where it was put.
+/// The slot a call on `f`, on slot `k`'s list, is for: the one whose own channel, or VFO, listens there (`k`, else the active
+/// one, else the first), wherever a call has it now; else `k`.
+#[inline(never)]
+fn whose(app: &App, k: usize, f: Freq10) -> usize {
+    let own = |&k: &usize| (app.mute | app.off) & 1 << k == 0 && app.own_slot(k).air().f == f;
+    [k, app.active as usize, 0, 1, 2].into_iter().find(own).unwrap_or(k)
+}
+
+/// The active slot's settings are being changed: it stays on the channel they are of, a call or not (what was set would
+/// go into the channel heard).
+fn edited(app: &App) -> bool {
+    use crate::Screen::*;
+    app.cur().s == Quick || app.nav[..app.depth].iter().any(|n| matches!(n.s, Edit(_) | Entry | Tones | ChEdit | Save | ToneSearch | Fox))
+}
+
+/// The slot that hears something goes to that channel, unless that is on its own frequency; quiet long enough, back to
+/// its own. Moved by hand meanwhile (a channel chosen, typed, from Console), it stays where it was put.
 pub(crate) fn tick(app: &mut App) {
     // v0.80: no slot moves between a key-up's checks and the key-up: it would transmit on a channel nothing had checked
     let keying = app.keyed() || app.cmds.iter().any(|c| matches!(c, Some(Cmd::Dtmf(_))));
-    if let Some((k, n)) = app.live.zone_heard.filter(|_| !keying) {
-        let k = k as usize;
-        if app.slots[k].chan != Some(n) {
-            if let Some(c) = app.store.get(n) {
-                if app.zw.back[k].is_none() {
-                    app.zw.back[k] = Some(app.slots[k]);
-                }
+    // (these slots)
+    let still = if keying { 0xFF } else { (edited(app) as u8) << app.active };
+    let mut to_own = SLOTS;
+    if let Some((k, n)) = app.live.zone_heard.map(|(k, n)| (k as usize, n)).filter(|x| still & 1 << x.0 == 0) {
+        if let Some(c) = app.store.get(n).filter(|_| app.slots[k].chan != Some(n)) {
+            if app.own_slot(k).air().f == c.cfg.rx_of(c.rx) {
+                to_own = k;
+            } else {
+                app.zw.back[k] = Some(*app.own_slot(k));
                 app.slots[k] = crate::chans::slot_on(&app.slots[k], app.own_sq[k], &c);
                 app.part = true;
             }
         }
-        (app.zw.heard[k], app.zw.at[k]) = (n, app.now);
+        if app.slots[k].chan == Some(n) {
+            (app.zw.heard[k], app.zw.at[k]) = (n, app.now);
+        }
     }
     for k in 0..SLOTS {
         let Some(b) = app.zw.back[k] else { continue };
         if app.slots[k].chan != Some(app.zw.heard[k]) {
             app.zw.back[k] = None;
-        } else if app.live.rx[k] || app.paused_until.is_some() || keying {
+        } else if to_own != k && (app.live.rx[k] || app.paused_until.is_some() || still & 1 << k != 0) {
             app.zw.at[k] = app.now;
-        } else if app.now.wrapping_sub(app.zw.at[k]) >= STAY_MS {
+        } else if to_own == k || app.now.wrapping_sub(app.zw.at[k]) >= STAY_MS {
             own(app, k, b);
         }
     }
@@ -177,7 +204,7 @@ fn own(app: &mut App, k: usize, b: Slot) {
     app.zw.back[k] = None;
     app.slots[k] = Slot { step: app.slots[k].step, ..b };
     match b.chan.and_then(|n| app.store.get(n)) {
-        Some(c) => app.slots[k] = crate::chans::slot_on(&app.slots[k], app.own_sq[k], &c),
+        Some(c) => app.slots[k] = Slot { local: b.local, ..crate::chans::slot_on(&app.slots[k], app.own_sq[k], &c) },
         None => crate::chans::off(&mut app.slots[k], app.own_sq[k]),
     }
     app.part = true;

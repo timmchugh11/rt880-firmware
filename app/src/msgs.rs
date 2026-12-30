@@ -3,7 +3,7 @@
 //!
 //! The messages are records in the SPI flash ([`crate::store::MESSAGES`]), read from there as they are shown: the radio's list
 //! and Console's Messages (link.rs) are the same ones, and they are there after a power-off.
-use crate::aprs::{self, Call, Got, Rx, State, FRAME_MAX, TEXT as LEN};
+use crate::aprs::{self, addressee, Call, Got, Rx, State, FRAME_MAX, TEXT as LEN};
 use crate::draw::ROWS2;
 use crate::model::*;
 use crate::store::{le32, MESSAGES, MS_REC};
@@ -100,11 +100,13 @@ pub(crate) struct Msgs {
     pub ver: u8,
     /// APRS mode has just come on: for so many passes more.
     pub new: u8,
+    /// The number of the message its card waits for home with (APRS-6.6).
+    wait: Option<u32>,
 }
 
 impl Msgs {
     pub const fn new() -> Self {
-        Msgs { to: Buf::new(), peer: Buf::new(), own: None, by: None, s: 0, at: 0, heard: Heard::new(), traffic: Traffic::new(), unread: 0, counted: false, kiss: [0; 2], ver: 0, new: 0 }
+        Msgs { to: Buf::new(), peer: Buf::new(), own: None, by: None, s: 0, at: 0, heard: Heard::new(), traffic: Traffic::new(), unread: 0, counted: false, kiss: [0; 2], ver: 0, new: 0, wait: None }
     }
 }
 
@@ -455,6 +457,7 @@ pub(crate) fn beacon_now(app: &mut App) -> Result<(), (&'static str, Buf<28>)> {
 
 pub(crate) fn tick(app: &mut App) {
     hold_c(app);
+    card_waits(app);
     if !app.on_air() {
         app.msgs.new = app.msgs.new.saturating_sub(1); // (nothing is taken then either)
     }
@@ -522,7 +525,8 @@ pub(crate) fn hold_c(app: &mut App) {
     match (by, app.msgs.own) {
         (Some(who), own) if new.is_some() => {
             app.msgs.new = 4; // (this pass and two more: the decoder's queue holds two, and one is taken a pass)
-            app.msgs.own = Some(own.unwrap_or(app.slots[C]));
+            app.msgs.own = Some(own.unwrap_or(*app.own_slot(C)));
+            app.zw.back[C] = None;
             app.slots[C] = held;
             app.off &= !(1 << C);
             app.monitor &= !(1 << C);
@@ -598,14 +602,37 @@ fn got(app: &mut App, rx: &Rx) {
     app.light();
     app.push(Cmd::Sound(crate::sounds::MESSAGE)); // APRS-6.1 (0 7 5 5; Off: nothing)
     let l = app.cur();
-    if kept && flags == IN && l.s == Screen::Home && !app.locked() && !app.keyed() {
-        app.msgs.peer = rx.from;
-        app.go(Screen::Msg);
-    } else if kept && l.s == Screen::Msg && l.sel == 0 && !card(app) && rx.from == app.msgs.peer && !app.dark() {
+    if kept && l.s == Screen::Msg && l.sel == 0 && !card(app) && rx.from == app.msgs.peer && !app.dark() {
         read(app); // it shows in the conversation that is open
+    } else if kept && flags == IN && app.set.msg_card {
+        // APRS-6.6: its card in place of the toast, now or once home is back; over one that is up, the newer one's
+        app.msgs.wait = next(app, &mut 0).map(|m| m.seq);
+        if card(app) {
+            app.back();
+        }
+        card_waits(app);
     } else {
         say(app, rx.from.as_bytes(), rx.text.as_bytes());
     }
+}
+
+/// APRS-6.6: the card of the message waiting for it, on home and not keyed; none once that was read or deleted, here or from
+/// the PC.
+fn card_waits(app: &mut App) {
+    if app.msgs.wait.is_none() || app.cur().s != Screen::Home || app.hf.on || app.keyed() {
+        return;
+    }
+    let seq = app.msgs.wait.take();
+    let Some(m) = find(app, &mut |m| Some(m.seq) == seq && m.new()) else { return };
+    // (what was written to that station since is above it)
+    let mut above = 0;
+    find(app, &mut |n| {
+        above += (n.peer == m.peer && n.seq != m.seq) as u16;
+        n.seq == m.seq
+    });
+    app.msgs.peer = m.peer;
+    app.go(Screen::Msg);
+    app.nav[1].sel = above;
 }
 
 /// One more, the newest. The pages open stay where they are: the list on its station, a conversation on its message, but the
@@ -733,16 +760,14 @@ pub(crate) fn compose(app: &mut App, to: &[u8]) {
     text::open(app, if to.is_empty() { TextFor::MsgTo } else { TextFor::MsgText }, b"");
 }
 
-pub(crate) fn call_ok(c: &[u8]) -> bool {
-    ferrite_app::aprs_live::uaprs::ax25::Address::from_text(c).is_some()
-}
+const ADDRESS: &str = "1-9 letters, digits and -";
 
 /// The callsign typed: the text next.
 pub(crate) fn addressed(app: &mut App, to: &[u8]) {
-    if call_ok(to) {
+    if addressee(to) {
         compose(app, to);
     } else if !to.is_empty() {
-        app.note("Not a callsign", "6 characters, -0 to -15");
+        app.note("Not a callsign", ADDRESS);
     }
 }
 
@@ -765,12 +790,14 @@ pub(crate) fn send(app: &mut App) {
 /// A message into the queue, the radio's own or Console's (LINK-45); or why not.
 pub(crate) fn queue(app: &mut App, to: &Call, t: &[u8]) -> Result<(), (&'static str, Buf<28>)> {
     may(app)?;
+    app.aprs.go_on(app.store.log_seq(MESSAGES));
     let why = if t.is_empty() {
         ("Nothing to send", "write a message")
     } else if t.iter().any(|c| b"|~{".contains(c) || !(b' '..=b'~').contains(c)) {
         ("Not sent", "APRS can't carry | ~ {")
     } else if !app.aprs.send(to.as_bytes(), t, app.msgs.s) {
-        ("Not sent", "4 messages sending")
+        // (a contact's or a gateway's callsign may be one no message can have)
+        if addressee(to.as_bytes()) { ("Not sent", "4 messages sending") } else { ("Not a callsign", ADDRESS) }
     } else {
         add(app, to, &Buf::from(t), 0);
         say(app, b"Message queued", to.as_bytes());

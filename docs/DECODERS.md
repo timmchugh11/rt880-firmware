@@ -10,7 +10,8 @@ real image in an emulator. The model and the emulator aren't in this repository.
 The APRS modem and the three decoders share one piece of RAM (2,120 bytes, `app/src/decoders.rs`), as Ferrite's do. Who has it
 (`App::decoder`):
 
-1. APRS mode or Pager mode: one of the two, on slot C (0 5 3 and 0 4 2 2). Switching one on takes the other off.
+1. APRS mode or Pager mode: one of the two, on slot C (0 5 3 and 0 4 2 2). Switching one on takes the other off, at
+   MENU: to go through the choices and leave with EXIT changes neither.
 2. ACARS, while its screen is open.
 3. CW decode, on whatever FM slot is heard.
 4. Nobody in Low Power Mode; and CW not while the counter, the scope, the tone search or the transmitter has the receiver.
@@ -141,6 +142,9 @@ with a good check, and none out of 30 minutes of static, a carrier and speech.
 message go to the next one; a message is in the list from its first block, not only when it has ended; the scan waits while a message
 is read. The blocks are on the SPI flash, 32 records shared with the long pages, and the list is only what came since the start.
 It isn't opened in HF mode (its receiver is the BK4819), as the crossband repeater and the satellites aren't.
+A block heard twice, one of the two with a bad check, is one row, the better one's (v0.101, Ferrite's ACARS-2.6; a better copy goes to the top of
+the list here, in its row's place there). A message whose bits turn over partway, on a weak signal, is mended (v0.101, Ferrite's decoder of v0.9.19).
+The table above is the decoder's before that.
 Left out: airline names, a squitter's position, one's own frequencies, the second frequency's rows, Console's ACARS (LINK-77).
 
 ## Storage

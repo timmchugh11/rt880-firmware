@@ -8,6 +8,9 @@
 //! uplink is off until it has been tried ([SAT_TX_ENABLED]). Nothing is retuned while keyed: a key-up goes out on the
 //! frequency worked out before it.
 //!
+//! **Which satellite it is** goes by its catalogue number ([`follow`]): passes name one by its place in the list, and Console's
+//! Write is a new list, where another may have that place.
+//!
 //! **The time** is the radio's clock, which Console sets: with none there are no passes. The position is App::place's.
 use crate::model::*;
 use crate::overlay::Work;
@@ -122,6 +125,10 @@ pub(crate) struct Sats {
     pub cur: Pass,
     /// Its satellite's name, for the status bar.
     pub name: Buf<8>,
+    /// The catalogue number at each place of the list, as of its version `ids_of`; then those of the open pass and of the alarm
+    /// while the list is without them ([`WAITS`]).
+    pub ids: [u32; 34],
+    pub ids_of: u16,
     // ---- the pass open ----
     pub on_pass: bool,
     /// The second [`Sats::seen`] is for; 0: to be worked out now.
@@ -163,12 +170,14 @@ pub(crate) struct Sats {
 pub(crate) const SOON: u8 = 1;
 pub(crate) const LEFT: u8 = 2;
 pub(crate) const AGAIN: u8 = 3;
-pub(crate) const NO_PASS: Pass = Pass { aos: 0, dur: 0, tmax: 0, sat: 0, max_el: 0, aos_az: 0, los_az: 0 };
+/// From this place on a pass is of a satellite that isn't in the list just now: [`follow`].
+pub(crate) const WAITS: u8 = 32;
+pub(crate) const NO_PASS: Pass = Pass { aos: 0, dur: 0, tmax: 0, sat: u8::MAX, max_el: 0, aos_az: 0, los_az: 0 };
 
 impl Sats {
     pub const fn new() -> Self {
         Sats {
-            passes: [NO_PASS; MAX],
+            passes: [Pass { sat: 0, ..NO_PASS }; MAX],
             n: 0,
             phase: Phase::Idle,
             start: [0; 32],
@@ -193,6 +202,8 @@ impl Sats {
             only_list: 0,
             cur: NO_PASS,
             name: Buf::new(),
+            ids: [0; 34],
+            ids_of: 0,
             on_pass: false,
             looked: 0,
             force: false,
@@ -226,9 +237,19 @@ impl Sats {
         self.redo || matches!(self.phase, Phase::First | Phase::Full)
     }
 
-    /// The satellite whose constants are needed next: the open pass's once a second, else the scanned one's.
+    /// There is a pass, and the list has its satellite.
+    fn held(&self) -> bool {
+        self.cur.sat < WAITS
+    }
+
+    /// The open pass's place is due, once a second.
+    pub fn due(&self) -> bool {
+        self.on_pass && self.held() && self.looked != self.sec
+    }
+
+    /// The satellite whose constants are needed next: the open pass's, else the scanned one's.
     pub fn wants(&self) -> Option<u8> {
-        if self.on_pass && self.looked != self.sec {
+        if self.due() {
             Some(self.cur.sat)
         } else {
             self.scan.on.then_some(self.scan.sat)
@@ -273,12 +294,28 @@ pub(crate) fn tick(app: &mut App) {
         }
         return;
     }
-    if app.sat.own.is_some_and(|(k, ..)| !on_pass || k != app.active) {
+    let held = app.sat.held();
+    if app.sat.own.is_some_and(|(k, ..)| !on_pass || !held || k != app.active) {
         give_back(app);
+    }
+    if !held {
+        // its page says it is gone, those over that have nothing to show
+        match app.cur().s {
+            Screen::SatPoint => {
+                app.nav[app.depth - 1].s = Screen::SatPass;
+                app.full = true;
+            }
+            Screen::SatOpts | Screen::SatAlarm => app.back(),
+            _ => {}
+        }
     }
     let was = core::mem::replace(&mut app.sat.open, open);
     let s = &mut app.sat;
-    s.on_pass = on_pass;
+    if core::mem::replace(&mut s.on_pass, on_pass) && !on_pass {
+        // the list again: one of it selected, and no slot taken for what was worked out last
+        s.more.set(SOON);
+        s.near = false;
+    }
     if open != was {
         (s.n, s.phase, s.scan.on, s.stop, s.near, s.only_list) = (0, Phase::Idle, false, false, false, 0);
     }
@@ -288,14 +325,15 @@ pub(crate) fn tick(app: &mut App) {
     let st = &app.store.sats;
     let write = s.choice.is_some_and(|c| app.now.wrapping_sub(c.2) >= KEEP_MS);
     if write || st.due(app.now) && (open || st.found()) {
-        return work(app, Work::SatKeep(false));
+        work(app, Work::SatKeep(false));
+        return follow(app);
     }
     if !open && s.alarm.dur == 0 && !s.busy() {
         return;
     }
     let Some(now) = app.utc() else { return };
     let opened = open && !was;
-    if now != app.sat.sec || opened {
+    if now != app.sat.sec || opened || app.sat.ver != app.store.sats.ver {
         second(app, now, open, opened);
     }
     let s = &mut app.sat;
@@ -357,6 +395,9 @@ fn second(app: &mut App, now: u32, open: bool, opened: bool) {
     if s.alarm.dur != 0 && now >= s.alarm.los() {
         s.alarm = NO_PASS; // SAT-20: gone when the pass ends
     }
+    if s.cur.sat >= WAITS && now >= s.cur.los() {
+        s.cur = NO_PASS; // (not in the list again in time)
+    }
     if opened || open && (new || s.min_el != min) {
         (s.redo, s.from, s.span, s.only, s.min_el, s.looked) = (true, now, SPAN_S, 0, min, 0);
     } else if !open && new && s.alarm.dur != 0 {
@@ -367,7 +408,7 @@ fn second(app: &mut App, now: u32, open: bool, opened: bool) {
         (s.redo, s.phase, s.n) = (false, Phase::Idle, 0);
     }
     // (risen already, there is nothing to say: the alarm stays as it is)
-    if s.alarm.dur != 0 && !s.fired && now + s.alarm_lead as u32 * 60 >= s.alarm.aos && now < s.alarm.aos {
+    if s.alarm.dur != 0 && s.alarm.sat < WAITS && !s.fired && now + s.alarm_lead as u32 * 60 >= s.alarm.aos && now < s.alarm.aos {
         (s.fired, s.say) = (true, true);
     }
     if !open {
@@ -384,6 +425,14 @@ fn second(app: &mut App, now: u32, open: bool, opened: bool) {
     }
     app.live_dirty |= matches!(app.cur().s, Screen::Sats);
     app.hints_dirty |= app.sat.on_pass && now.abs_diff(app.sat.cur.aos) < 2;
+}
+
+/// The list was written: what goes by a place in it is put right before anything else asks ([`crate::satcalc::find`], on
+/// [`Work::SatTune`]'s page).
+pub(crate) fn follow(app: &mut App) {
+    if app.sat.ids_of != app.store.sats.ver && app.work(Work::SatTune).is_err() {
+        (app.sat.cur, app.sat.alarm) = (NO_PASS, NO_PASS);
+    }
 }
 
 /// The pass is closed: the slot as it was.
@@ -445,7 +494,7 @@ impl App {
     pub(crate) fn sat_mark(&self) -> u16 {
         use ferrite_ui::widgets::{SAT_TEXT, SAT_UP};
         let (p, Some(now)) = (&self.sat.alarm, self.utc()) else { return 0 };
-        if p.dur == 0 {
+        if p.dur == 0 || p.sat >= WAITS {
             return 0;
         }
         let m = if p.up(now) { SAT_UP } else { (p.aos.saturating_sub(now).div_ceil(60) as u16).clamp(1, SAT_UP - 1) };
@@ -498,6 +547,11 @@ impl App {
     pub fn sat_seen(&self) -> (u16, u8, Freq10, Freq10) {
         let s = &self.sat.seen;
         (s.az, s.el, s.down, s.up)
+    }
+
+    #[cfg(not(target_os = "none"))]
+    pub fn sat_mark_up(&self) -> bool {
+        self.sat_mark() != 0
     }
 
     #[cfg(not(target_os = "none"))]

@@ -26,9 +26,10 @@ The pages (v0.89: app/src/overlay.rs, tools/pages.py) come after the fonts: "RT8
 then what goes to the SPI flash. That starts with an entry of 16 bytes for each: the image's CRC-32 as in its trailer, the
 page's own, where it goes, its length. The firmware takes them itself too; without them those screens can't be opened.
 
-Those that don't fit in the table's place (136 KB) follow for a further one, and then for the last: "RT880PG2", the image's CRC-32, where they go,
-their length and their CRC-32 (u32 each), then they. All of that is written there, so the head says whose the place is. A tool
-that doesn't know them says that the file's pages are cut short, before anything is changed.
+All of them are in one place since v0.106 (app/src/flashmap.rs). In v0.90 to v0.105's files those that didn't fit in the table's place
+(136 KB) follow for a further one, and then for the last: "RT880PG2", the image's CRC-32, where they go, their length and their CRC-32
+(u32 each), then they. All of that is written there, so the head says whose the place is. Where the first page is says which it is
+(home). A tool that doesn't know a file's places says that its pages are cut short, before anything is changed.
 """
 import hashlib
 import re
@@ -49,10 +50,12 @@ PLAIN = "names and frequencies will be in a plain font"
 PAGES = b"RT880PGS"
 MORE = b"RT880PG2"
 MORE_HEAD = 24
-# where the pages go, and how much is kept for them (app/src/overlay.rs; tools/pages.py checks that they are the same): the
-# table's place, then the further ones. The last is where v0.89 had its own, table and all
-PLACES = ((0x3DD000, 0x22000), (0x343000, 0xF000), (0x0C6000, 0xC000))
-V089 = PLACES[2]
+# where the pages go, and how much is kept for them. From v0.106 on: one place, and the fonts right after it (app/src/flashmap.rs;
+# tools/pages.py checks that they are the same)
+V106, V106_FONTS = (0x343000, 0x60000), (0x3A3000, 0x8000)
+# v0.90 to v0.105: the table's place, then the further ones. The last is where v0.89 had its own, table and all
+V090 = ((0x3DD000, 0x22000), (0x343000, 0xF000), (0x0C6000, 0xC000))
+V089 = V090[2]
 
 
 def split(data):
@@ -91,6 +94,12 @@ def more_at(part):
     return struct.unpack_from("<I", part, 12)[0]
 
 
+def home(first, more):
+    """The place of a file's table: where its first page is (v0.90 to v0.105 may have had that in a further place)."""
+    to = struct.unpack_from("<I", first, 8)[0] if len(first) >= 16 and not more else 0
+    return next(((at, room) for at, room in (V106, V089) if at <= to < at + room), V090[0])
+
+
 def pages_problem(data):
     """Why a file's pages can't go with its image, or None (also without any)."""
     i = data.find(PAGES, SLOT)
@@ -98,8 +107,7 @@ def pages_problem(data):
         return None
     n, crc = struct.unpack_from("<II", data.ljust(i + 16, b"\0"), i + 8)
     (first, *more), build = pages_of(data), data[SLOT - 16:SLOT - 12]
-    # (v0.89's file: its table leads there, and it knew no further places)
-    at, room = V089 if not more and len(first) >= 16 and V089[0] <= struct.unpack_from("<I", first, 8)[0] < sum(V089) else PLACES[0]
+    at, room = home(first, more)
     if len(first) != n or not 16 <= n <= room:
         return f"its pages are {len(first)} bytes, not {n}: cut short"
     for p in more:
@@ -107,7 +115,7 @@ def pages_problem(data):
             return "its pages are cut short, or something else follows them"
     # each place once, in their order: the last is written last
     to = [more_at(p) for p in more]
-    if to != [a for a, _ in PLACES[1:] if a in to] or any(len(p) > dict(PLACES)[more_at(p)] for p in more):
+    if to != [a for a, _ in V090[1:] if a in to] or any(len(p) > dict(V090)[more_at(p)] for p in more):
         return "some of its pages go to a place this tool doesn't know: it needs the tools of its own version"
     if zlib.crc32(first) != crc or any(zlib.crc32(p[MORE_HEAD:]) != struct.unpack_from("<I", p, 20)[0] for p in more):
         return "its pages are damaged"

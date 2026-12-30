@@ -606,10 +606,11 @@ fn two_radios() {
     b.app.key(Ev::Up(Key::Ptt));
     b.run(1000);
     assert!(b.app.pop_cmd().is_none(), "PTT keys nothing");
+    // (its log had one message before this one: the numbers go by the log)
     let f = b.due().expect("the reply");
-    assert_eq!(info(&f), ":Q0AAA-7  :ok{1");
+    assert_eq!(info(&f), ":Q0AAA-7  :ok{2");
     a.app.packet(&f);
-    assert_eq!(info(&a.due().unwrap()), ":Q0BBB-7  :ack1");
+    assert_eq!(info(&a.due().unwrap()), ":Q0BBB-7  :ack2");
 }
 
 /// The card of a message that came while home showed (APRS-6.6): ▲▼ leave it, hold MENU goes to the list, where EXIT is home.
@@ -633,6 +634,61 @@ fn the_card_over_home() {
     assert_eq!(r.app.screen(), Screen::Msgs, "opened from the list");
     r.tap(Key::Exit);
     assert_eq!(r.app.screen(), Screen::Home);
+}
+
+/// APRS-10: a packet of ours goes by Ferrite's dice: never while the channel is busy, tried at once when it is clear and then
+/// each 100 ms, 64 times in 256. Two radios that waited for the same transmission to end start together one time in seven, where
+/// they always did before v0.97.
+#[test]
+fn the_dice_on_a_clear_channel() {
+    use ferrite_app_c::aprs_live::{Clear, ClearWait};
+    use rt880_app::packet::Turn;
+    // (the radio's own: its core's clock, and what its receiver hears)
+    struct Noise(u64);
+    impl Noise {
+        fn next(&mut self) -> u32 {
+            self.0 = self.0.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+            (self.0 >> 33) as u32
+        }
+    }
+    // how long after the channel is clear, asked every 7 ms
+    let wait = |t: &mut Turn, n: &mut Noise, at: u32| {
+        for k in 0..70 {
+            assert!(!t.may(at.wrapping_add(k * 7), true, n.next()), "busy");
+        }
+        (0u32..).map(|k| k * 7).find(|k| t.may(at.wrapping_add(490 + k), false, n.next())).unwrap()
+    };
+    let (mut a, mut b, mut na, mut nb) = (Turn::new(), Turn::new(), Noise(1), Noise(2));
+    let (mut together, mut slots, mut sum) = (0, [0u32; 8], 0);
+    const N: u32 = 20_000;
+    for k in 0..N {
+        let at = k.wrapping_mul(3_000_017); // (the ms clock wrapping on the way)
+        let (x, y) = (wait(&mut a, &mut na, at), wait(&mut b, &mut nb, at));
+        assert!(x / 7 * 7 == x && x % 100 <= 7 * (x / 100 + 1), "each 100 ms: {x}");
+        slots[(x as usize / 100).min(7)] += 1;
+        sum += x;
+        together += (x / 100 == y / 100) as u32;
+    }
+    let of = |n: u32| n as f64 / N as f64;
+    assert!((0.24..0.26).contains(&of(slots[0])) && (0.177..0.198).contains(&of(slots[1])), "{slots:?}");
+    assert!((0.13..0.156).contains(&of(together)), "{}", of(together));
+    assert!((290..330).contains(&(sum / N)), "{} ms on average", sum / N);
+    // Ferrite's own, with the same dice: the first and the later tries alike
+    let mut theirs = [0u32; 8];
+    let mut n = Noise(3);
+    for k in 0..N {
+        let mut w = ClearWait::default();
+        w.start(k * 10_000);
+        let x = (0..).map(|j| j * 7).find(|j| w.poll(k * 10_000 + j, false, (n.next() >> 20) as u8) == Clear::Send).unwrap();
+        theirs[(x as usize / 100).min(7)] += 1;
+    }
+    for (x, y) in slots.iter().zip(&theirs) {
+        assert!((of(*x) - of(*y)).abs() < 0.015, "{slots:?} {theirs:?}");
+    }
+    // the same noise in both, as a dead receiver's would be, but asked at other moments: not in step for long
+    let (mut a, mut b) = (Turn::new(), Turn::new());
+    let same = (0..2000u32).filter(|k| wait(&mut a, &mut Noise(9), k * 5000) == wait(&mut b, &mut Noise(9), k * 5000)).count();
+    assert_eq!(same, 2000, "(nothing but the noise tells two of them apart)");
 }
 
 /// Nothing goes out with the mode off, no callsign, one too long, no region, or from the cable's keys.

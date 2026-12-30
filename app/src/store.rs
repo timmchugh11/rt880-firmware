@@ -1,14 +1,13 @@
 //! The store on the RT-880's SPI flash: the channels, zones and settings as Ferrite's own records (the bytes Console
 //! reads and writes), in an RT-880 layout of its own.
 //!
-//! **Where:** the region the radio's SPI dump shows free, 0x0D8000-0x0FFFFF (and 0x0D5000-0x0D5FFF, the waypoints'): outside every stock, nicFW and fagci
-//! area and far from the factory calibration at 0x000000 and 0x001000. The store's sectors are 0x0D8000-0x0E9FFF and
-//! 0x0F0000-0x0F3FFF, the messages' 0x0EA000-0x0EDFFF, the satellites' 0x0EE000-0x0EFFFF; APRS's and the decoders' 0x0FC000-0x0FFFFF. Since v0.90
-//! 0x0D2000-0x0D4FFF too (more.rs): the channels' positions, the range presets, HF mode's memory. Every erase and program goes through a guard
+//! **Where:** the addresses are [`crate::flashmap`]'s, all in the regions the radio's SPI dump shows free: outside every stock, nicFW and fagci
+//! area and far from the factory calibration at 0x000000 and 0x001000. Every erase and program goes through a guard
 //! that stops anything outside the store's sectors.
 //!
 //! | Sector | What |
 //! |---|---|
+//! | 0x0D2000-0x0D4FFF | the channels' positions, the range presets, HF mode's memory (v0.90, more.rs) |
 //! | 0x0D5000 | the waypoints ([`crate::wps`]), made on the first one marked |
 //! | 0x0D8000 | meta: the header, the prototype's values, Ferrite's settings record (1 KB), zones 1-24, the slots, the DTMF memories (v0.66), the pager names (v0.90; 1 slot free after them) |
 //! | 0x0D9000 | scratch: a sector's new copy while it is rewritten |
@@ -19,7 +18,7 @@
 //! | 0x0FE000-0x0FFFFF | what the decoders heard that is longer than an event: long pages' texts, and ACARS |
 //! | 0x0F0000-0x0F1FFF | the event log (v0.57) |
 //! | 0x0F2000-0x0F3FFF | the slots' log (v0.49) |
-//! | 0x0F4000-0x0FBFFF | not the store's: the name fonts' part ([`crate::fonts`]), written by an install alone |
+//! | 0x0F4000-0x0FBFFF | not used since v0.106: the name fonts' part of the versions before it |
 //!
 //! **The slots' log:** what each slot is on changes with every tuning, and each save of it rewrote the meta sector (two
 //! erases, and the radio standing still for them). Now it goes to the next free 128-byte record of two sectors, 32 in
@@ -48,7 +47,8 @@
 use crate::events::Event;
 use crate::labels::{word, Label};
 use crate::model::DEMO;
-use crate::wps::{WPS, WPS_END};
+use crate::flashmap::{self, owned};
+use crate::wps::WPS;
 use ferrite_app::chan::{Channel, FLAG_HIDDEN, FLAG_RX_ONLY, NO_ZONE};
 use ferrite_app::data::{ZoneCfg, DTMF_MEMS};
 use ferrite_app::pager::{PagerName, NAMES, NAME_MAX};
@@ -81,16 +81,15 @@ pub type Done = Result<(), &'static str>;
 /// An erase or a program that didn't take, or a read that isn't the same twice.
 pub const FAULT: &str = "the flash didn't take it";
 
-pub const SECTOR: u32 = 0x1000;
+pub use crate::flashmap::SECTOR;
 pub const PAGE: u32 = 0x100;
-/// The free region in the RT-880's SPI dump that this layout lives in.
-pub const REGION: core::ops::Range<u32> = 0x0D_8000..0x10_0000;
-pub const META: u32 = REGION.start;
+pub const META: u32 = flashmap::STORE.at;
 pub const SCRATCH: u32 = META + SECTOR;
 pub const CHANS: u32 = SCRATCH + SECTOR;
 pub const CH_SECTORS: u32 = 16;
 /// The end of the store's sectors.
-pub const STORE_END: u32 = CHANS + CH_SECTORS * SECTOR;
+pub const STORE_END: u32 = flashmap::STORE.end();
+const _: () = assert!(STORE_END == CHANS + CH_SECTORS * SECTOR);
 pub const SLOT: usize = 64;
 pub(crate) const SLOTS: usize = SECTOR as usize / SLOT;
 const PER_SECTOR: u16 = SLOTS as u16 - 1;
@@ -303,7 +302,7 @@ fn settings_slot(s: &Settings, k: usize) -> [u8; SLOT] {
 /// The last byte of the values' slot, 0xFF in every record from v0.72 or before and 1 in v0.73's: Console could write a few
 /// settings while the radio didn't use them, so what an older record holds of those was seen working by nobody, and doesn't
 /// count.
-const SEEN: u8 = 4;
+const SEEN: u8 = 5;
 
 fn vals_slot(vals: &[u8]) -> [u8; SLOT] {
     let mut b = [0xFF; SLOT];
@@ -319,30 +318,29 @@ fn vals_slot(vals: &[u8]) -> [u8; SLOT] {
 pub(crate) struct Guard<'a>(&'a mut dyn Flash);
 
 /// The slots' log.
-pub const LOG: u32 = 0x0F_2000;
-pub const LOG_END: u32 = LOG + 2 * SECTOR;
+pub const LOG: u32 = flashmap::SLOTS_LOG.at;
+pub const LOG_END: u32 = flashmap::SLOTS_LOG.end();
+const _: () = assert!(LOG_END == LOG + 2 * SECTOR);
 const LOG_REC: u32 = 128;
 const LOG_N: u32 = 2 * SECTOR / LOG_REC;
 const LOG_PER: u32 = SECTOR / LOG_REC;
 const LOG_MAGIC: [u8; 2] = *b"SL";
 
 /// The event log.
-pub const EV: u32 = 0x0F_0000;
-pub const EV_END: u32 = EV + 2 * SECTOR;
+pub const EV: u32 = flashmap::EVENTS.at;
+pub const EV_END: u32 = flashmap::EVENTS.end();
 const EV_REC: usize = 64;
 const EV_TEXT: usize = 24;
 const _: () = assert!(EV_TEXT + crate::events::TEXT <= EV_REC - 4 && EV_END == LOG);
 
 /// The APRS messages' log.
-pub const MS: u32 = STORE_END;
-pub const MS_END: u32 = MS + 4 * SECTOR;
+pub const MS: u32 = flashmap::MESSAGES.at;
+pub const MS_END: u32 = flashmap::MESSAGES.end();
 pub const MS_REC: usize = 128;
-/// The satellites' two sectors, up to the event log ([`crate::satstore`]).
-pub const SATS_END: u32 = EV;
 
 /// What the decoders hear that is longer than an event (docs/DECODERS.md): long pages' texts, and ACARS.
-pub const DC: u32 = 0x0F_E000;
-pub const DC_END: u32 = DC + 2 * SECTOR;
+pub const DC: u32 = flashmap::DECODED.at;
+pub const DC_END: u32 = flashmap::DECODED.end();
 pub const DC_REC: usize = 256;
 const _: () = assert!(KEEP_END == DC); // (the reset takes the two as one)
 
@@ -385,14 +383,8 @@ impl Ring {
 }
 
 /// What APRS keeps ([`crate::keep`]): two sectors.
-pub const KEEP: u32 = 0x0F_C000;
-const KEEP_END: u32 = KEEP + 2 * SECTOR;
-
-/// The flash the store writes, and nothing else is: its sectors, the logs, the satellites, APRS's and the waypoints. (The radio's driver checks it too.)
-pub const fn owned(a: u32, len: u32) -> bool {
-    let end = a.saturating_add(len);
-    a >= META && end <= SATS_END || a >= EV && end <= LOG_END || a >= PLACES && end <= MORE_END || a >= DC && end <= DC_END || a >= KEEP && end <= KEEP_END || a >= WPS && end <= WPS_END
-}
+pub const KEEP: u32 = flashmap::APRS.at;
+const KEEP_END: u32 = flashmap::APRS.end();
 
 /// A record of the decoders' log: [8] what it is, and a page's text at [DC_TEXT] (ACARS's: acars.rs).
 pub const PAGE_KIND: u8 = 1;
@@ -911,19 +903,17 @@ impl Store {
     /// write that isn't the store's; anywhere else is refused, here and in the radio's driver.
     pub(crate) fn fonts_write(&mut self, a: u32, d: Option<&[u8]>) -> Done {
         let n = d.map_or(SECTOR, |d| d.len() as u32);
-        match self.f.as_deref_mut().filter(|f| f.writable() && (crate::fonts::ours(a, n) || crate::overlay::ours(a, n))) {
-            Some(f) => {
-                if crate::fonts::ours(a, n) {
-                    crate::fonts::changing();
-                } else {
-                    crate::overlay::changing();
-                }
-                match d {
-                    Some(d) => f.program(a, d),
-                    None => f.erase(a),
-                }
-            }
-            None => Err(READ_ONLY),
+        let f = self.f.as_deref_mut().filter(|f| f.writable()).ok_or(READ_ONLY)?;
+        if crate::fonts::ours(a, n) {
+            crate::fonts::changing();
+        } else if crate::overlay::ours(a, n) {
+            crate::overlay::changing();
+        } else if !crate::bootpic::ours(a, n) {
+            return Err(READ_ONLY);
+        }
+        match d {
+            Some(d) => f.program(a, d),
+            None => f.erase(a),
         }
     }
 
@@ -989,6 +979,15 @@ impl Store {
             return None;
         }
         channel_load(num, b.get(2..2 + b[1] as usize)?)
+    }
+
+    /// What channel `num`'s record is, whatever its number (its first word).
+    pub(crate) fn sum(&self, num: u16) -> u32 {
+        let mut b = [0u8; SLOT];
+        if let Some(f) = self.f.as_deref() {
+            f.read(ch_addr(num), &mut b);
+        }
+        fnv(0x811C_9DC5, &b[4..])
     }
 
     /// The channel numbers in use, in order.
@@ -1284,11 +1283,14 @@ impl Store {
             vals[..n].copy_from_slice(&v[2..2 + n]);
         }
         let seen = v[SLOT - 1].wrapping_add(1);
+        if seen < 6 {
+            crate::model::before_97(s, vals.get(crate::Item::Tot as usize).copied().unwrap_or(1));
+        }
         if seen < 5 {
             crate::model::unused(s);
         }
         if seen < 4 {
-            (s.pon, s.boot_card) = (1, false);
+            (s.pon, s.boot_card) = (1, 0);
         }
         if seen < 3 {
             (s.cw_id, s.tx_hpf, s.preemph, s.rx_hpf) = (0, true, true, true);
@@ -1504,6 +1506,11 @@ impl Store {
         seq.wrapping_sub(self.logs[k].start) as i32 >= 0
     }
 
+    /// The number the next record gets. It goes on over a start, and past the records deleted.
+    pub(crate) fn log_seq(&self, k: usize) -> u32 {
+        self.logs[k].seq
+    }
+
     /// An event into the log.
     pub fn log_event(&mut self, e: &Event) -> Done {
         self.log_add(EVENTS, &mut ev_rec(e))
@@ -1592,10 +1599,15 @@ impl Store {
     /// Everything this firmware keeps for the user gone (0 9 7 2, BOOT-14): the channels' positions, the range presets, HF
     /// mode's memory, the messages, the satellites, the event log, the slots, what APRS keeps, what the decoders heard, the waypoints,
     /// then the settings, zones and channels. The next start makes the store new, also after a cut from
-    /// the mark on; before it, all that counts is still there. Nothing is stored any more until then. Only the store's own sectors.
+    /// the mark on; before it, all that counts is still there. Nothing is stored any more until then. Only the store's own sectors, and the boot picture's.
     #[inline(never)]
     pub fn wipe(&mut self) -> Done {
+        // the boot picture (BOOT-14.3), its header last: a reset cut short finds the rest at the next one
+        let picture = crate::bootpic::stored(self).is_some();
         let mut g = self.open()?;
+        for a in (0..if picture { crate::bootpic::ROOM / SECTOR } else { 0 }).rev() {
+            g.0.erase(crate::bootpic::AT + a * SECTOR)?;
+        }
         // (their one sector only when it is ours, and by the scratch: cut short, it could be told from somebody else's no more)
         if head_is(&*g.0, WPS, &crate::wps::HEAD) {
             rewrite(&mut g, WPS, &crate::wps::HEAD, &mut |_, b| *b = [EMPTY; SLOT])?;

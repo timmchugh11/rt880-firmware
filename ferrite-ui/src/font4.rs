@@ -4,47 +4,68 @@
 //! draws), as runs of consecutive code points beside the glyphs (four bytes a run, not two a character: ASCII is
 //! one run). Lookup walks the runs (ASCII first); a character the font lacks draws as '?'.
 
-/// A glyph in six bytes: about 600 of them are built in. Its pixels are cut to its ink (`tools/fontgen.py`): no
-/// blank row or column on any side, `x` and `y` saying where they go from the pen on the baseline.
+/// Four bytes per glyph. The font generator collects the distinct horizontal and
+/// vertical measurements separately. The indices are checked at compile time.
+#[derive(Clone, Copy)]
 pub struct Glyph4 {
-    /// Offset of the glyph's pixels in `bits` (two pixels per byte).
     pub off: u16,
-    /// Width (6 bits), height (6 bits), x (4 bits, signed)
-    whx: u16,
-    /// Advance (6 bits), y (7 bits, signed)
-    ay: u16,
+    horizontal: u8,
+    vertical: u8,
+}
+
+include!("metrics.rs");
+
+const fn index(table: &[u16], v: u16) -> u8 {
+    let mut k = 0;
+    while k < table.len() {
+        if table[k] == v {
+            assert!(k <= 255);
+            return k as u8;
+        }
+        k += 1;
+    }
+    panic!("missing glyph metrics")
 }
 
 impl Glyph4 {
-    /// (`assets.rs` builds every glyph with this at compile time: one that doesn't fit its bits doesn't build)
     pub const fn new(off: u16, w: u8, h: u8, x: i8, y: i8, adv: u8) -> Self {
-        assert!(w < 64 && h < 64 && adv < 64 && x >= -8 && x < 8 && y >= -64 && y < 64, "a glyph outside its bits");
-        Glyph4 { off, whx: w as u16 | (h as u16) << 6 | (x as u16) << 12, ay: adv as u16 | ((y as u16) & 127) << 6 }
+        assert!(w < 32 && h < 64 && x >= -1 && x <= 6 && y <= 1);
+        let horizontal = index(&X, w as u16 | ((x + 1) as u16) << 5 | (adv as u16) << 8);
+        let vertical = index(&Y, h as u16 | ((1 - y as i16) as u16) << 6);
+        let g = Glyph4 { off, horizontal, vertical };
+        assert!(g.w() == w as i32 && g.h() == h as i32);
+        assert!(g.x() == x as i32 && g.y() == y as i32 && g.adv() == adv as i32);
+        g
     }
 
-    #[inline(always)]
-    pub fn w(&self) -> i32 {
-        (self.whx & 63) as i32
+    /// How many pixels it has.
+    pub const fn pixels(&self) -> usize {
+        (self.w() * self.h()) as usize
     }
 
-    #[inline(always)]
-    pub fn h(&self) -> i32 {
-        (self.whx >> 6 & 63) as i32
+    /// The same glyph with its pixels at `off`.
+    pub const fn moved(&self, off: u16) -> Self {
+        Glyph4 { off, horizontal: self.horizontal, vertical: self.vertical }
     }
 
-    #[inline(always)]
-    pub fn x(&self) -> i32 {
-        (self.whx as i16 >> 12) as i32
+    pub const fn w(&self) -> i32 {
+        (X[self.horizontal as usize] & 31) as i32
     }
 
-    #[inline(always)]
-    pub fn y(&self) -> i32 {
-        ((self.ay << 3) as i16 >> 9) as i32
+    pub const fn h(&self) -> i32 {
+        (Y[self.vertical as usize] & 63) as i32
     }
 
-    #[inline(always)]
-    pub fn adv(&self) -> i32 {
-        (self.ay & 63) as i32
+    pub const fn x(&self) -> i32 {
+        (X[self.horizontal as usize] >> 5 & 7) as i32 - 1
+    }
+
+    pub const fn y(&self) -> i32 {
+        1 - (Y[self.vertical as usize] >> 6) as i32
+    }
+
+    pub const fn adv(&self) -> i32 {
+        (X[self.horizontal as usize] >> 8) as i32
     }
 }
 

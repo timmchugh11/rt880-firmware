@@ -1281,7 +1281,7 @@ fn repeater_shots(dir: PathBuf) {
 }
 
 /// The startup screen and its settings, in Dark and Daylight.
-fn hello_shots(dir: PathBuf) {
+fn hello_shots(dir: PathBuf, picture: Option<PathBuf>) {
     use rt880_app::Item;
     std::fs::create_dir_all(&dir).expect("shots dir");
     for (t, theme) in ["dark", "daylight"].into_iter().enumerate() {
@@ -1298,7 +1298,7 @@ fn hello_shots(dir: PathBuf) {
             set.set_callsign(if name == "none" { b"N0CALL" } else { b"Q0TEST" });
             set.pon_text.set(b"Shed radio, no. 2");
             set.pon = 1 + (name == "text") as u8;
-            set.boot_card = name.starts_with("card");
+            set.boot_card = name.starts_with("card") as _;
             if name == "card" {
                 set.set_owner_line(0, b"A. Person");
                 set.set_owner_line(2, b"a.person.with.a.long@name.example.org");
@@ -1329,6 +1329,35 @@ fn hello_shots(dir: PathBuf) {
                 sim.digits("3");
                 shot(&mut sim, "0733");
             }
+        }
+        // the owner's picture (tools/rt880_picture.py --save): half drawn, whole, home after it, and its two rows
+        if let Some(v) = picture.as_ref().map(|p| std::fs::read(p).expect("the picture")) {
+            let mut sim = Sim::new(spi_memory());
+            chip().as_mut().expect("a chip").program(rt880_app::bootpic::AT, &v);
+            let mut set = ferrite_app::settings::Settings::DEFAULT;
+            (set.theme, set.boot_card) = (t as u8, ferrite_app::settings::BOOT_PICTURE);
+            sim.app.set_all(&set);
+            sim.app.set_value(Item::Theme, t as u8);
+            sim.app.hello(sim.ms);
+            for n in 1..=45 {
+                sim.app.tick(sim.ms + 10 * n, &rt880_app::model::Live::new());
+                sim.app.render(&mut sim.fb);
+                if n == 16 || n == 45 {
+                    let p = dir.join(format!("hello-picture{}-{theme}.png", if n == 16 { "-half" } else { "" }));
+                    save_png(&sim.fb, &p);
+                    println!("{}", p.display());
+                }
+            }
+            sim.run(9_000);
+            shot(&mut sim, "picture-after");
+            sim.tap(Key::Menu);
+            sim.digits("0733");
+            shot(&mut sim, "picture-0733");
+            sim.tap(Key::Menu);
+            sim.digits("4");
+            shot(&mut sim, "picture-0734");
+            sim.tap(Key::Menu);
+            shot(&mut sim, "picture-073");
         }
     }
 }
@@ -1487,7 +1516,7 @@ fn tx_shots(dir: PathBuf) {
         over(&mut sim, 27_000);
         shot(&mut sim, "7-too-near");
         // TX-38: overs of 3 minutes at High until it is hot
-        sim.app.set_value(rt880_app::Item::Tot, 3);
+        sim.app.set_value(rt880_app::Item::Tot, 5);
         sim.app.set_value(rt880_app::Item::Power, 2);
         sim.script = Some(|_, l| l.tx_state = 1);
         over(&mut sim, 170_000);
@@ -2516,7 +2545,7 @@ fn main() {
         Some("edit-shots") => edit_shots(PathBuf::from(args.get(2).map(|s| s.as_str()).unwrap_or("shots"))),
         Some("grey-shots") => grey_shots(PathBuf::from(args.get(2).map(|s| s.as_str()).unwrap_or("shots"))),
         Some("repeater-shots") => repeater_shots(PathBuf::from(args.get(2).map(|s| s.as_str()).unwrap_or("shots"))),
-        Some("hello-shots") => hello_shots(PathBuf::from(args.get(2).map(|s| s.as_str()).unwrap_or("shots"))),
+        Some("hello-shots") => hello_shots(PathBuf::from(args.get(2).map(|s| s.as_str()).unwrap_or("shots")), args.get(3).map(PathBuf::from)),
         Some("everyday-shots") => everyday_shots(PathBuf::from(args.get(2).map(|s| s.as_str()).unwrap_or("shots"))),
         Some("aprs-shots") => aprs_shots(PathBuf::from(args.get(2).map(|s| s.as_str()).unwrap_or("shots"))),
         Some("decoder-shots") => decoder_shots(PathBuf::from(args.get(2).map(|s| s.as_str()).unwrap_or("shots"))),

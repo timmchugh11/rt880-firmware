@@ -1499,7 +1499,7 @@ fn a_channels_own_step() {
         assert_eq!((has(&mut r, "118.010"), has(&mut r, "118.008")), (name, !name), "its editor, {n}");
         hold(&mut r, Key::Exit);
     }
-    // Frequency chosen in 0 7 3 4
+    // Frequency chosen in 0 7 3 5
     let mut s = *r.app.settings();
     s.air_freq = true;
     r.app.set_all(&s);

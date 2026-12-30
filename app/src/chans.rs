@@ -21,17 +21,50 @@ use ferrite_ui::widgets as w;
 
 /// Slot `s` onto a frequency of its own (typed, or from the scope or the counter). Off a channel, the channel's
 /// shift and tones stay behind (Ferrite's VFO has its own settings, never the channel's), so PTT transmits on the
-/// frequency shown; V/M goes back to the channel.
-pub(crate) fn to_vfo(app: &mut App, s: u8, f: Freq10) {
+/// frequency shown; V/M goes back to the channel. False, and said, in channel-only mode (PIN-5): every way to a frequency
+/// comes through here.
+#[must_use]
+pub(crate) fn to_vfo(app: &mut App, s: u8, f: Freq10) -> bool {
+    if app.chan_only() {
+        return false;
+    }
+    leaving(app, s as usize);
     crate::scan::leave(app, s);
     let sl = &mut app.slots[s as usize];
     sl.local = false;
-    if let Some(n) = sl.chan.take() {
+    if sl.chan.take().is_some() {
         (sl.tone, sl.rx_tone, sl.offset, sl.split, sl.reverse) = (0, 0, 0, false, false);
         sl.sq = app.own_sq[s as usize];
-        app.last_chan[s as usize] = Some(n);
     }
     sl.to(f);
+    true
+}
+
+/// PIN-5: in channel-only mode a slot on its VFO is back on the channel it left, however the mode came on (0 9 3 2, Console), and as
+/// soon as what has the slot for a while has given it back: a scan of a band ends for it; APRS mode or the pager on slot C, a
+/// satellite, HF mode, the crossband repeater. (One that has had none stays, as Ferrite's.)
+pub(crate) fn only(app: &mut App) {
+    if !app.set.chan_only || app.on_air() || app.hf.on || app.sat_on() || app.xb_on() {
+        return;
+    }
+    for s in 0..SLOTS {
+        let last = app.last_chan[s].filter(|&n| app.slots[s].chan.is_none() && app.store.has(n));
+        if let Some(n) = last.filter(|_| s != crate::msgs::C || app.msgs.own.is_none()) {
+            if app.scan.on && s == app.active as usize {
+                crate::scan::stop(app);
+            }
+            tune(app, s as u8, n);
+            app.full |= app.slots[s].chan.is_some(); // (a record that can't be read: not drawn again each pass)
+        }
+    }
+}
+
+/// Slot `k` is about to go to its VFO: V/M's way back is its own channel, not one a call or a scan has it on.
+pub(crate) fn leaving(app: &mut App, k: usize) {
+    if let Some(n) = app.slots[k].chan {
+        app.last_chan[k] = app.own_slot(k).chan.or(Some(n));
+    }
+    app.zw.back[k] = None;
 }
 
 /// Slot `a` is on a channel with a squelch of its own (CHAN-14).
@@ -45,14 +78,43 @@ pub(crate) fn off(sl: &mut Slot, own: u8) {
     (sl.chan, sl.sq, sl.local) = (None, own, false);
 }
 
-/// Channel `num` was changed or deleted: the slots on it follow, retuned to what it now is, or back to VFO.
+/// Everything that is on a channel or goes back to one: the three slots; what each goes back to after a call in the zones, a scan or HF
+/// mode, APRS mode or the pager, a satellite. Place `i` of them, and its slot.
+fn place(app: &mut App, i: usize) -> Option<(usize, &mut Slot)> {
+    match i {
+        0..SLOTS => Some((i, &mut app.slots[i])),
+        3..6 => app.zw.back[i - 3].as_mut().map(|s| (i - 3, s)),
+        6 if app.scan.on || app.hf.on => Some((if app.hf.on { app.hf.slot } else { app.active } as usize, &mut app.scan.from)),
+        7 => app.msgs.own.as_mut().map(|s| (crate::msgs::C, s)),
+        8 => app.sat.own.as_mut().map(|o| (o.0 as usize, &mut o.2)),
+        _ => None,
+    }
+}
+const PLACES: usize = 9;
+
+/// The channel a slot was on or goes back to when it was deleted: its number and one (0: none; [`WAY`]: only V/M goes back to it), and what
+/// its record was. Console gives a channel another number by deleting it and writing it there: [`found`].
+pub(crate) type Gone = (u16, u32);
+const WAY: u16 = 0x8000;
+
+/// Channel `num` was changed or deleted: the slots on it follow, retuned to what it now is, or back to VFO; so do those that are to go
+/// back to it.
 pub(crate) fn follow(app: &mut App, num: u16) {
-    for s in 0..SLOTS as u8 {
-        if app.slots[s as usize].chan == Some(num) {
-            if app.store.has(num) {
-                tune(app, s, num);
-            } else {
-                off(&mut app.slots[s as usize], app.own_sq[s as usize]);
+    let (c, own) = (app.store.get(num), app.own_sq);
+    let gone = (num + 1, app.store.sum(num));
+    for k in 0..SLOTS {
+        if c.is_none() && app.last_chan[k] == Some(num) {
+            app.gone[k] = (gone.0 | WAY, gone.1);
+        }
+    }
+    for i in 0..PLACES {
+        let Some((k, s)) = place(app, i).filter(|p| p.1.chan == Some(num)) else { continue };
+        match &c {
+            Some(c) if i < SLOTS => apply(app, k as u8, c),
+            Some(c) => *s = slot_on(s, own[k], c),
+            None => {
+                off(s, own[k]);
+                app.gone[k] = gone;
             }
         }
     }
@@ -61,6 +123,42 @@ pub(crate) fn follow(app: &mut App, num: u16) {
         (app.set.home_ch, app.dirty) = (None, true);
     }
     app.full = true;
+}
+
+/// Channel `old` has the number `new` now (EDIT-5): whatever goes by it here, the slots on it with it. Whether it is the home channel
+/// (CHAN-18): that is to be saved. (A copy for each page that has it: Console's 0, the channel editor's 1.)
+pub(crate) fn renumbered<const P: u8>(app: &mut App, old: u16, new: u16) -> bool {
+    core::hint::black_box(P);
+    for i in 0..PLACES {
+        if let Some((_, s)) = place(app, i).filter(|p| p.1.chan == Some(old)) {
+            s.chan = Some(new);
+        }
+    }
+    let home = app.set.home_ch == Some(old);
+    if home {
+        app.set.home_ch = Some(new);
+    }
+    app.last_chan.iter_mut().flatten().chain(&mut app.zone_last).chain(&mut app.local.nums).filter(|n| **n == old).for_each(|n| *n = new);
+    follow(app, new);
+    home
+}
+
+/// Console's session is over: a channel deleted in it that a slot was on, and that is there at another number, was only given that number.
+/// The slot is on it again, unless it has been moved since.
+#[inline(never)]
+pub(crate) fn found(app: &mut App) {
+    for k in 0..SLOTS {
+        let (old, sum) = app.gone[k];
+        let new = app.store.nums().find(|&n| old != 0 && app.store.sum(n) == sum);
+        let Some(c) = new.and_then(|n| app.store.get(n)) else { continue };
+        let num = (old & !WAY) - 1;
+        for i in 0..PLACES {
+            if let Some((_, s)) = place(app, i).filter(|p| old & WAY == 0 && p.0 == k && p.1.chan.is_none() && p.1.f == c.rx) {
+                s.chan = Some(num);
+            }
+        }
+        renumbered::<0>(app, num, c.num);
+    }
 }
 
 /// EDIT-4: a setting kept (MENU) with the slot on a channel goes into the channel too: its mode, shift or power, and
@@ -95,9 +193,11 @@ pub(crate) fn put(app: &mut App, c: ferrite_app::chan::Channel) -> bool {
     r.is_ok()
 }
 
-/// Slot `s` to channel `num`: its frequency, mode, tone and shift or split.
+/// Slot `s` to channel `num`, chosen: its frequency, mode, tone and shift or split. It is the slot's own now, the one the
+/// zone watch has it on for a call too.
 pub(crate) fn tune(app: &mut App, s: u8, num: u16) {
     if let Some(c) = app.store.get(num) {
+        app.zw.back[s as usize] = None;
         apply(app, s, &c);
     }
 }
@@ -381,7 +481,8 @@ pub(crate) fn group<const P: u8>(app: &mut App, s: u8, d: i32) {
         };
         if let Some(num) = to {
             if from < n {
-                app.zone_last[from as usize] = c.num;
+                // (its own, not the one a call has it on)
+                app.zone_last[from as usize] = app.own_slot(k).chan.unwrap_or(c.num);
             }
             tune(app, s, num);
             app.slots[k].local = r == n;
@@ -430,10 +531,12 @@ fn open(app: &mut App) {
                 if !in_range(a, c.rx) {
                     return app.note("Not on this slot", range_text(a));
                 }
-                to_vfo(app, a, c.rx);
-                app.slots[a as usize].mode = 6;
-                app.home();
-                return app.note_buf("Station", trim(&c.name));
+                if to_vfo(app, a, c.rx) {
+                    app.slots[a as usize].mode = 6;
+                    app.home();
+                    app.note_buf("Station", trim(&c.name));
+                }
+                return;
             }
             if z == HF_MEMS {
                 // CHAN-26: its frequency and mode, back in HF mode

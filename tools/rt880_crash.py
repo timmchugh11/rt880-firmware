@@ -18,9 +18,12 @@ CASES = ((1, "a fault", 1, 10), (2, "the main loop standing still", 2, 45))
 
 def ask(l, *op):
     try:
-        return l.ask(0x7E, bytes(op), timeout=0.4, tries=1)[1]
+        status, data = l.ask(0x7E, bytes(op), timeout=0.4, tries=1)
     except SystemExit:  # no answer
         return None
+    if op[0] == 0x1F and status != 0:
+        raise SystemExit(f"crash test refused ({status}), needs --diag or --bench and an idle transmitter")
+    return data
 
 
 def start(l):

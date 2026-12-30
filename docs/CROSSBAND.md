@@ -24,7 +24,7 @@ antenna besides the carrier, and the heat. Until the bench test below has been d
 | Talk through it with the radio's own microphone | No. The microphone reaches BK-A alone. PTT makes BK-A transmit as always, and the repeater waits |
 | Satellites: hear the downlink while talking | No, for the same reason: what BK-B can send is what BK-A hears, or its own tones |
 | Satellites: Doppler on both sides | Yes, but BK-B isn't needed: BK-A is retuned for each over, for the downlink while listening and the uplink while talking |
-| Watch a second channel, or a second receiver | No. BK-B's receive input isn't connected |
+| Watch a second channel, or a second receiver | No. BK-B's receive input isn't connected, and it hears nothing by leakage (measured 2026-12-30, HARDWARE.md) |
 | A talk-around (the repeater's output frequency used directly) | Needs one chip only; BK-B adds nothing |
 | Beacon, tone or data on one band while BK-A listens on the other | Possible with the same hardware path; no use planned |
 
@@ -39,7 +39,7 @@ has not been measured.
 | BK-A's audio to BK-B | BK-A's audio output, R135 and R545 (both 0 ohm, fitted), C489 (1 uF), BK-B's microphone input. No attenuator between them | Stock's monitor setting drives PC4 low and it still repeats, so the audio goes through R545 | Agree. The level isn't known |
 | PC4 | The switch U501: low, BK-A's audio also goes to the speaker's path; high, only to BK-B | Stock: low with its monitor on, high with it off. This firmware sets PC4 low at the start and leaves it | Agree. The speaker is silenced by its amplifier (PF8), as always here |
 | The microphone to BK-B | Not drawn: the other half of U501 feeds BK-A only | Stock refuses PTT while it repeats | Agree: not possible |
-| BK-B's receive input | L400 and C461 to a stub; its audio output's C433 not fitted | Neither firmware reads a signal from it; fagci says the same | Agree: BK-B can't receive |
+| BK-B's receive input | L400 and C461 to a stub; its audio output's C433 not fitted | Neither firmware reads a signal from it; fagci says the same | Agree: BK-B can't receive. Measured 2026-12-30: at least 48 to 66 dB deafer than BK-A |
 | BK-B's carrier to the amplifiers | Its output through D412 (UHF) or D413 (VHF) to the same driver and PA as BK-A's, each chip's diodes biased from the PA's supply through the switch U403 | Stock sets BK-B's REG_33 GPIO 2 (0x10), which turns U403 and U402 to BK-B, before the drive | Agree with stock. **nicFW never sets it** (below) |
 | The PA's supply | 5TV (VHF) and 5TU (UHF), switched by **BK-A's** REG_33 GPIO 3 (0x08) and GPIO 4 (0x04) | Stock: BK-A's 0x08 or 0x04 for BK-B's transmission; nicFW too | Agree. So whatever takes BK-A's two bits away takes the PA's supply from BK-B too |
 | The PA's level | Both chips' ramp outputs meet, through diodes, in one power loop | Stock and nicFW write BK-B's REG_36 as they write BK-A's | Agree. That BK-A's calibration codes give the same power from BK-B is not known |

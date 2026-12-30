@@ -4,13 +4,14 @@ answers type | 0x80 with the same seq and a status byte first), for backups and 
 
   python tools/rt880_link.py PORT info
   python tools/rt880_link.py PORT dump-boot OUT.bin      # the stock bootloader, 0x08000000-0x080027FF (radio only)
+  python tools/rt880_link.py PORT dump-spi OUT.880spi    # all 4 MB of the SPI flash: a full backup, some 8 minutes
   python tools/rt880_link.py PORT read ADDR LEN          # SPI flash bytes (hex out)
   python tools/rt880_link.py PORT fonts                  # whether it has its channel names' fonts
   python tools/rt880_link.py tcp:127.0.0.1:7300 info     # the simulator's cable
 
-Requests: INFO (0x02), DATA_READ (0x61: op 0, address u32, length u8 up to 232; op 0x80 alone: the fonts).
+Requests: INFO (0x02), DATA_READ (0x61: op 0, address u32, length u8 up to 232; op 1, address u32, length u32: a CRC-32; op 0x80 alone: the fonts).
 """
-import hashlib, socket, struct, sys, time
+import hashlib, os, socket, struct, sys, time, zlib
 
 INFO, DATA_READ = 0x02, 0x61
 READ_MAX = 232
@@ -125,6 +126,25 @@ class Link:
         return b
 
 
+def full(l, path, size=4 << 20, step=4096, say=print):
+    """All of the SPI flash into a file, only read; each 4 KB checked by the radio's own CRC-32 of it. A few minutes."""
+    if os.path.exists(path):
+        raise SystemExit(f"{path} is already there")
+    img = bytearray()
+    while len(img) < size:
+        a, b = len(img), b""
+        while len(b) < step:
+            b += l.read(a + len(b), min(READ_MAX, step - len(b)))
+        if l.ask(DATA_READ, struct.pack("<BII", 1, a, step)) != (0, struct.pack("<I", zlib.crc32(b))):
+            raise SystemExit(f"what was read at {a:#08x} isn't what the radio has there: nothing saved")
+        img += b
+        if len(img) % (size // 16) == 0:
+            say(f"  {len(img) >> 10} KB of {size >> 10}")
+    with open(path, "xb") as f:
+        f.write(img)
+    say(f"saved {path}: {len(img)} bytes, sha256 {hashlib.sha256(img).hexdigest()}. It has this radio's calibration in it: keep it, and keep it to yourself")
+
+
 def main():
     spec, cmd = sys.argv[1], sys.argv[2]
     l = Link(spec)
@@ -146,6 +166,8 @@ def main():
             raise SystemExit("this firmware has them built in")
         good, at, room, build = struct.unpack("<BII16s", b)
         print("good" if good else "MISSING, or an older version's: names or frequencies are in a plain font", f"(at {at:#08x}, {room} bytes, for build {build.rstrip(bytes(1)).decode()})")
+    elif cmd == "dump-spi":
+        full(l, sys.argv[3])
     elif cmd == "dump-boot":
         base, size = 0x08000000, 0x2800
         img = bytearray()

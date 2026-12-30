@@ -7,9 +7,8 @@
 //! it. Nothing is loaded before one is opened: starting, home, tuning, transmitting, the menus' lists, the link's reads and an install
 //! need none of it (a setting's value is changed on a page).
 //!
-//! **The part, in three places** ([PLACES]): in the first an entry of 16 bytes a page (the CRC-32 of the firmware it was linked with, its own bytes' CRC-32, where and
-//! how long), then the pages, and the text fonts' pixels in the same way ([FONTS]). What doesn't fit there is in the second place, then the third, each behind a head of its own that
-//! only an install reads (whose the place is: tools/rt880_slot.py); the entries say where. The firmware's CRC-32 is the slot image's own (its trailer, tools/rt880_slot.py), so a page of
+//! **The part** ([PART]): an entry of 16 bytes a page (the CRC-32 of the firmware it was linked with, its own bytes' CRC-32, where and
+//! how long), then the pages, and the text fonts' pixels in the same way ([FONTS]). The firmware's CRC-32 is the slot image's own (its trailer, tools/rt880_slot.py), so a page of
 //! any other build, a blank or half written part or a damaged page is never run: the screen says so ([absent]).
 //!
 //! **Never while transmitting:** then none is loaded and none runs (App::on_air, which asks the radio's own flag too:
@@ -18,8 +17,7 @@
 //! **A page is gone once another is loaded:** what one leaves behind has to be copied (a `Buf`), never a reference or a
 //! function of its own. tools/pages.py knows every pointer the statics can hold and stops at a new one.
 use crate::draw::{AnyPanel, Draw};
-use crate::store::SECTOR;
-use crate::{App, Screen};
+use crate::{flashmap, App, Screen};
 use core::sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed};
 use ferrite_ui::fonts::BODY_B;
 use ferrite_ui::gfx::*;
@@ -30,18 +28,13 @@ use ferrite_ui::widgets as w;
 /// from it. The stock bootloader's own RAM ends at 0x20000A80, and its REBOOT hands nothing over in RAM.
 pub const AREA: usize = 0x2000_B000;
 pub const SIZE: usize = 0x1000;
-/// Where the pages are, and how much is kept for them: the table's place, then those for what doesn't fit there. tools/pages.py
-/// fills them in this order. All are blank in both dumps of this radio, and named by no firmware of stock's or nicFW's
-/// (docs/HARDWARE.md). Another radio may have data there: an installer asks its owner first (docs/RECOVERY.md).
-/// The last is where v0.89 had its own: an install writes it once all that goes elsewhere is there and right, and then v0.89
-/// needs its pages written again (they are in its file).
-pub const PLACES: [(u32, u32); 3] = [(0x3D_D000, 0x2_2000), (0x34_3000, 0xF000), (0x0C_6000, 0xC000)];
-/// The table's.
-pub const PART: u32 = PLACES[0].0;
-pub const ROOM: u32 = PLACES[0].1;
+/// Where the pages are, and how much is kept for them ([`crate::flashmap`]). Before v0.106 they were in three places, and an install
+/// of such a version writes them there again.
+pub const PART: u32 = flashmap::PAGES.at;
+pub const ROOM: u32 = flashmap::PAGES.room;
 const ENTRY: usize = 16;
 /// How many pages the part has.
-pub const PAGES: u8 = 76;
+pub const PAGES: u8 = 77;
 /// After the pages: the pixels of three of the four text fonts, which the image hasn't (ferrite-ui/src/textpix.rs says which
 /// and how they are drawn), an entry each as a page has. Checked whole at the start ([mount]) and after an install ([good]),
 /// not at each text. Without a good one its texts are in the body font.
@@ -51,40 +44,15 @@ pub const FONTS: u8 = 3;
 /// (radio/src/main.rs). For App::on_air.
 pub static TX_ARMED: AtomicBool = AtomicBool::new(false);
 
-const _: () = {
-    let mut k = 0;
-    while k < PLACES.len() {
-        let (at, room) = PLACES[k];
-        assert!(may_be(at, room));
-        k += 1;
-    }
-};
-
-/// Whether a place may be there: whole sectors, after the calibration and stock's first data, not in the flash's last sector, and
-/// clear of what is between 0x0D2000 and 0x342FFF: what the store keeps, the fonts, and stock's own data.
-pub const fn may_be(at: u32, room: u32) -> bool {
-    let end = at.saturating_add(room);
-    at % SECTOR == 0 && room % SECTOR == 0 && room > 0 && at >= 0x0C_6000 && end <= 0x3F_F000 && (end <= crate::store::PLACES || at >= 0x34_3000)
-}
-
-/// Whether `len` bytes at `a` are in one of the pages' places.
+/// Whether `len` bytes at `a` are in the pages' place.
 pub const fn ours(a: u32, len: u32) -> bool {
-    let mut k = 0;
-    while k < PLACES.len() {
-        let (at, room) = PLACES[k];
-        if a >= at && a.saturating_add(len) <= at + room {
-            return true;
-        }
-        k += 1;
-    }
-    false
+    flashmap::PAGES.has(a, len)
 }
 
 /// `DATA_READ`'s op for the pages, as fonts.rs's ASK (a firmware without them answers "bad argument"): how many are good,
 /// how many there are (the text fonts among them), the table's place and its room (u32 each), the firmware's CRC-32 they must be for.
 pub const ASK: u8 = 0x81;
-/// And for the further places: each one's address and room (u32 each). Apart from [ASK], whose answer older installers know.
-pub const ASK_MORE: u8 = 0x82;
+// (0x82 was v0.90's to v0.105's, for the places after the first: it isn't used again)
 
 /// The page's number in the part; None: its code is in the program flash. `key`: for its keys (the longest are in halves,
 /// the drawing and the keys). tools/pages.py reads this table: one arm a line.
@@ -184,6 +152,10 @@ pub(crate) enum Work<'a> {
     LowHome,
     /// What is in the zone picked in the zones' list (App::draw_more).
     ZoneFoot,
+    /// Console's session is over: the slots whose channel it gave another number.
+    Found,
+    /// The boot picture's next strip (App::draw_more).
+    Picture,
 }
 
 /// Its page's number, after the screens' own. tools/pages.py reads this table too.
@@ -198,6 +170,7 @@ const fn work_unit(w: &Work<'_>) -> u8 {
         Work::GpsStep | Work::WpKeep | Work::WpPut(..) => 66,
         Work::LowHome => 73,
         Work::ZoneFoot => 75,
+        Work::Picture | Work::Found => 76,
     }
 }
 

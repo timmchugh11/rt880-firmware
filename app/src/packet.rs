@@ -4,6 +4,7 @@
 //! bit). The radio side runs it from its lowest interrupt, whatever the squelch says: the chip's squelch takes 0.15 s to
 //! open, which is the start of a packet, and doesn't open at all for a weak one (measured 2026-12-24).
 use crate::listen::{CHUNK, SAMPLE_HZ};
+use ferrite_app::aprs_live::uaprs::kiss::{Access, Params};
 use ferrite_core::audio::uafsk::fsk::{Config, Fsk, BELL202};
 use ferrite_core::audio::uafsk::hdlc::Deframer;
 
@@ -76,5 +77,31 @@ impl Modem {
     /// Packet tones on the channel now: nothing of ours is sent over them, and a watch doesn't look away.
     pub fn busy(&self) -> bool {
         self.fsk.busy()
+    }
+}
+
+/// When one of ours may go out on a clear channel (APRS-10): Ferrite's dice for each 100 ms of it (p-persistence, 64 in 256), so
+/// that radios which waited for the same transmission to end don't all start at once.
+pub struct Turn {
+    access: Option<Access>,
+    dice: u32,
+}
+
+impl Default for Turn {
+    fn default() -> Self {
+        Turn::new()
+    }
+}
+
+impl Turn {
+    pub const fn new() -> Self {
+        Turn { access: None, dice: 0 }
+    }
+
+    /// Asked again and again while the channel is `busy` or clear: may one go now? `noise`: anything that differs from radio to
+    /// radio and from call to call.
+    pub fn may(&mut self, now: u32, busy: bool, noise: u32) -> bool {
+        self.dice = (self.dice ^ noise).wrapping_mul(0x9E37_79B1).rotate_left(11);
+        self.access.get_or_insert_with(Access::default).may_send(&Params::default(), now, busy, (self.dice >> 24) as u8)
     }
 }

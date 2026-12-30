@@ -451,6 +451,63 @@ fn off_is_off_from_the_start() {
     assert!(r.app.gps().seen, "but the rows stay");
 }
 
+/// PWR-24.4: Low Power Mode has the receiver off, whatever 0 6 1 says and whatever is open, as Ferrite's (`gps_cfg`: "On: off in the
+/// mode too"); it is on again, by itself, as the mode ends, and no setting has changed.
+#[test]
+fn low_power_mode_has_it_off() {
+    // for how many of the next five seconds it is on (ms)
+    let on = |r: &mut Radio| {
+        let was = r.on;
+        r.run(5_000);
+        r.on - was
+    };
+    for gps in [GPS_ON, 2] {
+        let mut r = Radio::on(Spi::default(), Wire::At(9600), |s| (s.gps, s.clock_gps) = (gps, true));
+        r.run(20_000);
+        assert!(r.app.gps().seen);
+        if gps == GPS_ON {
+            assert!(r.app.fix().is_some());
+            assert_eq!(on(&mut r), 5_000);
+        }
+        let was = *r.app.settings();
+        r.app.set_value(Item::Lpm, 1);
+        r.run(1_000);
+        assert!(r.app.low_power());
+        assert_eq!((on(&mut r), r.app.gps_line(), r.app.gps_state().0 as u8), (0, None, GpsState::Off as u8), "0 6 1 at {gps}");
+        // its pages don't turn it on
+        r.menu(&[0, 6, 2]);
+        assert_eq!(on(&mut r), 0, "0 6 1 at {gps}, {:?}", r.app.screen());
+        r.app.set_value(Item::Lpm, 0);
+        r.run(1_000);
+        assert_eq!(*r.app.settings(), was);
+        assert_eq!(on(&mut r), 5_000, "0 6 1 at {gps}: the page needs it");
+        r.run(20_000);
+        assert!(r.app.fix().is_some(), "and there it is again");
+    }
+    // the search of the first seconds is over in ten: with the mode on from the start a receiver is still found, then switched off
+    let mut r = Radio::on(Spi::default(), Wire::At(9600), |s| (s.gps, s.lpm) = (GPS_ON, 1));
+    r.run(15_000);
+    assert!(r.app.low_power() && r.app.gps().seen);
+    assert_eq!(on(&mut r), 0);
+}
+
+/// 0 6 1 looked at, past Off: the receiver stays on and the fix with it. Off is at MENU.
+#[test]
+fn the_fix_stays_when_the_setting_is_looked_at() {
+    let mut r = Radio::on(Spi::default(), Wire::At(9600), |s| s.gps = GPS_ON);
+    r.run(20_000);
+    assert!(r.app.fix().is_some());
+    r.menu(&[0, 6, 1]);
+    for _ in 0..4 {
+        r.tap(Key::Up);
+        r.run(1_000);
+        assert!(r.app.fix().is_some() && r.on != 0, "at {}", r.app.get(Item::Gps));
+    }
+    r.tap(Key::Exit);
+    r.run(1_000);
+    assert!(r.app.fix().is_some());
+}
+
 /// A receiver at another rate is found by trying them; one that changes its rate while running, too.
 #[test]
 fn the_rate_is_found() {
@@ -1395,6 +1452,8 @@ fn what_the_pages_say() {
     assert_eq!(r.app.screen(), Screen::GpsSky);
     let w = r.words();
     assert!(w.contains("in view") && w.contains("9 used"), "{w}");
+    // GPS-18.1: the colours are dots, never named (a theme has its own)
+    assert!(w.contains("Used:") && w.contains("BeiDou") && !w.contains("blue") && !w.contains("violet"), "{w}");
     r.hold(Key::Menu);
     r.tap(Key::Digit(4));
     r.tap(Key::Menu);

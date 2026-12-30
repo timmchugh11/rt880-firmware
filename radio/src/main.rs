@@ -14,8 +14,8 @@
 //! - **A radio with another bootloader** than the one this was tried beside is receive only too (`known_radio`).
 //! - **The tx-bench build** (a cargo feature: `python tools/build.py --bench`) transmits dry only: the guard refuses
 //!   the PA's switches and its drive whatever is keyed (`dry_ok`), and the cable may key it for 10 s (app/src/bench.rs).
-//! - **The SPI flash** is written only in the store's own sectors (0x0D8000-0x0E9FFF and its logs, 0x0F0000-0x0F3FFF)
-//!   and the name fonts' area (0x0F4000-0x0FBFFF, an install over the cable alone): the driver refuses the rest, the
+//! - **The SPI flash** is written only where app/src/flashmap.rs says: the owner's data by the store, the pages' and the
+//!   name fonts' areas by an install over the cable alone. The driver refuses the rest, the
 //!   factory calibration first of all. The MCU's flash is never written.
 //! - **Clocks:** the internal 8 MHz clock into the PLL, 135 MHz; time from the cycle counter. Interrupts: SysTick, 10 ms (it turns
 //!   the transmitter off if the main loop doesn't, and restarts a radio whose main loop has stopped); USART6, the cable's
@@ -31,7 +31,8 @@ use ferrite_ui::panel::Panel;
 use rt880_app::decoders::{Decoder, Kind};
 use rt880_app::link::{Link, Port};
 use rt880_app::model::bk_receives;
-use rt880_app::store::{owned, Done, Flash, FAULT};
+use rt880_app::flashmap::may_write;
+use rt880_app::store::{Done, Flash, FAULT};
 use rt880_app::{fonts, App, Ev, Key, Live};
 
 mod gps;
@@ -636,6 +637,19 @@ impl Lcd {
         self.byte(d, true);
     }
 
+    /// A run of pixels: chip select down and the data line up from its first byte to its last. (Nothing else is on SPI1 or
+    /// moves these two pins; each byte still waits for its end, and for `uart_poll`.)
+    #[inline(always)]
+    fn pixels(&mut self, px: impl Iterator<Item = u16>) {
+        wr(GPIOA_CLR, B_CS);
+        wr(GPIOC_SCR, B_DC);
+        for c in px {
+            spi_x(SPI1, (c >> 8) as u8);
+            spi_x(SPI1, c as u8);
+        }
+        wr(GPIOA_SCR, B_CS);
+    }
+
     fn bus_on() {
         LCD_SCK.mux(5);
         LCD_MOSI.mux(5);
@@ -692,17 +706,11 @@ impl Panel for Lcd {
     }
 
     fn push(&mut self, c: u16, n: u32) {
-        for _ in 0..n {
-            self.data((c >> 8) as u8);
-            self.data(c as u8);
-        }
+        self.pixels((0..n).map(|_| c));
     }
 
     fn push_buf(&mut self, px: &[u16]) {
-        for &c in px {
-            self.data((c >> 8) as u8);
-            self.data(c as u8);
-        }
+        self.pixels(px.iter().copied());
     }
 }
 
@@ -741,8 +749,7 @@ fn hex(v: u32) -> [u8; 8] {
 // ---- The SPI flash ----
 
 /// The W25Q32-class flash on SPI2 (a Puya P25Q32 here, JEDEC 0x856016). v0.13: written, but only inside the
-/// store's own sectors and the name fonts' area, checked here as well as by the store: `may_write`, blank on this radio
-/// before the store (as read from the one radio tried). The calibration (0x000000-0x001FFF), the stock and nicFW areas can't be reached
+/// store's own sectors and what an install writes, checked here as well as by the store: `may_write` (app/src/flashmap.rs). The calibration (0x000000-0x001FFF), the stock and nicFW areas can't be reached
 /// from here, whatever is asked. Writes only on the known part (FL_OK); every erase and program is read back.
 struct SpiFlash;
 
@@ -755,11 +762,6 @@ fn delay_us(us: u32) {
     let n = us * (hz() / 1_000_000);
     let c0 = rd(CYCCNT);
     while rd(CYCCNT).wrapping_sub(c0) < n {}
-}
-
-/// What may be erased and programmed: the store's, the name fonts' area and the pages' (overlay.rs).
-fn may_write(a: u32, len: u32) -> bool {
-    owned(a, len) || fonts::ours(a, len) || rt880_app::overlay::ours(a, len)
 }
 
 impl SpiFlash {
@@ -1844,7 +1846,7 @@ fn main() -> ! {
             (extras, extras_at) = (app.tx_extras(), t);
         }
         let tone_scan = app.tone_searching();
-        let ctl = Ctl { aprs: app.aprs_home() && !tone_scan && !app.hunting(), mark: app.aprs_mark() && !tone_scan, dec: app.decoder(), watch: if tone_scan { 0 } else { app.watch_mask() }, monitor: app.monitor(), mute: app.muted(), off: app.off(), tail_rx: extras.tail_rx, bass: extras.rx_bass, tone_scan, save: if app.hunting() { 0 } else { app.save_level() }, input: app.last_input(), scan: app.scanning(), zones: app.zones_on() && !tone_scan };
+        let ctl = Ctl { aprs: app.aprs_home() && !tone_scan && !app.hunting(), mark: app.aprs_mark() && !tone_scan, dec: app.decoder(), watch: if tone_scan { 0 } else { app.watch_mask() }, monitor: app.monitor(), mute: app.muted(), off: app.off(), tail_rx: extras.tail_rx, bass: extras.rx_bass, tone_scan, save: if app.hunting() { 0 } else { app.save_level() }, input: app.last_input(), scan: app.scanning(), zones: app.zones_on() && !tone_scan, dtmf: app.dtmf_wanted() };
         rx.si.ask = app.seeking();
         rx.si.gain.want = app.fm_gain();
         rx.si.hf.want = app.hf_opts();
@@ -1877,12 +1879,12 @@ fn main() -> ! {
         } else if paused {
             rx.wake(); // the cable's to drive
             if XB_TX_ENABLED {
-                xb::Pair { rx: &mut rx, side: &mut xb_side, on: 0 }.paused();
+                xb::Pair { rx: &mut rx, side: &mut xb_side, on: 0, dtmf: false }.paused();
             }
             app.active()
         } else if XB_TX_ENABLED && app.xb_on() {
             // before the app's own commands: PTT takes BK-B off the air, then BK-A sends
-            let mut p = xb::Pair { rx: &mut rx, side: &mut xb_side, on: app.active() };
+            let mut p = xb::Pair { rx: &mut rx, side: &mut xb_side, on: app.active(), dtmf: ctl.dtmf };
             app.xb_step(t, &mut p);
             let on = p.on;
             xb::HUSH.store(app.xb_on() && xb::HUSH.load(Relaxed), Relaxed);
@@ -1896,7 +1898,7 @@ fn main() -> ! {
                 sl.sq = 4; // (its squelch says whether there is a signal)
             }
             let one = [sl; rt880_app::SLOTS];
-            let quiet = Ctl { aprs: false, mark: false, dec: if acars { ctl.dec } else { Kind::Off }, watch: 0, monitor: if acars { ctl.monitor } else { 0 }, mute: 0, off: 0, tail_rx: false, bass: false, tone_scan: false, save: 0, input: 0, scan: false, zones: false };
+            let quiet = Ctl { aprs: false, mark: false, dec: if acars { ctl.dec } else { Kind::Off }, watch: 0, monitor: if acars { ctl.monitor } else { 0 }, mute: 0, off: 0, tail_rx: false, bass: false, tone_scan: false, save: 0, input: 0, scan: false, zones: false, dtmf: ctl.dtmf };
             rx.poll(t, &one, app.active(), quiet);
             live.scope.open = rx.open;
             app.active()
@@ -1965,6 +1967,7 @@ fn main() -> ! {
         for k in 0..rt880_app::SLOTS {
             live.dtmf[k] = rx.dtmf[k].heard;
         }
+        #[cfg(feature = "diag")]
         match DEBUG_EVENT.swap(0, Relaxed) {
             0 => {}
             CLEAR_EVENTS if rx.txing => {} // an erase: not on the air
@@ -2039,8 +2042,8 @@ fn main() -> ! {
             }
         }
         app.render(&mut lcd);
-        if !drawn {
-            bl_set(app.backlight_duty()); // the light on once the first screen is there
+        if !drawn && !app.painting() {
+            bl_set(app.backlight_duty()); // the light on once the first screen is there, all of it
             bl_duty = app.backlight_duty();
             drawn = true;
         }
@@ -3082,6 +3085,8 @@ struct Ctl {
     scan: bool,
     /// v0.60: the zone watch (the UI says what each look is at: `App::zone_next`).
     zones: bool,
+    /// 0 4 3: the digits heard count (`App::dtmf_wanted`).
+    dtmf: bool,
 }
 
 struct Rx {
@@ -3101,6 +3106,9 @@ struct Rx {
     dtmf: [ferrite_core::dtmfrx::Track; rt880_app::SLOTS],
     /// The same digits as whole strings, for the event log.
     digits: rt880_app::events::Digits,
+    /// A tone reported twice counts once; when the chip was last looked at.
+    once: rt880_app::once::Once,
+    looked_at: u32,
     /// The (frequency in 10 Hz, Ferrite's mode id) BK-A was last asked for, received or not.
     want: Option<(u32, u8)>,
     /// The squelch level and receive tone set on BK-A (None: to be set); its open delay the short one (a scan).
@@ -3128,6 +3136,8 @@ struct Rx {
     tap: bool,
     hush: bool,
     stay: Option<u32>,
+    /// When one of ours may go on a clear channel.
+    turn: rt880_app::packet::Turn,
     /// The scan's verdict on the active slot (v0.31): its squelch once BK-A has listened long enough (None before).
     verdict: Option<bool>,
     last_rssi: u32,
@@ -3200,6 +3210,8 @@ impl Rx {
             si: Si::new(),
             dtmf: [ferrite_core::dtmfrx::Track::NEW; rt880_app::SLOTS],
             digits: rt880_app::events::Digits::new(),
+            once: rt880_app::once::Once::NEW,
+            looked_at: 0,
             want: None,
             sq: None,
             fast: false,
@@ -3216,6 +3228,7 @@ impl Rx {
             tap: false,
             hush: false,
             stay: None,
+            turn: rt880_app::packet::Turn::new(),
             verdict: None,
             last_rssi: 0,
             rssi: [-127; rt880_app::SLOTS],
@@ -3570,7 +3583,8 @@ impl Rx {
             let gone = if c.zones {
                 // SIDE1's monitor is the active slot's own; a slot muted, turned off or moved by hand while held
                 let held = matches!(self.look, Look::Hold { .. });
-                let there = slots[s].chan == self.probe.chan;
+                // (heard on its own frequency, the slot stays on its own channel)
+                let there = slots[s].chan == self.probe.chan || slots[s].f == self.probe.f;
                 self.landed |= held && there;
                 c.monitor & 1 << active != 0 || (c.mute | c.off) & 1 << s != 0 || held && self.landed && !there
             } else {
@@ -3645,21 +3659,26 @@ impl Rx {
             }
             return s;
         }
-        let mut st = bk_read(0, 0x0C);
-        if (HIDE_UNTIL.load(Relaxed).wrapping_sub(now) as i32) > 0 {
-            st &= !2; // DEBUG 1E: no carrier, as far as the receive loop knows
-        }
+        let st = bk_read(0, 0x0C);
+        #[cfg(feature = "diag")]
+        let st = if (HIDE_UNTIL.load(Relaxed).wrapping_sub(now) as i32) > 0 {
+            st & !2 // DEBUG 1E: no carrier, as far as the receive loop knows
+        } else {
+            st
+        };
         // v0.58: bit 1 as the noise bears it out (a signal on another channel, near, opens the chip's squelch)
         let limit = (sl.sq > 0 && matches!(sl.mode, 0 | 1)).then(|| (squelch_regs(sl.sq).1 >> 8) as u8);
+        let since = now.wrapping_sub(self.tuned_at);
+        // v0.104: a scan's step or the zone watch's look with nothing on it, left before the squelch's time is up
+        let empty = (c.scan || c.zones) && self.gate.empty(now, since, st, limit, || (bk_read(0, 0x65) & 0x7F) as u8);
         let st = self.gate.step(now, st, limit, || (bk_read(0, 0x65) & 0x7F) as u8);
         // nothing read during a retune's settle (it would be the last frequency's)
-        let settling = now.wrapping_sub(self.tuned_at) < WATCH_SETTLE_MS;
-        // (nor, in the zone watch, another channel's signal on the slot's meter)
-        if !settling && now.wrapping_sub(self.last_rssi) >= 100 && (sl.f == slots[s].f || matches!(self.look, Look::Hold { .. })) {
+        let settling = since < WATCH_SETTLE_MS;
+        // (nor, in the zone watch, another channel's signal on the slot's meter; the level is right by the time it is empty)
+        if (!settling || empty) && now.wrapping_sub(self.last_rssi) >= 100 && (sl.f == slots[s].f || matches!(self.look, Look::Hold { .. })) {
             self.last_rssi = now;
             self.rssi[s] = ((bk_read(0, 0x67) & 0x1FF) / 2) as i16 - 160;
         }
-        let since = now.wrapping_sub(self.tuned_at);
         let look_settling = matches!(self.look, Look::Look { .. }) && settling;
         // v0.42, tone search: every 100 ms the scan detectors' reading through Ferrite's search (TSRCH-3, TSRCH-3.1):
         // CTCSS averaged then snapped, DCS matched in any rotation, two agreeing reads with the carrier
@@ -3693,19 +3712,20 @@ impl Rx {
             let carrier = st >> 1 & 1 != 0;
             self.verdict = if !settling && sq {
                 Some(true)
-            } else if since >= if self.fast { SCAN_LISTEN_MS } else { WATCH_LISTEN_MS } && !(carrier && sl.rx_tone != 0 && since < WATCH_TONE_MS) {
+            } else if (empty || since >= if self.fast { SCAN_LISTEN_MS } else { WATCH_LISTEN_MS }) && !(carrier && sl.rx_tone != 0 && since < WATCH_TONE_MS) {
                 Some(false)
             } else {
                 None
             };
         }
         // an interrupt waiting (REG_0C bit 0): REG_02 cleared, then read; bit 11 a DTMF symbol, its code in REG_0B
+        let before = core::mem::replace(&mut self.looked_at, now);
         if st & 1 != 0 {
             bk_write(0, 0x02, 0);
             if bk_read(0, 0x02) & 1 << 11 != 0 {
                 let code = (bk_read(0, 0x0B) >> 8 & 0xF) as u8;
                 // with a carrier, and not the last frequency's: the BK4819 finds digits in noise too, and in pages
-                if !settling && st >> 1 & 1 != 0 && !(c.dec == Kind::Pages && s == home) {
+                if c.dtmf && !settling && st >> 1 & 1 != 0 && !(c.dec == Kind::Pages && s == home) && self.once.counts(code, sl.f, before, now) {
                     self.dtmf[s].digit(code, now);
                     self.digits.digit(s, code, sl.f, now); // the event log's
                 }
@@ -3745,7 +3765,7 @@ impl Rx {
                 Look::Look { .. } | Look::Hold { .. } if hold => Look::Hold { s, last: now },
                 Look::Hold { last, .. } if now.wrapping_sub(last) < WATCH_HANG_MS => Look::Hold { s, last },
                 at => {
-                    if since >= listen && !self.tone_wait {
+                    if (empty || since >= listen) && !self.tone_wait {
                         self.more = Some(st >> 1 & 1 != 0);
                     }
                     at
@@ -4141,10 +4161,13 @@ impl Rx {
     }
 
     /// APRS: one frame of ours, if one is due (`App::packet_due` asks what PTT asks) and the channel is clear: heard for a
-    /// while with no packet and its squelch shut, nobody at PTT. The one transmission no hand holds: at Low, FM, on the APRS
+    /// while with no packet and its squelch shut, nobody at PTT, and the dice say now. The one transmission no hand holds: at Low, FM, on the APRS
     /// slot, its length known before it starts, and the transmitter's own clock set to 5 s for it.
     fn aprs(&mut self, app: &mut App, link: &mut Link, home: bool) {
         let t = now();
+        if !home || self.open || PACKET_TONES.load(Relaxed) {
+            self.turn.may(t, true, t);
+        }
         let clear = home && self.tap && !self.open && matches!(self.look, Look::Home) && !PACKET_TONES.load(Relaxed);
         if !clear || self.txing || self.beep_at.is_some() || !ptt_up() || t.wrapping_sub(self.tuned_at) < APRS_CLEAR_MS || t.wrapping_sub(self.quiet_since) < APRS_CLEAR_MS {
             return;
@@ -4152,6 +4175,10 @@ impl Rx {
         #[cfg(feature = "tx-bench")]
         if t.wrapping_sub(PACKET_AT.load(Relaxed)) < 1500 {
             return; // the SDR that sent it turns round to listen
+        }
+        // APRS-10: and the dice, cast with the receiver's own noise and the core's clock (nothing here makes random numbers)
+        if !self.turn.may(t, false, rd(CYCCNT) ^ (bk_read(0, 0x67) as u32) << 7 ^ (bk_read(0, 0x65) as u32) << 19) {
+            return;
         }
         let mut f = [0u8; rt880_app::packet::FRAME_MAX];
         let Some((n, way)) = link.packet_due(app, &mut f) else { return };
@@ -4441,6 +4468,7 @@ impl Rx {
 }
 
 /// DEBUG 1E: every carrier hidden from the receive loop until then (ms), so a bench test can have a signal begin.
+#[cfg(feature = "diag")]
 static HIDE_UNTIL: AtomicU32 = AtomicU32::new(0);
 /// Battery Save as it went (DEBUG 1D): ms asleep and awake, wakes, looks at watched slots.
 static NAP_ASLEEP: AtomicU32 = AtomicU32::new(0);
@@ -4457,7 +4485,9 @@ static DEBUG_AT: AtomicU32 = AtomicU32::new(0);
 static KEYED_REGS: [AtomicU32; 2] = [AtomicU32::new(0), AtomicU32::new(0)];
 
 /// DEBUG 20 and 21, for the main loop: a digit (bit 16 set, the slot, the code), or the log to empty; 0 nothing.
+#[cfg(feature = "diag")]
 static DEBUG_EVENT: AtomicU32 = AtomicU32::new(0);
+#[cfg(feature = "diag")]
 const CLEAR_EVENTS: u32 = u32::MAX;
 
 /// The link's DEBUG (0x7E, this firmware's own): 01 on: the receiver loop paused (1) or running (0); 02 chip reg:
@@ -4556,10 +4586,12 @@ fn debug(p: &[u8], out: &mut [u8]) -> (ferrite_core::link::Status, usize) {
         }
         // 20 s c (v0.57): a DTMF digit (code c) for slot s's event log as if heard; 21: the event log emptied. Each done
         // by the main loop's next pass
+        #[cfg(feature = "diag")]
         [0x20, s, c] => {
             DEBUG_EVENT.store(1 << 16 | (s as u32) << 8 | c as u32, Relaxed);
             (Status::Ok, 0)
         }
+        #[cfg(feature = "diag")]
         [0x21] => {
             DEBUG_EVENT.store(CLEAR_EVENTS, Relaxed);
             (Status::Ok, 0)
@@ -4574,6 +4606,7 @@ fn debug(p: &[u8], out: &mut [u8]) -> (ferrite_core::link::Status, usize) {
         [0x23] => debug_chips(out),
         [0x24] => debug_seen(out),
         // 25 (v0.93): the last 96 samples of the speaker's line as the ADC read them (u16 each), 24,000 a second; zeros: nobody listens
+        #[cfg(feature = "diag")]
         [0x25] => {
             let t = RAW_TAIL.load(Relaxed);
             for (k, o) in out.chunks_exact_mut(2).take(96).enumerate() {
@@ -4585,6 +4618,7 @@ fn debug(p: &[u8], out: &mut [u8]) -> (ferrite_core::link::Status, usize) {
         }
         // 1F k (v0.54): the firmware stopped on purpose, to see it start again (tools/rt880_crash.py): 1 a fault, 2 the
         // main loop standing still. Never while keyed
+        #[cfg(feature = "diag")]
         [0x1F, k @ (1 | 2)] if !TX_ARMED.load(Relaxed) => {
             if k == 1 {
                 // SAFETY: an undefined instruction: the hard fault's handler, which doesn't return
@@ -4595,6 +4629,7 @@ fn debug(p: &[u8], out: &mut [u8]) -> (ferrite_core::link::Status, usize) {
             }
         }
         // 1E s (v0.51): carriers hidden from the receive loop for s seconds (60 at the most; 0 seen again)
+        #[cfg(feature = "diag")]
         [0x1E, s] => {
             HIDE_UNTIL.store(now().wrapping_add(s.min(60) as u32 * 1000), Relaxed);
             (Status::Ok, 0)

@@ -21,8 +21,8 @@ rejected or stopped. RT880 Console's Messages page does the same from the comput
 | APRS mode | Off by default |
 | **It transmits by itself** (`--transmit` only) | With APRS mode on and a callsign set: acknowledgements and repeats go out with nobody at PTT, at Low, about a second each. With no callsign nothing is sent |
 | Is it for us | Our callsign and SSID, or our callsign with none. CQ, QST and ALL are shown and never acknowledged |
-| Before a transmission | The channel heard clear for 300 ms |
-| Our messages | Up to 67 characters, four at once. Sent again after 30, 60, 120 and 240 s, failed 240 s after the fifth try |
+| Before a transmission | The channel heard clear for 300 ms, then a wait by chance, as Ferrite's (since v0.109: before it two of these radios that waited for the same transmission always sent together) |
+| Our messages | To a callsign, or a service that is none (WHO-IS): 1 to 9 capitals, digits and hyphens. Up to 67 characters, four at once, numbered 1 to 99, going on over a restart (v0.109). Sent again after 30, 60, 120 and 240 s, failed 240 s after the fifth try |
 | Path | WIDE1-1,WIDE2-1; destination APZ880 |
 | Kept | The newest 96 to 128, over a power-off: 0x0EA000-0x0EDFFF of the SPI flash |
 
@@ -43,6 +43,7 @@ Different from Ferrite:
 | Row | What |
 |---|---|
 | 0 5 1 | The stations heard. Hold MENU there: messages, what was sent, the event log, Traffic (every packet lately, whatever it was) |
+| 0 4 8 | Message card: a message to you opens over home, also when it came while you were in a menu (v0.109). Off: a notice for 3 s |
 | 0 5 3 | APRS mode Off, On, or KISS: the PC's APRS program has the radio as its modem, at 115200 baud, port 0. The receive-only build gives it what is heard and sends nothing of its |
 | 0 5 5 | SSID, symbol, comment, position source, the fixed position, Mic-E |
 | 0 5 6 | Beacons (`--transmit` only): off, by hand, every 1 to 60 minutes, after voice; the battery's voltage in them; Smart with a GPS receiver |

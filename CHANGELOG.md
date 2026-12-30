@@ -1,5 +1,36 @@
 # Changelog
 
+## v0.109 (public beta, 2026-12-30)
+
+v0.97 to v0.108 weren't published. It still receives only, unless built with `--transmit`.
+
+- **Read this first: installing it overwrites the original firmware's voice prompts.** The code of the screens needs one large place on the flash memory, and theirs is the only one. This firmware doesn't use them. If you go back to Radtel's
+  firmware, it has no voice, or noise, until they are back. The installer asks first, and saves a copy on your computer: **keep that file.** `rt880_flash.py PORT THAT-FILE --voice`, or RT880 Console 0.5.0, puts it back
+  ([RECOVERY.md](docs/RECOVERY.md)). That works in an emulator; it hasn't been done on a radio.
+- **To install it, use this version's tools or RT880 Console 0.5.0:** older ones refuse the file. Channels and settings stay.
+- **Scans and Watch on Zones are much faster:** 52 channels a second on the radio, 14 before. An empty channel is left as soon as its noise says so ([RECEIVE.md](docs/RECEIVE.md)). No real call has been tried with it yet: tell us if it passes one over.
+- **Your own picture at the start** ([SYSTEM.md](docs/SYSTEM.md)): sent by Console or `tools/rt880_picture.py`, then MENU 0 7 3 3, Picture.
+- **Menus are quicker:** a step takes 44 ms, 143 before. Only what changed is drawn.
+- **On Ferrite 0.9.20.** Two menu numbers are other ones: a scan's Advanced is 0 1 7 (was 0 1 6), Airband 8.33 is 0 7 3 5 (was 0 7 3 4).
+- **New settings:** DTMF decode (0 4 3), Message card (0 4 8), steps of 10 and 50 kHz.
+- **The battery's percentage is lower than before under half:** a measured cell's curve, not a guess ([HARDWARE.md](docs/HARDWARE.md)).
+- **Fixed after a review of the whole firmware.** Each fix has a test that failed before it. **None of them has been on a radio yet** ([VALIDATION.md](docs/VALIDATION.md)).
+  - **Watch on Zones:** a call on the frequency of a slot's own channel leaves the slot on that channel. Before, another channel with the same frequency could take its place. A channel you pick during a call stays picked.
+  - **Back to its own channel:** a scan, V/M, APRS mode or a satellite started during a call gives the slot back to its own channel afterwards, not to the one the call was on.
+  - **Scans:** with every channel or frequency skipped, a scan ends and says "Nothing to scan, all skipped". A busy priority channel no longer keeps it from the rest of its list; one that never goes quiet still holds it until you press UP, DOWN or \*.
+    A scan of a range steps from the range's start, as Ferrite's, wherever the VFO was: PMR446 from 446.00625. Opening the channel editor ends a scan, whose next step could have put your change into another channel.
+  - **Channels:** one given another number, on the radio or in Console, keeps its position and its place as a priority channel. Moved to a free number, it keeps the slots it is on too; in a swap a slot stays on the number.
+  - **Channel-only mode (0 9 3)** can't be left by the frequency counter, the scope, the event log or a stored broadcast station any more, and Reverse (hold ALARM) no longer changes the channel there.
+  - **Settings:** APRS mode, the pager, Watch, Low Power Mode and GPS change only at MENU, not while you look through the choices. EXIT leaves everything as it was.
+  - **Satellites:** one that doesn't fit in the list any more is refused, and no longer deletes the one in its place. When Console writes a new list, an open pass and an alarm stay with their satellite; if it isn't in the new list,
+    they end, and the radio says so.
+  - **Console's lists:** a range preset or waypoint you are changing on the radio isn't mixed up with another when Console writes the list.
+  - **With a GPS receiver** (built in, never run): Low Power Mode has it off, also with GPS at On.
+- **Fixed:** one long DTMF digit sometimes counted as two; ACARS mends more of a weak message; a message that came while you were in a menu now has its card afterwards; home flickered while an update's screens were written.
+- **For `--transmit` builds:** APRS waits by chance on a clear channel, so that two radios don't always send together; the transmit time-out goes in steps of 30 s, up to 3 minutes. Nothing is written to the flash memory any more while the transmitter is still on:
+  letting go of PTT with another key held could do that, and writing takes a tenth of a second and more, on the air. A key held since before PTT now does nothing after it. After going back to an older version, check MENU 0 8 1.
+- **The tools:** `rt880_link.py PORT dump-spi` saves all of the flash memory. More tests of their own.
+
 ## The installer, after v0.96 (2026-12-26)
 
 The firmware is the same: v0.96's file doesn't change.

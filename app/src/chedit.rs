@@ -112,6 +112,10 @@ fn label(c: Cell) -> &'static str {
 
 /// MENU 8 on a channel slot (EDIT-2).
 pub(crate) fn open(app: &mut App) {
+    if app.scan.on {
+        // it would go on under the editor, and the next change into whichever channel it had come to
+        crate::scan::stop_ptt(app); // (on the hit it is stopped on, else where it started)
+    }
     if channel(app).is_none() {
         return app.note("Not on a channel", "MENU 8 saves a VFO");
     }
@@ -201,41 +205,53 @@ pub(crate) fn tick(app: &mut App) {
     }
 }
 
-/// The change taken, the old kept for undo, the slot following the channel; a new number moves it (EDIT-5), saved at
-/// once, with every slot that was on it.
+/// The change taken, the old kept for undo, the slot following the channel. (Not its number: [`renumber`].)
 fn commit(app: &mut App, old: Channel, c: Channel, undo: bool) {
     let a = app.active;
     if !in_range(a, c.cfg.rx_of(c.rx)) {
         return app.note("Not saved", range_text(a)); // reversed, the side it listens on
     }
-    if c.num != old.num {
-        if app.store.has(c.num) {
-            return app.note("Not saved", "that number is in use");
-        }
-        app.ched.work = None; // what it held is in `c`
-        if let Err(e) = app.store.put(c) {
-            return app.note("Not saved", e);
-        }
-        for s in 0..SLOTS {
-            if app.slots[s].chan == Some(old.num) {
-                crate::chans::tune(app, s as u8, c.num);
-            }
-            if app.last_chan[s] == Some(old.num) {
-                app.last_chan[s] = Some(c.num);
-            }
-        }
-        if app.set.home_ch == Some(old.num) {
-            set_home(app, Some(c.num)); // CHAN-18: renumbering carries it
-        }
-        if let Err(e) = app.store.delete(old.num) {
-            app.note("Old number still there", e);
-        }
-    } else {
-        hold_for(app, c.num);
-        (app.ched.work, app.ched.at) = (Some(c), app.now);
-        crate::chans::apply(app, a, &c);
-    }
+    hold_for(app, c.num);
+    (app.ched.work, app.ched.at) = (Some(c), app.now);
+    crate::chans::apply(app, a, &c);
     app.ched.undo = if undo { Some(old) } else { None };
+    app.part = true;
+    app.hints_dirty = true;
+}
+
+/// The channel as `c`, which has another number (EDIT-5), saved at once: its position, its places among the zones' priority channels and
+/// everything here that goes by the number (CHAN-18: the home channel) with it. The old one goes last: a power cut leaves both, and what
+/// goes by a number names one that is there.
+fn renumber(app: &mut App, c: Channel) {
+    let Some(old) = channel(app) else { return };
+    if app.store.has(c.num) {
+        return app.note("Not saved", "that number is in use");
+    }
+    app.ched.work = None; // what it held is in `c`
+    let mut r = app.store.put(c);
+    if r.is_ok() {
+        r = app.store.set_position::<1>(c.num, app.store.position(old.num));
+        if r.is_err() {
+            let _ = app.store.delete(c.num);
+        }
+    }
+    if let Err(e) = r {
+        return app.note("Not saved", e);
+    }
+    for z in 0..app.store.zones() {
+        let mut g = app.store.zone_cfg(z);
+        if g.pri.contains(&Some(old.num)) {
+            g.pri = g.pri.map(|n| if n == Some(old.num) { Some(c.num) } else { n });
+            r = r.and(app.store.put_zone(z, crate::store::trim(&app.store.zone_name(z)), g));
+        }
+    }
+    if crate::chans::renumbered::<1>(app, old.num, c.num) {
+        r = r.and(app.save_settings());
+    }
+    if let Err(e) = r.and_then(|_| app.store.delete(old.num)) {
+        app.note("Old number kept", e);
+    }
+    app.ched.undo = Some(old);
     app.part = true;
     app.hints_dirty = true;
 }
@@ -334,7 +350,7 @@ fn step(app: &mut App, cell: u8, d: i32) {
             // the next free number that way (EDIT-5)
             let free = (1..CH_CAP as i32).map(|k| wrap(c0.num as i32 + d.signum() * k, CH_CAP as i32) as u16).find(|&n| app.store.get(n).is_none());
             if let Some(n) = free {
-                edit(app, |c| c.num = n);
+                renumber(app, Channel { num: n, ..c0 });
             }
         }
         Cell::Home => set_home(app, if app.set.home_ch == Some(c0.num) { None } else { Some(c0.num) }),
@@ -411,7 +427,12 @@ pub(crate) fn key(app: &mut App, ev: Ev) {
         Ev::Short(Key::Hash) => reset(app, cell),
         Ev::Short(Key::Star) => {
             if let (Some(u), Some(cur)) = (app.ched.undo, channel(app)) {
-                commit(app, cur, u, false);
+                if u.num != cur.num {
+                    renumber(app, u);
+                    app.ched.undo = None;
+                } else {
+                    commit(app, cur, u, false);
+                }
             }
         }
         Ev::Short(Key::Exit) | Ev::Long(Key::Exit) => {
@@ -447,7 +468,7 @@ fn value(app: &App, c: &Channel, cl: Cell, b: &mut Buf<16>) {
         Cell::Offset => {
             let o = if c.cfg.reverse { shift_chip(c.cfg.offset, c.cfg.split, true) } else { shift_text(c.cfg.offset, c.cfg.split) };
             match o.as_bytes() {
-                b"" => b.push(b"Off"),
+                b"" => b.push(b"Simplex"),
                 // no room for the space: "TX433.475"
                 [b'T', b'X', _, f @ ..] => {
                     b.push(b"TX");

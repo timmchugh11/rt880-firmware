@@ -8,6 +8,9 @@ use rt880_app::model::Item;
 use rt880_app::overlay::GONE;
 use std::sync::atomic::Ordering::Relaxed;
 
+/// One test at a time: GONE is for both.
+static ONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 struct Wire(Vec<u8>);
 
 impl Port for Wire {
@@ -38,6 +41,7 @@ fn contacts(r: &mut Rig) -> u8 {
 
 #[test]
 fn an_update_before_its_pages() {
+    let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
     let mut r = Rig::aprs("Q0AAA");
     assert_eq!(put(&mut r, b"Q1TST"), 0);
     r.app.set_value(Item::Symbol, 4);
@@ -78,4 +82,38 @@ fn an_update_before_its_pages() {
     assert!(r.app.low_power() && !amber(&mut r));
     GONE.store(false, Relaxed);
     assert!(amber(&mut r));
+}
+
+/// Local (0 2 5) is found by a page too. Without it, home isn't drawn whole again and again: only once in a while is it asked for, and
+/// nothing comes of that. (The owner's screen flickered so after v0.107's install, and the writing of the pages went 25 times slower.)
+#[test]
+fn local_without_its_page() {
+    let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
+    let mut r = Rig::new();
+    r.app.set_value(Item::LocalRange, 4);
+    let mut s = *r.app.settings();
+    (s.fixed, s.fixed_on) = (rt880_app::geo::grid_pos(b"FN25dk").unwrap(), true);
+    r.app.set_all(&s);
+    r.run(1000);
+    assert!(r.app.place().is_some() && r.app.screen() == rt880_app::Screen::Home);
+    // how many of the passes in 20 s draw all of the screen
+    let whole = |r: &mut Rig| {
+        let mut fb = ferrite_ui_c::fb::FrameBuffer::new();
+        (0..200).filter(|_| {
+            r.run(100);
+            fb.px.fill(0x1234);
+            r.app.render(&mut fb);
+            fb.px.iter().filter(|&&p| p == 0x1234).count() < fb.px.len() / 10
+        }).count()
+    };
+    r.run(5_000);
+    assert!(whole(&mut r) <= 1, "with its page");
+    GONE.store(true, Relaxed);
+    let mut r = r.restart();
+    r.run(5_000);
+    let n = whole(&mut r);
+    GONE.store(false, Relaxed);
+    assert!(n <= 1, "without: drawn whole {n} times in 200");
+    r.run(5_000);
+    assert!(whole(&mut r) <= 1, "and with it again");
 }

@@ -19,14 +19,16 @@
 //! against a cut while a list is written.
 //!
 //! Reading is in the program flash, all that writes in a page (overlay.rs): it is needed while Console writes, and for a choice.
-use crate::store::{le32, Done, Flash, Store, MS_END, PAGE, SECTOR};
+use crate::flashmap::SATS;
+use crate::store::{le32, Done, Flash, Store, FAULT, PAGE, SECTOR};
+use crate::overlay::Work;
 use crate::App;
 use ferrite_core::link::{what, Status, ADD, SATS_MAX};
 use ferrite_core::part::crc32;
 use ferrite_core::sat::data::Prefs;
 use ferrite_core::sat::wire::{self, INFO_LEN, REC_LEN};
 
-pub const AREA: u32 = MS_END;
+pub const AREA: u32 = SATS.at;
 const MARK: [u8; 4] = *b"RSAT";
 const LAYOUT: u8 = 1;
 const HEAD: usize = 36;
@@ -38,6 +40,8 @@ const TP: usize = 13;
 const CHOICE: usize = 12;
 const CHOICES: u8 = 39;
 const CHOICES_AT: u32 = SECTOR - CHOICES as u32 * CHOICE as u32;
+/// The bytes there are for the records.
+const ROOM: u32 = CHOICES_AT - RECS;
 /// What was sent is the list once nothing has followed for this long, or when it is read or its info is written.
 const QUIET_MS: u32 = 2_000;
 pub const NO_ROOM: &str = "no room: fewer satellites or transponders";
@@ -60,6 +64,10 @@ pub(crate) struct Area {
     pub ver: u16,
     /// The next list is being written: its records' length and places; when the last of it came.
     next: bool,
+    /// It was begun by clearing all: one record of it refused, the list before stays.
+    whole: bool,
+    /// The list is what came of one like that before it was broken off: no info ended it. (Not known after a restart.)
+    pub short: bool,
     nlen: u16,
     nheld: u32,
     at: u32,
@@ -67,7 +75,7 @@ pub(crate) struct Area {
 
 impl Area {
     pub const fn new() -> Self {
-        Area { found: false, ours: false, bank: 0, seq: 0, len: 0, held: 0, info: false, choices: 0, ver: 0, next: false, nlen: 0, nheld: 0, at: 0 }
+        Area { found: false, ours: false, bank: 0, seq: 0, len: 0, held: 0, info: false, choices: 0, ver: 0, next: false, whole: false, short: false, nlen: 0, nheld: 0, at: 0 }
     }
 
     /// Something to write out by now (or it hasn't been looked for).
@@ -142,6 +150,23 @@ impl Store {
         })
     }
 
+    /// Whether satellite record `rec` has room at place `k`, beside those of the other places.
+    #[inline(never)]
+    fn sat_fits(&self, k: u16, rec: &[u8]) -> bool {
+        let (mut b, mut at, mut len) = ([0u8; REC_LEN], 0, self.sats.nlen);
+        if !self.sats.next {
+            len = 0;
+            loop {
+                let from = at;
+                if !self.sat_step(&mut at, &mut b) {
+                    break;
+                }
+                len += if b[3] as u16 == k { 0 } else { at - from };
+            }
+        }
+        rec.len() != REC_LEN || len as u32 + (FIXED + (rec[2] as usize).min(5) * TP) as u32 <= ROOM
+    }
+
     // ---- Writing (in the page) ----
 
     fn sat_write(&mut self, mut a: u32, mut d: &[u8]) -> Done {
@@ -152,17 +177,6 @@ impl Store {
             (a, d) = (a + now.len() as u32, rest);
         }
         Ok(())
-    }
-
-    fn sat_crc(&self, mut a: u32, len: u16) -> u32 {
-        let (mut b, mut c, end) = ([0u8; 64], 0, a + len as u32);
-        while a < end {
-            let n = b.len().min((end - a) as usize);
-            self.read_raw(a, &mut b[..n]);
-            c = crc32(c, &b[..n]);
-            a += n as u32;
-        }
-        c
     }
 
     /// Nothing there yet, but for a mark cut short.
@@ -184,10 +198,10 @@ impl Store {
                 self.read_raw(AREA + bank as u32 * SECTOR, &mut h);
                 s.ours |= h[..4] == MARK;
                 let (seq, len) = (le32(&h, 4), u16::from_le_bytes([h[8], h[9]]));
-                if h[..4] != MARK || h[11] != LAYOUT || crc32(0, &h[..32]) != le32(&h, 32) || len as u32 > CHOICES_AT - RECS || s.seq != 0 && (seq.wrapping_sub(s.seq) as i32) < 0 {
+                if h[..4] != MARK || h[11] != LAYOUT || crc32(0, &h[..32]) != le32(&h, 32) || len as u32 > ROOM || s.seq != 0 && (seq.wrapping_sub(s.seq) as i32) < 0 {
                     continue;
                 }
-                if self.sat_crc(AREA + bank as u32 * SECTOR + RECS, len) == le32(&h, 28) {
+                if crate::bootpic::sum(self, AREA + bank as u32 * SECTOR + RECS, len as u32) == le32(&h, 28) {
                     (s.bank, s.seq, s.len, s.info) = (bank, seq, len, h[INFO_AT..][..INFO_LEN].iter().any(|&x| x != 0xFF));
                     break;
                 }
@@ -212,7 +226,8 @@ impl Store {
         }
     }
 
-    /// The other sector made ready for a list, with this one's records of the places in `of`.
+    /// The other sector made ready for a list, with this one's records of the places in `of`. It is the next list's only once all
+    /// of them are there: any of it failing, the list stays as it is.
     fn sat_begin(&mut self, of: u32) -> Done {
         if !self.sats.ours && self.writable() {
             return Err("the satellites' place in the flash isn't free");
@@ -224,29 +239,31 @@ impl Store {
             g.erase(at)?; // (not with no mark in either yet: cut short, it would leave what can't be told from someone else's)
         }
         g.program(at, &MARK)?;
-        (self.sats.ours, self.sats.next, self.sats.nlen, self.sats.nheld) = (true, true, 0, 0);
+        (self.sats.ours, self.sats.nlen, self.sats.nheld) = (true, 0, 0);
         let mut b = [0u8; REC_LEN];
         for i in 0..SATS_MAX as u8 {
-            if of & 1 << i != 0 && self.sat_rec(i, &mut b) {
+            if of & self.sats.held & 1 << i != 0 {
+                if !self.sat_rec(i, &mut b) {
+                    return Err(FAULT); // (one read wrong: the list stays)
+                }
                 self.sat_append(i, &b)?;
             }
         }
+        (self.sats.next, self.sats.whole) = (true, of == 0);
         Ok(())
     }
 
+    /// (There is room: [`write`] sees to it.)
     fn sat_append(&mut self, k: u8, rec: &[u8; REC_LEN]) -> Done {
-        let n = (rec[2] as usize).min(5);
         let mut b = [0u8; FIXED + 5 * TP];
         b[..FIXED].copy_from_slice(&rec[..FIXED]);
         b[3] = k;
+        let n = (rec[2] as usize).min(5);
         for i in 0..n {
             b[FIXED + TP * i..][..TP].copy_from_slice(&rec[72 + 16 * i..][..TP]);
         }
-        let (at, len) = (RECS + self.sats.nlen as u32, FIXED + TP * n);
-        if at + len as u32 > CHOICES_AT {
-            return Err(NO_ROOM);
-        }
-        self.sat_write(self.sats.other() + at, &b[..len])?;
+        let len = FIXED + TP * n;
+        self.sat_write(self.sats.other() + RECS + self.sats.nlen as u32, &b[..len])?;
         self.sats.nlen += len as u16;
         self.sats.nheld |= 1 << k;
         Ok(())
@@ -256,10 +273,16 @@ impl Store {
     fn sat_commit(&mut self, info: Option<[u8; INFO_LEN]>) -> Done {
         let (at, len) = (self.sats.other(), self.sats.nlen);
         self.sats.next = false;
-        // the choices made for the satellites it has
+        // the choices made for the satellites it has; one broken off: all of them, for the rest of it
         let (mut a, mut n) = (at + RECS, 0u8);
         let mut h = [0u8; 8];
-        while a < at + RECS + len as u32 {
+        while self.sats.whole && n < self.sats.choices {
+            let (mut c, i) = ([0u8; CHOICE], n as u32 * CHOICE as u32);
+            self.read_raw(self.sats.base() + CHOICES_AT + i, &mut c);
+            self.sat_write(at + CHOICES_AT + i, &c)?;
+            n += 1;
+        }
+        while !self.sats.whole && a < at + RECS + len as u32 {
             self.read_raw(a, &mut h);
             let id = le32(&h, 4);
             if let Some(p) = self.sat_choice(id) {
@@ -275,11 +298,12 @@ impl Store {
         b[8..10].copy_from_slice(&len.to_le_bytes());
         b[11] = LAYOUT;
         b[INFO_AT..][..INFO_LEN].copy_from_slice(&info.unwrap_or([0xFF; INFO_LEN]));
-        b[28..32].copy_from_slice(&self.sat_crc(at + RECS, len).to_le_bytes());
+        b[28..32].copy_from_slice(&crate::bootpic::sum(self, at + RECS, len as u32).to_le_bytes());
         let c = crc32(0, &b[..32]);
         b[32..].copy_from_slice(&c.to_le_bytes());
         self.sat_write(at + 4, &b[4..])?;
         let s = &mut self.sats;
+        s.short |= s.whole;
         (s.bank, s.seq, s.len, s.held, s.info, s.choices, s.ver) = (s.bank ^ 1, seq, len, s.nheld, info.is_some(), n, s.ver.wrapping_add(1));
         Ok(())
     }
@@ -311,6 +335,31 @@ fn entry(id: u32, p: &Prefs) -> [u8; CHOICE] {
     b
 }
 
+/// The link's write of `SAT` or `SAT_INFO`: [`put`], once there is known to be room, so that a refusal leaves what there is. All
+/// cleared and then more than there is room for: the list from before stays.
+#[inline(never)]
+pub(crate) fn write(app: &mut App, w: u8, idx: u16, rec: &[u8]) -> Result<(), (Status, &'static str)> {
+    if w == what::SAT {
+        let s = &app.store.sats;
+        // (a place that the list being written has already: that list first)
+        if !s.found || s.next && idx < SATS_MAX && s.nheld & 1 << idx != 0 {
+            let was = s.ver;
+            app.work(Work::SatKeep(true))?;
+            crate::sats::follow(app);
+            if app.store.sats.ver == was {
+                return Err((Status::Invalid, FAULT));
+            }
+        }
+        if !app.store.sat_fits(idx, rec) {
+            app.store.sats.next &= !app.store.sats.whole;
+            return Err((Status::Invalid, NO_ROOM));
+        }
+    }
+    let r = app.work(Work::SatPut(w, idx, rec));
+    crate::sats::follow(app);
+    r
+}
+
 /// The link's write of `SAT` (LINK-63: replaced in its place, deleted with an empty record, all deleted with an empty record at
 /// `ADD`) or `SAT_INFO` (LINK-64). Nothing is written when it is as kept.
 #[inline(never)]
@@ -335,11 +384,12 @@ pub(crate) fn put(app: &mut App, w: u8, idx: u16, rec: &[u8]) -> Result<(), (Sta
             Err(_) => return Err((Status::BadArg, "")),
         };
         if !pending {
-            if new == st.sat_info() {
+            if new == st.sat_info() && !st.sats.short {
                 return Ok(());
             }
             st.sat_begin(u32::MAX).map_err(no)?;
         }
+        (st.sats.whole, st.sats.short) = (false, false);
         return st.sat_commit(new).map_err(no);
     }
     if rec.is_empty() && idx == ADD {
@@ -363,14 +413,19 @@ pub(crate) fn put(app: &mut App, w: u8, idx: u16, rec: &[u8]) -> Result<(), (Sta
         }
         b = wire::encode(&s);
     }
-    if pending && there {
-        // it is in the list being written: that one first
-        st.sat_commit(st.sat_info()).map_err(no)?;
-    }
+    // what was sent before it and answered: that stays whatever becomes of this one
+    let sent = st.sats.next && !st.sats.whole;
     if !st.sats.next {
         st.sat_begin(!(1 << k)).map_err(no)?;
     }
-    if rec.is_empty() { Ok(()) } else { st.sat_append(k, &b).map_err(no) }
+    if rec.is_empty() {
+        return Ok(());
+    }
+    let r = st.sat_append(k, &b);
+    if r.is_err() {
+        st.sats.next = sent;
+    }
+    r.map_err(no)
 }
 
 /// What is due: the list looked for, one being written finished (`now`: at once), a choice kept.

@@ -3,7 +3,7 @@
 use rt880_app::item_text;
 use rt880_app::model::{mode_name, tone_text, Item, Opts, TONES, TONE_IDS};
 
-const ITEMS: [Item; 103] = [
+const ITEMS: [Item; 106] = [
     Item::Squelch, Item::Power, Item::Mode, Item::Tones, Item::Offset, Item::Step, Item::Watch, Item::BattSave,
     Item::Resume, Item::Priority, Item::Theme, Item::Bright, Item::Beep, Item::AutoLock, Item::Spare, Item::Tot,
     Item::BusyLock, Item::DtmfId, Item::Region, Item::ExtendTx, Item::EndTone, Item::TailMode, Item::TailPhase,
@@ -16,7 +16,7 @@ const ITEMS: [Item; 103] = [
     Item::PosSource, Item::Ambiguity, Item::MicE, Item::Beacon, Item::AfterVoice, Item::Telemetry, Item::TextEvery, Item::AprsPath,
     Item::TxDelay, Item::Deviation, Item::MutePackets, Item::AutoReply, Item::ReplyDelay, Item::Retries, Item::Digi, Item::DigiAlias, Item::DigiWait, Item::Tz, Item::KeyLight, Item::Leds, Item::BeepVol, Item::AlertTones, Item::MsgVol,
     Item::PermitVol, Item::ToneLevel, Item::Sidetone, Item::PinMode, Item::ChanOnly, Item::Lpm,
-    Item::LpmBelow, Item::AutoOff,
+    Item::LpmBelow, Item::AutoOff, Item::DtmfRx, Item::MsgCard, Item::PicTime,
 ];
 
 fn value(it: Item, v: u8) -> String {
@@ -50,7 +50,18 @@ fn every_settings_name_and_choices() {
             }
         }
     }
-    assert_eq!(words, 454, "every word of every list");
+    assert_eq!(words, 493, "every word of every list");
+}
+
+/// Where Ferrite has a list of a setting's choices the words are its own, and the ones it writes for none.
+#[test]
+fn the_choices_are_ferrites_words() {
+    use ferrite_app_c::settings as ferrite;
+    use rt880_app::model::{DIM_OFF, LIGHT, MENU_TIME, OFFSETS, REGIONS, WAKE};
+    assert_eq!(REGIONS[1..], ferrite::REGION_LIST);
+    assert!(ferrite::WAKE_ON.iter().eq(WAKE), "{WAKE:?}");
+    assert!(ferrite::MENU_TIMEOUT_NAMES.iter().eq(MENU_TIME), "{MENU_TIME:?}");
+    assert_eq!((LIGHT[0], DIM_OFF[0], OFFSETS[0]), ("Never", "Never", "Simplex"));
 }
 
 /// The editor's tones are made from their numbers: Ferrite's 50, Off, and D 023N with its space, which the cards' has not.

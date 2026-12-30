@@ -5,12 +5,12 @@
 ## Ferrite
 
 Built from [Ferrite](https://ferritefw.dev) (https://github.com/FerriteFW/ferrite) by Alex Harvey and its contributors: its UI, core, app and
-SI4732 libraries at its commit 311d29e2 (312 commits after v0.9.18), under the PolyForm Noncommercial License 1.0.0
+SI4732 libraries at its release v0.9.20 (commit a6859551), under the PolyForm Noncommercial License 1.0.0
 (https://polyformproject.org/licenses/noncommercial/1.0.0).
 
 Required Notice: Copyright 2026 Alex Harvey (https://ferritefw.dev)
 
-They are unchanged but for one: `ferrite-ui/` here is Ferrite's own with a few lines changed, so that three fonts' pixels are read from the SPI flash.
+They are unchanged but for one: `ferrite-ui/` here is Ferrite's own changed so that three fonts' pixels are read from the SPI flash and the letters' table is smaller.
 `tools/ferrite_ui.py` makes it and says what differs. The same licence and notice.
 
 The screens, the menus, the keys' rules, the cable's protocol and the look are Ferrite's design. "Ferrite" is that project's name: it is used here only to say

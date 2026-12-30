@@ -54,6 +54,8 @@ def main():
     if not o.quick:
         run(sys.executable, "tools/ferrite_ui.py", "--check")  # (needs Ferrite's clone beside this repository, as the tests do)
         run(sys.executable, "tools/test_flash.py")
+        run(sys.executable, "tools/test_picture.py")
+        run(sys.executable, "tools/test_build.py")
         run("cargo", "test", "-q", "-p", "ferrite-ui")
         run("cargo", "test", "-q", cwd=ROOT / "linktest")
         run("cargo", "test", "-q", "--no-default-features", "--test", "rxonly", "--test", "sends", cwd=ROOT / "linktest")

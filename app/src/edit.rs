@@ -1,12 +1,13 @@
 //! A setting's value editor: Ferrite's card with the value large, its choices, the help, and the list going on
-//! under it (as Ferrite's 0 1 Squelch screen). UP and DOWN change it live, MENU keeps it, EXIT puts it back.
+//! under it (as Ferrite's 0 1 Squelch screen). UP and DOWN change it live, MENU keeps it, EXIT puts it back. Those of
+//! [`Item::at_menu`] change at MENU alone.
 use crate::digits::DIG_46;
 use crate::draw::*;
 use crate::keys::{Ev, Key};
 use crate::labels::Pick;
 use crate::menu;
 use crate::model::*;
-use crate::{helptext, labels, App, Screen, SLOTS};
+use crate::{helptext, labels, App, Screen};
 use ferrite_ui::canvas;
 use ferrite_ui::fonts::{BODY, BODY_B, TITLE};
 use ferrite_ui::gfx::*;
@@ -23,6 +24,7 @@ pub(crate) fn open(app: &mut App, it: Item) {
     }
     app.edit_val = app.get(it);
     app.edit_orig = app.edit_val;
+    app.edit_late = it.at_menu();
     app.edit_slot = app.slots[app.active as usize];
     app.go(Screen::Edit(it));
 }
@@ -59,16 +61,11 @@ pub(crate) fn key(app: &mut App, it: Item, ev: Ev) {
                 Item::PinMode if app.set.pin_len == 0 && v != 0 => crate::pin::open(app, crate::pin::SET + v),
                 Item::ChanOnly if new && v != 0 => {
                     app.put(it, v);
-                    for s in 0..SLOTS {
-                        // (a VFO back to the channel it left)
-                        if let (None, Some(n)) = (app.slots[s].chan, app.last_chan[s].filter(|&n| app.store.has(n))) {
-                            crate::chans::tune(app, s as u8, n);
-                        }
-                    }
+                    // (a VFO back to the channel it left: chans::only)
                     app.home();
                     app.note("Channel-only", "hold # to leave");
                 }
-                Item::PinMode => app.put(it, v),
+                _ if new && app.edit_late => app.put(it, v),
                 _ => {}
             }
             if it == Item::PowerOn && app.edit_val == 2 {
@@ -79,7 +76,7 @@ pub(crate) fn key(app: &mut App, it: Item, ev: Ev) {
         Ev::Short(Key::Exit) => {
             let o = app.edit_slot;
             app.back();
-            if app.edit_val == app.edit_orig && !it.per_slot() {
+            if app.edit_late || app.edit_val == app.edit_orig && !it.per_slot() {
                 return;
             }
             app.put(it, app.edit_orig);
@@ -109,10 +106,13 @@ pub(crate) fn choices(app: &App, it: Item) -> Option<&'static [u8]> {
     match it {
         Item::Mode => Some(sl.modes(app.ssb_patch() == crate::ssb::State::Verified)),
         Item::Step => Some(sl.steps()),
+        Item::ScopeStep => Some(&SCOPE_STEP_ORDER),
         // Ferrite's order with GPS; 24 h and 12 h alone without a receiver
         Item::Clock => Some(if app.gps.seen { &[2, 0, 3, 1] } else { &[0, 1] }),
         // (0 5 9 1 has Custom once there is one, 0 5 6 1 Smart with a receiver)
         Item::AprsPath if app.acfg.custom_text().is_empty() => Some(&[0, 1, 2, 4, 5]),
+        // BOOT-20.2: Picture once one is stored
+        Item::BootScreen if crate::bootpic::stored(&app.store).is_none() => Some(&[0, 1]),
         Item::Beacon if !app.gps.seen => Some(&[0, 1, 2, 3, 4, 5, 6, 7, 8, 9]),
         _ => None,
     }
@@ -137,8 +137,7 @@ fn change(app: &mut App, it: Item, d: i32) {
 fn set(app: &mut App, it: Item, v: u8) {
     app.edit_val = v;
     app.part = true;
-    // these two only at MENU: nothing here is off without its PIN
-    if matches!(it, Item::PinMode | Item::ChanOnly) {
+    if app.edit_late {
         return;
     }
     app.put(it, v);

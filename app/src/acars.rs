@@ -337,6 +337,8 @@ pub(crate) fn heard(app: &mut App, f: &[u8]) {
     r.0[16..20].copy_from_slice(&now.to_le_bytes());
     let (mut back, mut b, mut rows) = (0, Block::<KEYS>::NEW, 0u16);
     let (mut first, mut last, mut again, mut part) = (true, true, None, None);
+    // a copy of this block in the list and whether this one is better; the messages that go on after their first block
+    let (mut copy, mut long) = (None, 0u32);
     while let Some(i) = next(app, &mut back, &mut b) {
         let old = now.wrapping_sub(b.at());
         // a block with a bad CRC stands alone: its fields can't be trusted
@@ -360,11 +362,35 @@ pub(crate) fn heard(app: &mut App, f: &[u8]) {
                 }
             }
         }
+        // ACARS-2.6 (ferrite#853): a downlink's block heard twice, one of them or both with a bad CRC: one row, the better one's
+        if copy.is_none()
+            && !good
+            && !no.is_empty()
+            && !b.up()
+            && no == no1
+            && b.label() == r.label()
+            && b.0[HEAD + 1..HEAD + 8] == r.0[HEAD + 1..HEAD + 8]
+            && old < DUP_S
+            && b.part() == 0
+            && long >> (b.id() % 32) & 1 == 0
+            && (b.is(BAD) || !b.is(MORE) || old >= JOIN_S)
+        {
+            let better = if r.is(BAD) != b.is(BAD) { b.is(BAD) } else { r.0[9] < b.0[9] };
+            copy = Some((i, if b.row(only) { rows } else { u16::MAX }, better));
+        }
+        if b.part() > 0 {
+            long |= 1 << (b.0[15] % 32);
+        }
         rows += b.row(only) as u16;
     }
     if let Some((id, k)) = part {
         (again, r.0[15]) = (None, id);
         r.0[10] |= k;
+    } else if let (None, Some((i, at, better)), true) = (again, copy, r.is(BAD) || !r.is(MORE)) {
+        if !better {
+            return;
+        }
+        again = Some((i, at, 0));
     }
     if let Some((i, _, times)) = again {
         r.0[11] = times;

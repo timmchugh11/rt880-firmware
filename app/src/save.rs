@@ -256,7 +256,8 @@ pub(crate) fn draw(app: &App, lcd: &mut AnyPanel<'_>, d: Draw) {
                 b"Frequency"
             }
             Row::Shift => {
-                v.push(off(offset_text(s.shift).as_bytes()));
+                let t = offset_text(s.shift);
+                v.push(if t.is_empty() { b"Simplex" } else { t.as_bytes() });
                 b"Shift"
             }
             Row::Tone => {

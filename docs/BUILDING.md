@@ -6,10 +6,10 @@ You need [Rust through rustup](https://rustup.rs), Python 3, and two packages of
 ```sh
 git clone https://github.com/timmchugh11/rt880-firmware firmware
 cd firmware
-python tools/build.py --quick              # dist/rt880-ui-v0.96-receive-only-slot.bin
+python tools/build.py --quick              # dist/rt880-ui-v0.109-receive-only-slot.bin
 ```
 
-That is the firmware. Ferrite's libraries are fetched from its own repository, at one commit (311d29e2).
+That is the firmware. Ferrite's libraries are fetched from its own repository, at its release v0.9.20 (a6859551).
 
 | Flag | |
 |---|---|
@@ -25,13 +25,13 @@ The same source gives the same bytes, in any folder. `build.py` prints the file'
 
 ## The tests
 
-They check the firmware against RT880 Console's and Ferrite's own code, which have to be beside it, in folders of these names. `python tools/test_flash.py`, the installer's own, needs neither.
+They check the firmware against RT880 Console's and Ferrite's own code, which have to be beside it, in folders of these names. `python tools/test_flash.py`, the installer's own, needs neither, nor does `python tools/test_picture.py` (it needs `pip install pillow`).
 
 ```
 somewhere/
   firmware/     this repository
   console/      RT880 Console
-  ferrite/      Ferrite's commit 311d29e2 with Console's patches/ferrite-radio-rt880.patch
+  ferrite/      Ferrite v0.9.20 (a6859551) with Console's patches/ferrite-radio-rt880.patch
 ```
 
 ```sh
@@ -43,6 +43,7 @@ node console/tools/setup-ferrite.mjs                   # makes ferrite/
 cd firmware/linktest
 cargo test                                             # the build that transmits: every test
 cargo test --no-default-features --test rxonly --test sends   # the receive-only one: nothing transmits
+SOAK=10 cargo test --test soak                         # the long random use, ten times as long; SOAK_PART=3/10 too runs the third tenth of it, so that ten can run side by side
 ```
 
 `python tools/build.py` runs both, and then builds.

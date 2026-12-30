@@ -14,7 +14,8 @@ use rt880_app::digits::{self, DIG_26, DIG_28, DIG_46};
 use rt880_app::fonts::{self, AREA, AREA_END, ASK, ROOM};
 use rt880_app::helptext;
 use rt880_app::link::{Link, Port};
-use rt880_app::store::{owned, Done, Flash, FAULT};
+use rt880_app::flashmap::owned;
+use rt880_app::store::{Done, Flash, FAULT};
 use rt880_app::{App, Ev, Key, Live};
 use std::sync::{Mutex, MutexGuard, OnceLock};
 
@@ -45,7 +46,7 @@ fn chip() -> MutexGuard<'static, Chip> {
 }
 
 fn may(a: u32) -> bool {
-    (0x0D_2000..0x0D_5000).contains(&a) || (0x0D_8000..0x0E_A000).contains(&a) || (0x0F_0000..0x0F_C000).contains(&a)
+    (0x0D_2000..0x0D_5000).contains(&a) || (0x0D_8000..0x0E_A000).contains(&a) || (0x0F_0000..0x0F_4000).contains(&a) || (AREA..AREA_END).contains(&a)
 }
 
 struct Spi;
@@ -280,6 +281,7 @@ fn begin() -> (MutexGuard<'static, ()>, &'static Built) {
         let mut c = chip();
         c.mem = (0..SIZE as u32).map(|a| (a ^ a >> 8 ^ a >> 16) as u8 & 0x7F).collect();
         c.mem[0x0D_8000..0x10_0000].fill(0xFF);
+        c.mem[AREA as usize..AREA_END as usize].fill(0xFF);
         (c.writes, c.read, c.broken) = (0, 0, false);
     }
     let b = BUILT.get_or_init(|| {
@@ -291,6 +293,7 @@ fn begin() -> (MutexGuard<'static, ()>, &'static Built) {
         let b = Built { alphabet: alphabet(), digits: all_digits(ours()), home: r.names_on_home() };
         assert!(b.digits == all_digits([&assets::DIG_46, &assets::DIG_28, &assets::DIG_26]), "as Ferrite's own, DIG_26 packed too");
         chip().mem[0x0D_8000..0x10_0000].fill(0xFF);
+        chip().mem[AREA as usize..AREA_END as usize].fill(0xFF);
         b
     });
     (g, b)
@@ -444,7 +447,8 @@ fn console_writes_it_over_an_older_part() {
     r.names_on_home();
     assert!(!r.good(), "so Console doesn't stop at \"there already\", and its page offers to write them");
     let before = outside();
-    for w in ferrite_console_core::rt880boot::font_writes(&good_part(), AREA, ROOM, true).expect("a place for them") {
+    let file = [&[0; ferrite_console_core::rt880boot::IMAGE][..], &good_part()].concat();
+    for w in ferrite_console_core::rt880boot::font_writes(&file, AREA, ROOM, true).expect("a place for them") {
         assert_eq!(r.ask(msg::DATA_WRITE, &w).0, 0);
     }
     assert!(r.good());
@@ -640,10 +644,11 @@ fn every_other_address_is_refused() {
     for a in [
         0, 0x1000, 0x2000, // the calibration, both copies; stock's settings
         0x05_0000, 0x0C_5000, 0x0D_2000, 0x0D_6000, 0x0D_7000, // nicFW's, free, stock's
-        0x0D_8000, 0x0E_9000, 0x0F_0000, 0x0F_2000, 0x0F_3000, // the store, the logs, the sector before the area
-        0x0F_C000, 0x10_0000, 0x12_6000, 0x28_0000, 0x3F_F000, // the sector after it, stock's, the patch, Ferrite's own place
-        0x40_0000, 0x4F_4000, 0x10F_4000, 0x80F_4000, // the area again for a chip that takes only 22 or 24 bits
-        0x0800_2000, 0x0800_3000, 0x080F_4000, 0x7FFF_F000, 0x8000_0000, 0xFFFF_F000, // the MCU's flash, the ends
+        0x0D_8000, 0x0E_9000, 0x0F_0000, 0x0F_3000, 0x0F_4000, 0x0F_B000, // the store, the logs, where the area was before v0.106
+        0x0F_C000, 0x10_0000, 0x12_6000, 0x28_0000, 0x34_2000, 0x3F_F000, // APRS's, stock's, the patch, Ferrite's own place, stock's again
+        0x3D_1000, 0x3D_2000, 0x3D_D000, // the sector after the boot picture, which is right after it (tests/bootpic.rs), spare, the pages' before v0.106
+        0x40_0000, 0x7A_3000, 0x13A_3000, 0x83A_3000, // the area again for a chip that takes only 22 or 24 bits
+        0x0800_2000, 0x0800_3000, 0x083A_3000, 0x7FFF_F000, 0x8000_0000, 0xFFFF_F000, // the MCU's flash, the ends
     ] {
         assert_eq!(r.erase(a), refused, "erase {a:#010x}");
         for d in [&[0u8; 1][..], &[0; 64]] {
@@ -653,8 +658,8 @@ fn every_other_address_is_refused() {
         assert!(!fonts::ours(a, SECTOR) && !fonts::ours(a, 1), "the driver's own check: {a:#010x}");
     }
     assert_eq!(r.program(0xFFFF_FFFF, &[0]), refused);
-    assert_eq!(r.program(AREA - 1, &[0]), refused);
-    assert_eq!(r.program(AREA_END, &[0]), refused);
+    // (what is before it is the pages': tests/pages.rs)
+    assert_eq!(r.program(0x3D_1000, &[0]), refused);
     // lengths and places Ferrite calls bad arguments
     for d in [0, 65, 200] {
         assert_eq!(r.program(AREA, &vec![0; d]), bad, "{d} bytes");

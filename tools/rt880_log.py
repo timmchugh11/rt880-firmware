@@ -36,19 +36,23 @@ def read_log(link):
         before = out[-1]["seq"]
 
 
+def refused(status):
+    return f"refused: {status}" + (" (needs --diag or --bench)" if status == 3 else "")
+
+
 def main():
     if len(sys.argv) < 2:
         raise SystemExit(__doc__)
     link, rest = Link(sys.argv[1]), sys.argv[2:]
     if rest[:1] == ["--clear"]:
         st, _ = link.ask(DEBUG, bytes([0x21]))
-        print("emptied" if st == 0 else f"refused: {st}")
+        print("emptied" if st == 0 else refused(st))
         return
     if rest[:1] == ["--test"] and len(rest) == 3:
         for c in rest[2]:
             st, _ = link.ask(DEBUG, bytes([0x20, "ABC".index(rest[1].upper()), "0123456789ABCD*#".index(c)]))
             if st != 0:
-                raise SystemExit(f"refused: {st}")
+                raise SystemExit(refused(st))
             time.sleep(0.1)
         time.sleep(3.5)  # a string ends 3 s after its last digit
     nxt, held, recs = read_log(link)

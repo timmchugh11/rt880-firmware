@@ -115,6 +115,7 @@ def main():
     stacks.sort(reverse=True)
 
     app = next((s for a, s, n in rsyms if n.endswith("APP")), 0)
+    window = 4096
     lines = [
         "# rt880-radio size report",
         "",
@@ -122,13 +123,13 @@ def main():
         "",
         "| | Used | Budget | Left |",
         "|---|---:|---:|---:|",
-        f"| Flash | {kb(flash)} | {kb(FLASH_BUDGET)} | {kb(FLASH_BUDGET - flash)} |",
+        f"| Flash | {flash:,} B | {FLASH_BUDGET:,} B | **{FLASH_BUDGET - flash:,} B** |",
         f"| RAM, static | {kb(ram)} | {kb(RAM_BUDGET)} | {kb(RAM_BUDGET - ram)} for the stack |",
         "",
         f"The App state machine itself: {app} B of RAM. For comparison, fagci's whole firmware: flash {kb(BASELINE_FLASH)},"
         f" static RAM {kb(BASELINE_RAM)}.",
         "",
-        f"On the SPI flash, not in the figures above: {len(pages)} pages, {sum(s for _, s in pages)} B, the longest {max((s for _, s in pages), default=0)} of the window's 4096;"
+        f"On the SPI flash, not in the figures above: {len(pages)} pages, {sum(s for _, s in pages)} B, the longest {max((s for _, s in pages), default=0)} of the window's {window};"
         f" the text fonts' pixels, {sum(s for _, s in fonts)} B.",
         "",
         "## Sections",
@@ -137,7 +138,9 @@ def main():
         "|---|---:|---:|",
     ]
     lines += [f"| `{n}` | {s} | 0x{a:08X} |" for n, s, a in sections if (in_flash(a) or in_ram(a)) and s]
-    lines += ["", "## On the SPI flash", "", "| Part | Bytes |", "|---|---:|"] + [f"| {n} | {s} |" for n, s in [*sorted(pages, key=lambda x: -x[1]), *fonts]]
+    lines += ["", "## On the SPI flash", "", "| Part | Bytes | Window left (bytes) |", "|---|---:|---:|"]
+    lines += [f"| {n} | {s} | {window - s} |" for n, s in sorted(pages, key=lambda x: -x[1])]
+    lines += [f"| {n} | {s} | n/a |" for n, s in fonts]
     lines += ["", "## Flash by crate", "", table(crates.most_common(), ("Crate", "Flash"))]
     lines += [f"| (unattributed: strings, padding) | {kb(unattributed)} |"]
     lines += ["", "## Flash by module", "", table(mods.most_common(25), ("Module", "Flash"))]

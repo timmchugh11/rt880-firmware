@@ -5,7 +5,8 @@
 use ferrite_core_c::link::{build, data, msg, parse};
 use ferrite_core_c::part::crc32;
 use rt880_app::link::{Link, Port};
-use rt880_app::overlay::{fetch, font, ours, Missed, Why, ASK, ASK_MORE, FONTS, PAGES, PART, PLACES, ROOM, SIZE};
+use rt880_app::flashmap::{self, sound, Area, By, AREAS};
+use rt880_app::overlay::{fetch, font, ours, Missed, Why, ASK, FONTS, PAGES, PART, ROOM, SIZE};
 use rt880_app::store::{Done, Flash, FAULT};
 use rt880_app::App;
 use std::sync::Mutex;
@@ -16,12 +17,17 @@ const STAMP: u32 = 0x1234_5678;
 static MEM: Mutex<Vec<u8>> = Mutex::new(Vec::new());
 
 fn may(a: u32) -> bool {
-    (0x0D_2000..0x0D_5000).contains(&a) || (0x0D_8000..0x0E_A000).contains(&a) || (0x0F_0000..0x0F_C000).contains(&a) || page_place(a)
+    (0x0D_2000..0x0D_5000).contains(&a) || (0x0D_8000..0x0E_A000).contains(&a) || (0x0F_0000..0x0F_4000).contains(&a) || (0x3A_3000..0x3A_B000).contains(&a) || page_place(a) || picture(a)
 }
 
-/// The pages' two places: free in every dump and every firmware looked at (docs/HARDWARE.md).
+/// The boot picture's place (bootpic.rs), which the link writes too.
+fn picture(a: u32) -> bool {
+    (0x3A_B000..0x3D_1000).contains(&a)
+}
+
+/// The pages' place: blank, and then stock's voice prompts, which are given up (docs/HARDWARE.md).
 fn page_place(a: u32) -> bool {
-    (0x3D_D000..0x3F_F000).contains(&a) || (0x34_3000..0x35_2000).contains(&a) || (0x0C_6000..0x0D_2000).contains(&a)
+    (0x34_3000..0x3A_3000).contains(&a)
 }
 
 struct Spi;
@@ -91,22 +97,42 @@ fn a_good_one_and_what_isnt() {
     assert_eq!(fetch(|_, _| false, STAMP, 0, &mut vec![0; w]), Err(Why::Absent), "no flash");
 }
 
-/// The build itself stops where a place of overlay.rs's isn't one.
+/// The one list of areas: what it says is where things are (every byte of the flash asked by the sector), and the build itself
+/// stops at a list with two areas over each other, or one in what isn't this firmware's.
 #[test]
-fn where_a_place_may_be() {
-    use rt880_app::overlay::may_be;
-    assert!(PLACES.iter().all(|&(at, room)| may_be(at, room)));
-    assert!(may_be(0x0C_6000, 0xC000), "v0.89's, up to the channels' positions");
-    // the calibration, stock's data, the positions, the waypoints, the store, the logs, the fonts, the SSB patch, the pictures; the last sector; no sectors
-    for (at, room) in [(0, 0x1000), (0x1000, 0x1000), (0x0C_5000, 0x1000), (0x0C_6000, 0xD000), (0x0D_2000, 0x1000), (0x0D_5000, 0x1000), (0x0C_6000, 0x1_3000), (0x0D_8000, 0x1000), (0x0F_0000, 0x1000), (0x0F_4000, 0x8000), (0x12_6000, 0x4000), (0x34_2000, 0x2000), (0x0C_6000, 0x33_9000), (0x3D_D000, 0x2_3000), (0x34_3000, 0), (0x34_3100, 0x1000), (0x34_3000, 0x800), (0xFFFF_F000, 0x1000)] {
-        assert!(!may_be(at, room), "{at:#x} {room:#x}");
+fn the_flash_map() {
+    let want: [(u32, u32, By); 13] = [
+        (0x0D_2000, 0x0D_4000, By::Store), (0x0D_4000, 0x0D_5000, By::Store), (0x0D_5000, 0x0D_6000, By::Store),
+        (0x0D_8000, 0x0E_A000, By::Store), (0x0E_A000, 0x0E_E000, By::Store), (0x0E_E000, 0x0F_0000, By::Store),
+        (0x0F_0000, 0x0F_2000, By::Store), (0x0F_2000, 0x0F_4000, By::Store), (0x0F_C000, 0x0F_E000, By::Store), (0x0F_E000, 0x10_0000, By::Store),
+        (0x34_3000, 0x3A_3000, By::Install), (0x3A_3000, 0x3A_B000, By::Install), (0x3A_B000, 0x3D_1000, By::Install),
+    ];
+    assert_eq!(AREAS.map(|a| (a.at, a.end(), a.by)), want);
+    for a in (0..0x40_0000).step_by(SECTOR as usize) {
+        let of = |by: By| want.iter().any(|w| w.2 == by && (w.0..w.1).contains(&a));
+        for (at, n) in [(a, SECTOR), (a, 1), (a + 4032, 64)] {
+            assert_eq!((flashmap::owned(at, n), flashmap::installed(at, n)), (of(By::Store), of(By::Install)), "{at:#x}, {n}");
+            assert_eq!(flashmap::may_write(at, n), of(By::Store) || of(By::Install), "{at:#x}, {n}");
+        }
     }
+    for (a, n) in [(0x0D_1FFF, 2), (0x0D_5FFF, 2), (0x0F_3FFF, 2), (0x0F_FFFF, 2), (0x34_2FFF, 2), (0x3D_0FFF, 2), (0x3D_0000, 0x2000), (u32::MAX, 1), (0xFFFF_F000, 0x1000), (0x34_3000, u32::MAX)] {
+        assert!(!flashmap::may_write(a, n), "{a:#x}, {n}: over an end");
+    }
+    let one = |at, room| Area { what: "", at, room, by: By::Store };
+    for (at, room) in [(0x0C_6000, 0xC000), (0x0D_2000, 0x4000), (0x0D_8000, 0x2_8000), (0x34_3000, 0xB_C000)] {
+        assert!(sound(&[one(at, room)]), "{at:#x} {room:#x}");
+    }
+    // the calibration, stock's data, two sectors of stock's, its logo, the SSB patch, its pictures, the last sector; not whole sectors, none, past the end
+    for (at, room) in [(0, 0x1000), (0x1000, 0x1000), (0x0C_5000, 0x1000), (0x0C_5000, 0x2000), (0x0C_6000, 0x1_1000), (0x0D_6000, 0x1000), (0x0D_7000, 0x2000), (0x0F_F000, 0x2000), (0x10_0000, 0x1000), (0x12_6000, 0x4000), (0x34_2000, 0x2000), (0x0C_6000, 0x33_9000), (0x3D_D000, 0x2_3000), (0x3F_F000, 0x1000), (0x34_3000, 0), (0x34_3100, 0x1000), (0x34_3000, 0x800), (0x40_0000, 0x1000), (0xFFFF_F000, 0x1000), (0x34_3000, 0xFFFF_F000)] {
+        assert!(!sound(&[one(at, room)]), "{at:#x} {room:#x}");
+    }
+    assert!(!sound(&[one(0x34_3000, 0x6_0000), one(0x3A_2000, 0x8000)]) && !sound(&[one(0x3A_3000, 0x8000), one(0x34_3000, 0x6_0000)]), "over each other, or out of order");
 }
 
-/// A page in the second place and in the third, and entries that lead out of all: into stock's pictures and prompts beside the
-/// one, stock's data and the channels' positions beside the other, the calibration, over a place's end, from one into the next.
+/// Entries that lead out of the pages' place: into stock's pictures before it, the fonts after it, where older versions had
+/// theirs, the owner's data, the calibration; over an end.
 #[test]
-fn the_further_places() {
+fn a_page_elsewhere() {
     let p = page(1960, 1);
     let mut flash = vec![0xFFu8; 4 << 20];
     let mut at = |to: u32| {
@@ -118,15 +144,12 @@ fn the_further_places() {
         let mut to = vec![0u8; SIZE];
         fetch(read, STAMP, 0, &mut to).map(|n| to[..n] == p)
     };
-    let ((b, n), (c, m)) = (PLACES[1], PLACES[2]);
-    for to in [PART + 16, PART + ROOM - 1960, b, b + 24, b + n - 1960, c, c + 24, c + m - 1960] {
+    for to in [PART + 16, 0x35_2000 - 100, 0x36_0004, PART + ROOM - 1960] {
         assert_eq!(at(to), Ok(true), "{to:#x}");
     }
-    for to in [0, 0x1000, c - 1, c - 1960, c + m - 1959, c + m, 0x0F_4000, 0x12_6000, b - 1, b - 1960, b + n - 1959, b + n, PART - 1, PART + ROOM - 1959, 0x3F_F000] {
+    for to in [0, 0x1000, 0x0C_6018, 0x0D_8000, 0x0F_4000, 0x12_6000, PART - 1, PART - 1960, PART + ROOM - 1959, PART + ROOM, 0x3A_B000, 0x3D_D500, 0x3F_F000] {
         assert_eq!(at(to), Err(Why::Absent), "{to:#x}");
     }
-    let console = ferrite_console_core::rt880boot::PLACES;
-    assert_eq!(PLACES.map(|(a, n)| a..a + n), console, "Console writes the same places");
 }
 
 /// An entry of no bytes is no page, whatever its sum: nothing would be loaded, and what the window still holds would run.
@@ -246,8 +269,8 @@ fn ask(app: &mut App, link: &mut Link, ty: u8, p: &[u8]) -> (u8, Vec<u8>) {
     (f.payload[0], f.payload[1..].to_vec())
 }
 
-/// The link writes the pages' places to their last byte and nothing beside them: not the calibration, the SSB patch, what is
-/// before and after each (stock's pictures and its voice prompts), the store.
+/// The link writes the pages' place and the fonts' to their last byte and nothing beside them: not the calibration, the SSB patch,
+/// stock's pictures before them, the end of the boot picture, where older versions had theirs, the store.
 #[test]
 fn what_the_link_writes() {
     *MEM.lock().unwrap() = vec![0xFF; 4 << 20];
@@ -258,20 +281,21 @@ fn what_the_link_writes() {
     let prog = |a: u32, d: &[u8]| [&[data::PROGRAM][..], &a.to_le_bytes(), d].concat();
     for a in (0..0x40_0000).step_by(SECTOR as usize) {
         let took = ask(&mut app, &mut link, msg::DATA_WRITE, &erase(a)).0 == 0;
-        assert_eq!(took, ours(a, SECTOR) || (0x0F_4000..0x0F_C000).contains(&a), "erase at {a:#x}");
+        assert_eq!(took, ours(a, SECTOR) || (0x3A_3000..0x3A_B000).contains(&a) || picture(a), "erase at {a:#x}");
         assert_eq!(ours(a, SECTOR), page_place(a));
         let took = ask(&mut app, &mut link, msg::DATA_WRITE, &prog(a + 192, &[0x5A; 64])).0 == 0;
-        assert_eq!(took, ours(a, SECTOR) || (0x0F_4000..0x0F_C000).contains(&a), "program at {a:#x}");
+        assert_eq!(took, ours(a, SECTOR) || (0x3A_3000..0x3A_B000).contains(&a) || picture(a), "program at {a:#x}");
     }
-    let ((b, n), (c, m)) = (PLACES[1], PLACES[2]);
-    for a in [b - 1, b + n - 1, b - 64, b + n - 32, b + n, c - 1, c - 64, c + m - 1, c + m - 32, c + m, PART - 1, PART + ROOM - 1, PART - 64, PART + ROOM - 32, 0, 0x1FFF, 0x12_6000, u32::MAX - 8, 0x0D_6000, 0x0D_7F00, 0x3F_EFFF, 0x3F_F000] {
+    for a in [PART - 1, PART + ROOM - 1, PART - 64, PART + ROOM - 32, 0x3A_B000 - 32, 0x3D_1000 - 32, 0x3D_1000, 0x3D_D000, 0x0C_6000, 0x0F_4000, 0x0F_BFC0, 0, 0x1FFF, 0x12_6000, u32::MAX - 8, 0x0D_6000, 0x0D_7F00, 0x3F_EFFF, 0x3F_F000] {
         assert_ne!(ask(&mut app, &mut link, msg::DATA_WRITE, &prog(a, &[0; 64])).0, 0, "64 bytes at {a:#x}");
     }
     // Console's own writes put a part there: over this firmware's own, all of it erased; where it is blank past the first sector
     let v = part(STAMP, &[page(1960, 1), page(SIZE, 2), page(333, 3), page(3000, 4)]);
+    let frame = [&b"RT880PGS"[..], &(v.len() as u32).to_le_bytes(), &crc32(0, &v).to_le_bytes()].concat();
+    let file = [&[0; ferrite_console_core::rt880boot::IMAGE][..], &frame, &v].concat();
     for known in [true, false] {
         MEM.lock().unwrap()[PART as usize..][..if known { ROOM } else { SECTOR } as usize].fill(0xA5);
-        for w in ferrite_console_core::rt880boot::page_writes(&v, PART, ROOM, known).expect("a place for them") {
+        for w in ferrite_console_core::rt880boot::pages_writes(&file, &[(PART, ROOM, known)]).expect("a place for them") {
             assert_eq!(ask(&mut app, &mut link, msg::DATA_WRITE, &w).0, 0);
         }
         let m = MEM.lock().unwrap()[PART as usize..][..ROOM as usize].to_vec();
@@ -280,18 +304,17 @@ fn what_the_link_writes() {
     }
     // Ferrite's CRC of a range: a blank place is known without reading it over the cable
     let crc = |a: u32, n: u32| [&[data::CRC][..], &a.to_le_bytes(), &n.to_le_bytes()].concat();
-    for (a, n) in [(PART, 0x2_0000), (b, n), (PART + SECTOR, SECTOR), (PART, 1), (PART + 5, 129), (0x3F_F000, SECTOR), (0x40_0000 - 1, 1), (0, 0x2_0000)] {
+    for (a, n) in [(PART, 0x2_0000), (0x3A_3000, 0x8000), (PART + SECTOR, SECTOR), (PART, 1), (PART + 5, 129), (0x3F_F000, SECTOR), (0x40_0000 - 1, 1), (0, 0x2_0000), (0x3A_B020, 153_608), (0, 0x40_0000)] {
         let want = crc32(0, &MEM.lock().unwrap()[a as usize..][..n as usize]);
         assert_eq!(ask(&mut app, &mut link, msg::DATA_READ, &crc(a, n)), (0, want.to_le_bytes().to_vec()), "{a:#x}, {n}");
     }
-    for (a, n) in [(PART, 0), (0, 0x2_0001), (0, u32::MAX), (0x40_0000, 1), (0x3F_F000, SECTOR + 1), (u32::MAX, 1), (0x0800_0000, 1024)] {
+    for (a, n) in [(PART, 0), (1, 0x40_0000), (0, 0x40_0001), (0, u32::MAX), (0x40_0000, 1), (0x3F_F000, SECTOR + 1), (u32::MAX, 1), (0x0800_0000, 1024)] {
         assert_eq!(ask(&mut app, &mut link, msg::DATA_READ, &crc(a, n)).0, 3, "{a:#x}, {n}");
     }
     let (st, a) = ask(&mut app, &mut link, msg::DATA_READ, &[ASK]);
     assert_eq!((st, a.len(), a[1]), (0, 14, PAGES + FONTS), "the pages, and the text fonts' pixels with them");
     assert_eq!((&a[2..6], &a[6..10]), (&PART.to_le_bytes()[..], &ROOM.to_le_bytes()[..]));
-    let more = [0x34_3000u32, 0xF000, 0x0C_6000, 0xC000].map(u32::to_le_bytes).concat();
-    assert_eq!(ask(&mut app, &mut link, msg::DATA_READ, &[ASK_MORE]), (0, more), "and the further places");
+    assert_eq!(ask(&mut app, &mut link, msg::DATA_READ, &[0x82]).0, 3, "no further places, as v0.90 to v0.105 had");
 }
 
 /// A page that can't be had isn't read again for each thing that wants it, but looked for again in the next second.

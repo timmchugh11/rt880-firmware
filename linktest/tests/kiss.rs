@@ -207,7 +207,7 @@ fn heard_and_quiet() {
             assert_eq!(t.due(), None, "no ack, no answer");
         }
     }
-    assert_eq!(t.r.app.heard(), 4);
+    assert_eq!(t.r.app.heard(), 3, "the one before MENU isn't: APRS mode was off");
     // "Beacon now" and a message say why not
     for k in ["4", "1"] {
         t.r.tap(Key::Exit); // (the light on)
@@ -509,8 +509,12 @@ fn nothing_before_the_pin() {
         t.r.tap(Key::Exit); // (the light on)
         t.r.keys("1234");
         t.r.tap(Key::Menu);
-        assert_eq!(t.r.app.screen(), Screen::Home);
         t.run(1000);
+        if !kiss {
+            assert_eq!(t.r.app.screen(), Screen::Msg, "the message heard meanwhile: its card, home being back (APRS-6.6)");
+            t.r.tap(Key::Exit);
+        }
+        assert_eq!(t.r.app.screen(), Screen::Home);
         assert_eq!(t.r.app.muted(), 1 << APRS_SLOT, "as it was: the APRS slot's own mute");
         // after it: the timed beacon alone
         let next = t.due().map(|f| String::from_utf8_lossy(&f.0).into_owned());

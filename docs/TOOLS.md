@@ -14,8 +14,11 @@ take `tcp:127.0.0.1:7300`, the simulator's cable (`cargo sim serve`).
 | `rt880_slot.py RAW OUT NAMES PAGES` | The build's raw binary into that file: checked, padded, a trailer with its CRC and version, then the fonts and the screens. `build.py` runs it |
 | `rt880_flash.py PORT FILE` | Installs over the cable, this firmware running: [INSTALL.md](INSTALL.md) |
 | `rt880_flash.py PORT FILE --recover` | The same from any state, PTT held at switch-on |
-| `rt880_flash.py PORT FILE --fonts` | That file's fonts and screens alone. All three ask before they replace data that is already where those go, and save a copy first |
+| `rt880_flash.py PORT FILE --fonts` | That file's fonts and screens alone. All three ask before they replace data that is already where those go (at first the original firmware's voice prompts), and save a copy first |
+| `rt880_flash.py PORT COPY --voice` | That copy (`rt880-old-data-….json`, this tool's or RT880 Console's), or the voice prompts of a full backup, put back where they were: [RECOVERY.md](RECOVERY.md). v0.109 has to be running |
+| `rt880_picture.py IMAGE --to PORT` | A picture of your own for the start ([SYSTEM.md](SYSTEM.md)), cropped to 240 x 320 (`--crop X,Y,ZOOM`), sent and read back. `--preview OUT.png` needs no radio. `--read OUT.png` and `--remove`. Needs `pip install pillow` |
 | `test_flash.py` | The installer against a model of the bootloader, with faults on the cable. `build.py` runs it |
+| `test_picture.py`, `test_build.py` | The picture's sending, cut at every step; what each kind of build is built with. `build.py` runs them |
 | `rt880_store.py save PORT OUT.bin` | The channels, zones and settings backed up, read twice. `diff A.bin B.bin` shows what changed. There is no way to write one back: Console's own export is for that |
 
 ## Looking at the radio
@@ -24,6 +27,7 @@ take `tcp:127.0.0.1:7300`, the simulator's cable (`cargo sim serve`).
 |---|---|---|
 | `rt880_link.py PORT info` | The firmware's version | |
 | `rt880_link.py PORT read ADDR LEN` | SPI flash bytes, as hex | |
+| `rt880_link.py PORT dump-spi OUT.880spi` | All 4 MB of the SPI flash into a file, some 8 minutes. It has your calibration in it: keep it to yourself | |
 | `rt880_link.py PORT fonts` | Whether it has its fonts | |
 | `rt880_link.py PORT dump-boot OUT.bin` | The stock bootloader, read twice. Radtel's: keep it to yourself | |
 | `rt880_log.py PORT` | The event log | `--test` and `--clear`: a `--diag` build |

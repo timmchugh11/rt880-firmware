@@ -1,13 +1,12 @@
 #!/usr/bin/env python3
-"""ferrite-ui/: Ferrite's drawing crate as it is at the commit this project pins, with the RT-880's one change to it.
+"""ferrite-ui/: Ferrite's drawing crate as it is at the commit this project pins, with the RT-880's font changes.
 
   python tools/ferrite_ui.py            # makes ferrite-ui/ again (after the pin moved, or the change)
   python tools/ferrite_ui.py --check    # stops if ferrite-ui/ isn't what this makes
 
-The change: the pixels of three text fonts are on the SPI flash (tools/ferrite_ui/textpix.rs, which goes in whole, and the few
-lines below that call it). Cargo.toml's [patch] gives this copy to every crate of the build, Ferrite's own too. It is made
-from the clone beside this repository (../ferrite), out of git: what is checked out there doesn't matter. It fits
-v0.9.17 and main of 24 December 2026 (311d29e2); on a later one that it doesn't fit it stops and says where.
+Glyphs use two indices for their measurements (tools/ferrite_ui/glyph.rs). The pixels of three text fonts are on the
+SPI flash (tools/ferrite_ui/textpix.rs). Cargo.toml's [patch] gives this copy to every crate of the build, Ferrite's own too. It is made
+from the clone beside this repository (../ferrite), out of git: what is checked out there doesn't matter. Tested with v0.9.20.
 """
 import pathlib
 import re
@@ -53,6 +52,12 @@ def change(name, t):
 
     if name == "lib.rs":
         sub(r"^pub mod text;$", "pub mod text;\npub mod textpix;")
+    elif name == "fonts.rs":
+        # (our glyphs have no empty one: the RM-08's overlay font, built only for its test, starts from a real one)
+        sub(r"\[const \{ Glyph4::new\(0, 0, 0, 0, 0, 0\) \}; N\]", "[*at(0); N]")
+    elif name == "font4.rs":
+        glyph = (ROOT / "tools/ferrite_ui/glyph.rs").read_text(encoding="utf-8")
+        sub(r"^/// A glyph in six bytes:[\s\S]+?(?=^pub struct Font4 )", glyph + "\n")
     elif name == "assets.rs":
         for k, f in enumerate(FONTS):
             sub(rf'^#\[cfg_attr\(target_os = "none", link_section = "[.\w]+"\)\]\nstatic {f}_BITS', f'#[cfg_attr(target_os = "none", used, link_section = ".text_font.{k}")]\nstatic {f}_BITS')
@@ -119,11 +124,39 @@ pub trait Gfx: Panel {""",
     return re.sub(r'^ *#\[cfg_attr\(target_os = "none", optimize\(speed\)\)\].*\n', "", t, flags=re.M)
 
 
+def metrics(assets):
+    """Two independent indices keep all the fonts' measurements in four bytes per glyph including the offset."""
+    def rows(text):
+        return [tuple(map(int, args.split(","))) for args in re.findall(r"Glyph4::new\(([^()]+)\)", text)]
+
+    def table(name, values):
+        values = sorted(set(values))
+        if not 0 < len(values) <= 256:
+            sys.exit(f"{name}: {len(values)} distinct glyph measurements, expected 1 to 256")
+        lines = [f"const {name}: [u16; {len(values)}] = ["]
+        for start in range(0, len(values), 12):
+            lines.append("    " + ", ".join(map(str, values[start:start + 12])) + ",")
+        return "\n".join([*lines, "];", ""])
+
+    # Glyph4::new checks every argument against the decoded result during compilation.
+    glyphs = rows(assets)
+    x = table("X", (w | (left + 1) << 5 | advance << 8 for _, w, _, left, _, advance in glyphs))
+    y = table("Y", (h | (1 - top) << 6 for _, _, h, _, top, _ in glyphs))
+    # app/src/digits.rs repacks these pixels at compile time. linktest uses upstream's
+    # non-const getters, so give both builds the same constructor arguments.
+    digits = re.search(r"^static DIG_26_GLYPHS: .*?= \[(.*?)\];", assets, re.M | re.S)
+    if not digits or not rows(digits[1]):
+        sys.exit("DIG_26 glyphs missing from Ferrite's assets.rs")
+    args = "[\n" + "".join(f"    {row},\n" for row in rows(digits[1])) + "]\n"
+    return {"src/metrics.rs": x + y, "dig26.in": args}
+
+
 def made(rev):
     """{file: text} of ferrite-ui/."""
     files = git("ls-tree", "-r", "--name-only", rev, f"{CRATE}/src", f"{CRATE}/build.rs").split()
     out = {pathlib.PurePosixPath(f).relative_to(CRATE).as_posix(): git("show", f"{rev}:{f}") for f in files}
     out = {f: change(pathlib.PurePosixPath(f).name, t) if f.startswith("src/") else t for f, t in out.items()}
+    out.update(metrics(out["src/assets.rs"]))
     out["src/textpix.rs"] = (ROOT / "tools/ferrite_ui/textpix.rs").read_text(encoding="utf-8")
     out["Cargo.toml"] = manifest(rev)
     return out

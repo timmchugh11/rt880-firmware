@@ -31,6 +31,13 @@ radio the one thing that changes in the hardware is that PB9 is high for the ten
   4800 are tried too, 2.5 seconds each; if none reads, it is noise and the port goes off.
 - **On** is Ferrite's MENU 0 6 1: Off, Auto (on for what needs a position, and a minute after; the default) or On. Off is off for the
   search too. MENU 0 6 8 turns it off while receiving, transmitting or both.
+- **Low Power Mode (0 7 7 2) comes before all of them,** On too: the receiver is off while it lasts and back by itself after it, with a
+  new fix to wait for. That is Ferrite's rule (PWR-24.4), and what sends a position by itself, APRS mode with its beacons, is off in
+  the mode, as the satellites' pages are (an alarm already set goes by the clock). The pages of 0 6, a waypoint's arrival and the clock
+  from GPS wait. Until v0.108 On went on in it. Two things still switch it on:
+  the search of the first ten seconds, or a radio started in the mode would not know that it is an RT-880G, and the receiver's own
+  page (hold MENU in 0 6), which is there to try it. The broadcast receiver, which shares PB9, is off in the mode as well, so the pin
+  is low then.
 - **Receiving:** an interrupt a byte into 256 bytes, taken out by the main loop. A lost or spoilt byte costs its sentence, never a wrong
   one. While the radio transmits what comes is thrown away and counted (nothing runs from the SPI flash then); it goes on with the next
   sentence afterwards.
@@ -80,8 +87,8 @@ Beside the same firmware without it (2026-12-25, the decoders and everything els
 | Nine pages that run from RAM (61 to 69) | 26,000 bytes of the SPI flash, the longest 3,940 of 4,096 |
 | Waypoints | 4 KB of the SPI flash, 0x0D5000 |
 
-The reader runs from a page, not from the program flash: 3,136 bytes less there. The pages no longer fit in two places on the SPI flash; the third
-is where v0.89 had all of its own (docs/HARDWARE.md).
+The reader runs from a page, not from the program flash: 3,136 bytes less there. The pages no longer fitted in two places on the SPI flash and took a
+third; since v0.106 all are in one (docs/HARDWARE.md).
 
 In the emulator, with the real image: a receiver at 9600 was found by the first sentence, at 38400 after 6 s, at 4800 after 16. Over some
 minutes of sentences on every page not one byte was lost. A line of noise at up to 460,800 baud never held up the main loop, the cable or

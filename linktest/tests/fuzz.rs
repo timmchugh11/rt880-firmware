@@ -81,12 +81,12 @@ impl Rnd {
     }
     /// An address, near where something begins or ends.
     fn addr(&mut self) -> u32 {
-        const EDGES: [u32; 24] = [0x343000, 0x352000, 0, 0x1000, 0x2000, 0xC6000, 0xD2000, 0xD5000, 0xD8000, 0xEE000, 0xF0000, 0xF4000, 0xFC000, 0x100000, 0x126000, 0x3DD000, 0x3FD000, 0x3FF000, 0x400000, 0x0800_0000, 0x0804_0000, 0x8000_0000, 0xFFFF_F000, 0xFFFF_FFFF];
+        const EDGES: [u32; 28] = [0x343000, 0x352000, 0x3A3000, 0x3AB000, 0x3D1000, 0x37B000, 0, 0x1000, 0x2000, 0xC6000, 0xD2000, 0xD5000, 0xD8000, 0xEE000, 0xF0000, 0xF4000, 0xFC000, 0x100000, 0x126000, 0x3DD000, 0x3FD000, 0x3FF000, 0x400000, 0x0800_0000, 0x0804_0000, 0x8000_0000, 0xFFFF_F000, 0xFFFF_FFFF];
         match self.n(4) {
             0 => self.next() as u32,
             1 => self.of(&EDGES).wrapping_add(((self.n(17) as i32 - 8) * self.of(&[1, 64, 256, 4096])) as u32),
-            2 => 0xF4000 + self.n(9) * 4096 + if self.one_in(2) { 0 } else { self.n(64) * 64 },
-            _ => 0x3DD000 + self.n(33) * 4096 + if self.one_in(2) { 0 } else { self.n(64) * 64 },
+            2 => 0x3A3000 + self.n(9) * 4096 + if self.one_in(2) { 0 } else { self.n(64) * 64 },
+            _ => 0x343000 + self.n(97) * 4096 + if self.one_in(2) { 0 } else { self.n(64) * 64 },
         }
     }
 }
@@ -110,12 +110,12 @@ struct Spi(Rc<RefCell<Chip>>);
 /// what the decoders heard.
 const STORE: [std::ops::Range<u32>; 4] = [0x0D_2000..0x0D_5000, WPS, 0x0D_8000..0x0F_4000, 0x0F_C000..0x10_0000];
 const WPS: std::ops::Range<u32> = 0x0D_5000..0x0D_6000;
-const FONTS: std::ops::Range<u32> = 0x0F_4000..0x0F_C000;
-/// Where nothing of the stock firmware's is, and the pages may be: where they are, overlay::ours says.
-const FREE: [std::ops::Range<u32>; 3] = [0x3D_D000..0x3F_F000, 0x34_3000..0x35_2000, 0x0C_6000..0x0D_2000];
+const FONTS: std::ops::Range<u32> = 0x3A_3000..0x3A_B000;
+const PAGES: std::ops::Range<u32> = 0x34_3000..0x3A_3000;
+const PICTURE: std::ops::Range<u32> = 0x3A_B000..0x3D_1000;
 
 fn pages(a: u32, n: u32) -> bool {
-    rt880_app::overlay::ours(a, n) && FREE.iter().any(|r| within(r, a, n))
+    within(&PAGES, a, n) || within(&PICTURE, a, n)
 }
 
 fn store(a: u32, n: u32) -> bool {
@@ -417,7 +417,7 @@ impl Radio {
     }
 
     fn kiss_on(&self) -> bool {
-        self.app.get(Item::AprsMode) == 2 && self.app.screen() != Screen::Edit(Item::AprsMode)
+        self.app.get(Item::AprsMode) == 2
     }
 
     /// KISS has the cable (0 5 3, Console's keys too): Console's first question gives it back, whatever was in the middle.
@@ -886,7 +886,7 @@ impl Radio {
             }
             30 => one(msg::CLOCK, if r.one_in(3) { let n = r.n(6) as usize; r.bytes(n) } else { r.of(&[1_800_000_000u32, 1_577_836_800, 4_102_444_799, 4_102_444_800, 0]).to_le_bytes().to_vec() }),
             31 => one(msg::DATA_READ, match r.n(5) {
-                0 => vec![r.of(&[0x80, 0x81, 0x82, 0xFF])],
+                0 => vec![r.of(&[0x80, 0x81, 0x82, 0x83, 0xFF])],
                 1 => cat(&[&[1], &r.addr().to_le_bytes(), &r.of(&[0, 1, 4096, 0x2_0000, 0x2_0001, u32::MAX]).to_le_bytes()]),
                 2 => { let n = r.n(12) as usize; r.bytes(n) }
                 _ => cat(&[&[0], &r.addr().to_le_bytes(), &[r.b()]]),

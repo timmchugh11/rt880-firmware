@@ -11,31 +11,21 @@
 //! **Installed** over the link: `DATA_WRITE` takes this area alone (link.rs), and [`ASK`] says what the radio has.
 //! `tools/build.py` puts the part after the slot image in the one file that is installed.
 use crate::{digits, helptext};
-use crate::store::{owned, EV, LOG_END, REGION, SECTOR, STORE_END};
+use crate::flashmap;
 use core::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use ferrite_core::part::{self, NAMES};
 
-/// The part's area: blank in both dumps of this radio, and no stock, nicFW or fagci address (docs/HARDWARE.md).
-pub const AREA: u32 = 0x0F_4000;
-pub const AREA_END: u32 = AREA + ROOM;
+/// The part's area.
+pub const AREA: u32 = flashmap::FONTS.at;
+pub const AREA_END: u32 = flashmap::FONTS.end();
 /// As much as Ferrite's own slot for it.
 pub const ROOM: u32 = NAMES.slot.end - NAMES.slot.start;
 
-const _: () = {
-    assert!(AREA % SECTOR == 0 && ROOM % SECTOR == 0 && ROOM == 0x8000);
-    assert!(REGION.start <= AREA && AREA_END <= REGION.end, "inside the free region: not the calibration, nor stock's");
-    assert!(STORE_END <= EV && EV < LOG_END && LOG_END <= AREA, "after the store and its logs");
-    // and as the guards have it: no byte is both the store's and the fonts'
-    let mut a = REGION.start;
-    while a < REGION.end {
-        assert!(!(owned(a, SECTOR) && ours(a, SECTOR)));
-        a += SECTOR;
-    }
-};
+const _: () = assert!(ROOM == flashmap::FONTS.room);
 
 /// Whether `len` bytes at `a` are the fonts' area's.
 pub const fn ours(a: u32, len: u32) -> bool {
-    a >= AREA && a.saturating_add(len) <= AREA_END
+    flashmap::FONTS.has(a, len)
 }
 
 /// `DATA_READ`'s op for the fonts (not Ferrite's; a firmware with its pixels built in answers "bad argument"): the

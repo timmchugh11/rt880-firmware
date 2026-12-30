@@ -227,10 +227,11 @@ pub(crate) fn key(app: &mut App, ev: Ev) {
             if f == 0 {
                 return app.note("Nothing heard yet", "");
             }
-            crate::chans::to_vfo(app, app.active, f);
-            app.home();
-            let fq = w::freq3(f);
-            app.note_buf("VFO set", fq.as_bytes());
+            if crate::chans::to_vfo(app, app.active, f) {
+                app.home();
+                let fq = w::freq3(f);
+                app.note_buf("VFO set", fq.as_bytes());
+            }
         }
         // the RT-880's band filter
         Ev::Down(Key::Up) | Ev::Down(Key::Down) => {

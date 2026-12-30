@@ -41,6 +41,11 @@ pub(crate) struct Power {
 
 impl Power {
     pub(crate) const NEW: Power = Power { bits: 0, slot: 0, peak: 0, sec: 0, heard: 0, both: 0, awake: 0 };
+
+    /// 0 7 7 2 set: Auto looks at the battery from now, whatever the keys have left (Ferrite's `set_lpm_mode`).
+    pub(crate) fn chosen(&mut self) {
+        self.bits &= !HELD;
+    }
 }
 
 impl App {
@@ -126,10 +131,7 @@ pub(crate) fn tick(app: &mut App) {
     if on && (sec != p.sec || p.both != 0) && app.depth == 1 {
         (p.sec, app.live_dirty) = (sec, true);
     }
-    // (not under its own setting's editor, where Auto is past On)
-    if app.cur().s == Screen::Edit(crate::Item::Lpm) {
-        app.power.bits &= !HELD;
-    } else if !app.on_air() {
+    if !app.on_air() {
         let (b, below) = (l.battery_pct, app.set.lpm_below);
         if b >= below.saturating_add(AUTO_REARM) {
             app.power.bits &= !HELD;

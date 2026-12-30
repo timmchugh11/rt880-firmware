@@ -4,6 +4,7 @@
 use crate::draw::*;
 use crate::keys::{Ev, Key};
 use crate::model::*;
+use crate::scope::{all_dirty, dirty, hash};
 use crate::labels::{word, Label};
 use crate::entry::For;
 use crate::text::TextFor;
@@ -191,17 +192,18 @@ pub(crate) static MORE: [Ent; 9] = [
     open("System", Screen::Group(9), "Keys, region, SSB patch, About."),
 ];
 
-static G1: [Ent; 6] = [
+static G1: [Ent; 7] = [
     set("Watch", Item::Watch),
     set("Resume", Item::Resume),
     set("Priority check", Item::Priority),
     open("Range presets", Screen::Ranges, "Named ranges to scan."),
     open("Skip list", Screen::Skips, "Frequencies * skipped in this scan."),
-    open("Advanced", Screen::Group(16), "Pause time, direction, scan inputs, return to."),
+    grey("Dual scan", "one receiver here"),
+    open("Advanced", Screen::Group(17), "Pause time, direction, scan inputs, return to."),
 ];
 
-/// MENU 0 1 6.
-static G16: [Ent; 4] = [
+/// MENU 0 1 7.
+static G17: [Ent; 4] = [
     set("Pause time", Item::PauseTime),
     set("Direction", Item::ScanDown),
     set("Scan inputs", Item::ScanTx),
@@ -250,12 +252,12 @@ static G31: [Ent; 6] = [
 static G4: [Ent; 8] = [
     open("Event log", Screen::Events, "Every decode and alert."),
     open("POCSAG", Screen::Group(42), "Pager frequency and capcode filter."),
-    grey("DTMF decode", "always on"),
+    set("DTMF decode", Item::DtmfRx),
     set("Popups", Item::Popups),
     grey("Weather alerts", "US/CA only"),
     set("CW decode", Item::CwRx),
     open("Fox hunt", Screen::Fox, "Signal strength for finding a transmitter."),
-    grey("Message card", LEFT_OUT),
+    set("Message card", Item::MsgCard),
 ];
 
 /// MENU 0 4 2.
@@ -357,7 +359,7 @@ static G7: [Ent; 9] = [
 static G71: [Ent; 2] = [set("Theme", Item::Theme), set("Colour", Item::Color)];
 
 /// MENU 0 7 3.
-static G73: [Ent; 4] = [set("S-meter", Item::MeterDbm), set("Power-on text", Item::PowerOn), set("Boot screen", Item::BootScreen), set("Airband 8.33", Item::AirFreq)];
+static G73: [Ent; 5] = [set("S-meter", Item::MeterDbm), set("Power-on text", Item::PowerOn), set("Boot screen", Item::BootScreen), set("Picture time", Item::PicTime), set("Airband 8.33", Item::AirFreq)];
 
 /// MENU 0 7 4.
 static G74: [Ent; 7] = [
@@ -539,7 +541,7 @@ macro_rules! groups {
 // A group's title, its short name for the status bar, and its rows; the number is its MENU 0 path, 74 for 0 7 4.
 groups! {
     1 => "Watch and scan", "Scan", G1;
-    16 => "Advanced", "Scan", G16;
+    17 => "Advanced", "Scan", G17;
     2 => "Channels", "Channels", G2;
     26 => "FM broadcast", "FM", G26;
     3 => "Tools", "Tools", G3;
@@ -653,7 +655,7 @@ pub(crate) fn row_value(app: &App, e: &Ent) -> Val {
         }
         Act::Set(Item::Offset) => {
             let o = app.slots[app.active as usize].shift_text();
-            v.push(if o.is_empty() { b"Off" as &[u8] } else { o.as_bytes() });
+            v.push(if o.is_empty() { b"Simplex" as &[u8] } else { o.as_bytes() });
         }
         Act::Set(Item::FmAgc) if app.set.fm_agc == 0 => v.push(b"Auto"),
         // (a radio without a receiver: a grey row and no more, as Ferrite's)
@@ -680,9 +682,9 @@ pub(crate) fn row_value(app: &App, e: &Ent) -> Val {
         Act::Open(Screen::Permit) => v.push(if app.set.permit_on { b"On" as &[u8] } else { b"Off" }),
         Act::Open(Screen::Group(91)) if app.vals[Item::AutoLock as usize] == 0 => v.push(b"Manual lock"),
         // a group's row shows its first setting, as Ferrite's (DTMF's its speed)
-        Act::Open(Screen::Group(g @ (5 | 16 | 55..=57 | 59 | 6 | 31 | 71 | 73..=75 | 77 | 83 | 85 | 91 | PAGE_REPLY | 93))) => {
+        Act::Open(Screen::Group(g @ (5 | 17 | 55..=57 | 59 | 6 | 31 | 71 | 73..=75 | 77 | 83 | 85 | 91 | PAGE_REPLY | 93))) => {
             let it = match g {
-                16 => Item::PauseTime,
+                17 => Item::PauseTime,
                 5 => Item::AprsMode,
                 55 => Item::Ssid,
                 56 => Item::Beacon,
@@ -841,6 +843,7 @@ pub(crate) fn draw(app: &App, lcd: &mut AnyPanel<'_>, d: Draw) {
     let ents = list(app, nav.s);
     let n = ents.len();
     if d == Draw::Full {
+        all_dirty(app);
         match nav.s {
             Screen::Quick => slot_line(app, lcd),
             Screen::More => header(lcd, b"Settings", b"MENU 0"),
@@ -861,14 +864,25 @@ pub(crate) fn draw(app: &App, lcd: &mut AnyPanel<'_>, d: Draw) {
     for vi in 0..ROWS {
         let i = top + vi;
         if i >= n {
-            clear_rows(lcd, vi);
+            // (cleared together, and each to be drawn again when the list is longer)
+            if (vi..ROWS).fold(false, |c, r| dirty(app, r, 1) | c) {
+                clear_rows(lcd, vi);
+            }
             break;
         }
         let e = &ents[i];
         let v = row_value(app, e);
-        row(lcd, vi, Some(num(nav.s, i, n)), e.name().as_bytes(), v.as_bytes(), i == sel, greyed(app, e).is_some(), cue(top, n));
+        let (k, on, grey) = (num(nav.s, i, n), i == sel, greyed(app, e).is_some());
+        // a move draws the row it left and the one it came to (all of them when the list scrolled: `top`)
+        if dirty(app, vi, hash(&[e.name().as_bytes(), v.as_bytes(), &[k, on as u8, grey as u8, top as u8, n as u8]])) {
+            row(lcd, vi, Some(k), e.name().as_bytes(), v.as_bytes(), on, grey, cue(top, n));
+        }
     }
     let mut p = Buf::<16>::new();
     path(nav.s, num(nav.s, sel, n), &mut p);
-    help(lcd, words(app, &ents[sel], &mut [0; helptext::MAX]), p.as_bytes());
+    let mut b = [0; helptext::MAX];
+    let t = words(app, &ents[sel], &mut b);
+    if dirty(app, ROWS, hash(&[t, p.as_bytes()])) {
+        help(lcd, t, p.as_bytes());
+    }
 }

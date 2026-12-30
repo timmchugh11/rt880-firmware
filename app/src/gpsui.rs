@@ -257,7 +257,16 @@ pub(crate) fn sky(app: &App, lcd: &mut AnyPanel<'_>, d: Draw) {
             say(lcd, if on { b"No satellites in view" } else { b"GPS is off" }, b"");
         } else {
             lcd.fill(0, 41, W, 257, BG);
-            w::field(lcd, 8, 224, 278, 296, 291, b"Used: blue GPS, violet BeiDou", &w::st(&BODY, DIM, BG, Align::Left));
+            // GPS-18.1 (ferrite#874): each colour as a dot, since a theme draws them in its own
+            let mut x = 8;
+            for (c, t) in [(BG, b"Used:".as_slice()), (BLUE, b"GPS"), (VIOLET, b"BeiDou")] {
+                if x > 8 {
+                    lcd.fill_r(x, 282, 9, 9, 4, c);
+                    x += 14;
+                }
+                lcd.text4(x, 291, t, &BODY, DIM, BG);
+                x += text4_width(t, &BODY) + if c == BG { 8 } else { 14 };
+            }
         }
     }
     let mut h = 1;

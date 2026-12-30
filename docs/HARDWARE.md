@@ -82,6 +82,10 @@ At start-up, before anything else: the transmit gates (PC15, PB11) low, the rela
 - **Two BK4819s, each on its own bit-banged bus.** Only BK-A receives, and in this firmware only BK-A
   transmits. BK-B has no receive input and is kept asleep (REG_30 0, REG_37 0x1D00). Both answer ID 0x4819.
   [fagci] [radio]
+- **BK-B hears nothing of the aerial (measured on the radio, 2026-12-30, with a test build).** Woken as a receiver it works: the harmonics of
+  the 26 MHz clock both chips share are 20 to 34 dB over its floor, 9 of 9, and its floor is -128 to -131 dBm. But of FM broadcast, TETRA and TV
+  signals at -58 to -78 dBm on BK-A it shows nothing: 48 to 66 dB deafer at the least. Awake it costs BK-A nothing (0.8 dB at most), and
+  both looked at 108 channels a second together, 55 alone. So a scan with both needs a wire to its input, not firmware. [radio]
 - **BK-B can transmit while BK-A receives.** Stock's own crossband repeater ("UV Repeater", v1.12 to v1.16) works so, and the V2
   schematic agrees: BK-B's microphone input is BK-A's audio output (a 0 ohm link; the radio's microphone doesn't reach it),
   its output goes to the same amplifiers and to A1, its REG_33 0x10 turns them from BK-A's signal to its own, and their supply
@@ -116,12 +120,13 @@ At start-up, before anything else: the transmit gates (PC15, PB11) low, the rela
 | DCS receive | REG_51 0x0333 (23-bit, auto bandwidths, gain 51), REG_07 0x0AD7 (the 134.4 Hz bit rate), the Golay codeword into REG_08 in two halves. Heard: REG_0C bit 14 normal, bit 15 inverted | [fagci] [radio] |
 | 55 Hz tail (tail elimination) | REG_07 0x21CD; REG_0C bit 10 mutes the slot | [Ferrite] [radio] |
 | Tone search (sub-tone scan) | REG_51 0x0300, REG_07 0x0AD7. REG_68 bit 15 clear: a CTCSS tone, (REG_68 & 0x1FFF) x 0.4843 in 0.1 Hz. REG_69 bit 15 clear: a DCS word, (REG_69 & 0xFFF) << 12 \| (REG_6A & 0xFFF) | [fagci] [radio] |
-| DTMF decode | Coefficients in REG_09, REG_21 0x06D8, REG_24 0x8C7E, interrupt REG_3F bit 11. A symbol: REG_02 bit 11, its code in REG_0B bits 11-8 | [fagci] [radio] |
+| DTMF decode | Coefficients in REG_09, REG_21 0x06D8, REG_24 0x8C7E, interrupt REG_3F bit 11. A symbol: REG_02 bit 11, its code in REG_0B bits 11-8, which stays there; bit 12 is up while the tone is (95-122 ms for one of 100 ms, 46-76 for 50). Reported 30-50 ms into a tone, once in a while twice (8 ms apart seen: `app/src/once.rs`). It finds digits in noise as well: 3 in 285 s of static, bit 12 up for 46-56 ms | [fagci] [radio] |
 | AM and narrow AM | fagci's AM set (audio out, REG_31 bit 0, the audio and noise gate, a faster AGC); IF filter 10 kHz (AM) or 6 kHz (NAM). Not yet proven on air | [fagci] |
 | Frequency counter | Frequency-scan mode: REG_32 0x245/0x244; REG_0D bit 15 done; frequency = REG_0D bits 10-0 << 16 \| REG_0E. It reads low: a handheld on 446.006 came out at about 443.6 close by and 438.3 a few metres off, wherever BK-A was tuned; 0.8 s (0x8245) in place of 0.2 only steadies it. REG_67 at 446.006 read -47 dBm both times, its most; with nothing keyed, about -74 round 446 MHz, -63 round 145 (up to -56), and a steady -57 at 450.025 (12-23; from outside: an SDR hears a carrier at 450.030 on its own, and the radio others beside the multiples of 25 MHz, 150 to 525, all some 60 ppm high: some 25 MHz clock nearby) | [fagci] [radio] |
 | Fast tune (scope) | A REG_30 pulse after the frequency; 10 ms dwell | [fagci] [radio] |
 | Settle times | 40 ms after a retune before reading; a Watch look listens 120 ms (the squelch needs that long to open); a toned carrier gets 1 s for its tone | [radio] |
 | Squelch opening, on a steady carrier (v0.51) | With REG_4E's high byte 0x6F, as the chip starts: 63 ms after a retune or a wake, 105 at the worst. With 0x42 or 0x40: 36-45 ms. RSSI is right by 6 ms | [radio] |
+| Noise (REG_65) after a retune (2026-12-29) | Starts at 114 every time, whatever was there before, and falls to the channel's own with a time constant of 4.8 ms: right to 2 from 18 ms. Empty channels then read 50 to 65 through the 12 kHz filter and 73 to 80 through the 20 kHz one; a weak carrier (the radio's own at 456.000) 37 to 57, about 48. Any sooner a call reads as noise. 320 retunes, `linktest/tests/data/noise-settle.csv` has 77 | [radio] |
 | False opens in 300 ms, 20 quiet channels | Squelch 4 and 5: none, at 0x6F, 0x48, 0x42 or 0x40. Squelch 2: 4, 12, 19 and 20 of 20. So a scan uses 0x42 from squelch 4 up | [radio] |
 | Sleep (Battery Save) | REG_30 0 and REG_37's sleep value; awake again it is heard as after a retune | [fagci] [radio] |
 | A steady test carrier | 156.000 MHz, a harmonic of the 26 MHz crystal; loud only while the main loop is paused (DEBUG 01) | [radio] |
@@ -270,6 +275,10 @@ At start-up, before anything else: the transmit gates (PC15, PB11) low, the rela
 
 - **Reading:** PA7 into ADC1 channel 7, a 347/47 divider on 3.3 V. [fagci]
 - **Gauge:** Ferrite's own (`ferrite_core::battery`) on stock's default thresholds. [Ferrite]
+- **The percentage (v0.109)** is Ferrite's of v0.9.19: a measured lithium cell, twice, less the 0.10 to 0.16 V an RT-950 reads under its
+  supply. What this radio reads under or over isn't known, and from 20 to 50 % a point is only 5 mV, so there the number can be
+  several points out. The low warning and the transmit cut-off are on the thresholds, as before. Before and now: 8.0 V 87 % and 88 %;
+  7.5 V 53 and 48; 7.4 V 48 and 29; 7.3 V 43 and 15; 7.0 V 24 and 4. So the icon is red (30 %) from 7.4 V down, not 7.1. [Ferrite]
 - **Not yet checked against a meter:** Status (MENU 0 0) shows its reading.
 
 ## SPI flash
@@ -286,17 +295,20 @@ At start-up, before anything else: the transmit gates (PC15, PB11) low, the rela
     the RT-880G's v1.14 or nicFW's 5.08 and 5.18 is an address in it: the few that look like one are pairs of instructions or
     text. Another version's pictures could be longer, so an installer asks the radio whether the place is blank, all of it.
     [radio, and the decompiled code]
+  - 0x352000-0x3DCFFF (556 KB) is stock's voice prompts, 8-bit sound, the same in all four full dumps of this radio (CRC-32 0x66B3F785 for
+    all of it). Stock's logo, the picture it starts with, is at 0x100000-0x1257FF. [radio]
   - The SI4732's SSB patch, stock's: 0x126000, 15,832 bytes (1,979 records of 8), the one whose hash Ferrite knows.
     **Only read**, never copied into this repository. Its check: `app/src/ssb.rs`. [radio]
 - **This firmware's areas:**
   - The store: 0x0D8000-0x0E9FFF, the event log 0x0F0000-0x0F1FFF and the slots' log
     0x0F2000-0x0F3FFF ([INTERNALS.md](INTERNALS.md)). What the decoders keep: 0x0FE000-0x0FFFFF ([DECODERS.md](DECODERS.md)).
-  - The screens that run from RAM, and three text fonts' pixels with them (v0.96): 0x3DD000-0x3FEFFF (136 KB; the flash's last
-    sector is left alone), 0x343000-0x351FFF (60 KB) for what doesn't fit there, and 0x0C6000-0x0D1FFF (48 KB) for what doesn't
-    fit in those. None is touched before it is needed.
-  - The fonts of the channel names and the large digits, and the help texts: 0x0F4000-0x0FBFFF (26,262 bytes used). Blank on the radio tried, and no address of stock's (v1.12 to v1.16: nothing between 0x0D7FFF and 0x100000), nor nicFW's (up to
-    0x08CFFF). [radio, and the decompiled code]
-- **Writes** go only to the store's sectors, and to the fonts' and the pages' areas when an install writes them over the link. The
+  - What an install writes is in one block since v0.109 (`app/src/flashmap.rs`): the screens that run from RAM and three text fonts' pixels at 0x343000-0x3A2FFF
+    (384 KB), the fonts of the channel names, the large digits and the help texts at 0x3A3000-0x3AAFFF (32 KB), then the boot picture at 0x3AB000-0x3D0FFF.
+    0x3D1000-0x3FEFFF isn't used; the flash's last sector is left alone.
+  - **That takes stock's voice prompts,** all but the last 48 KB. Stock plays what is there, so its voice is gone or noise until they are back (not tried): [RECOVERY.md](RECOVERY.md).
+  - v0.96 had the screens at 0x3DD000-0x3FEFFF (136 KB), then 0x343000-0x351FFF (60 KB), then 0x0C6000-0x0D1FFF (48 KB), and the fonts at 0x0F4000-0x0FBFFF. What is there stays.
+    All of those were blank on the radio tried, and no address of stock's (v1.12 to v1.16) nor nicFW's (up to 0x08CFFF). [radio, and the decompiled code]
+- **Writes** go only to the store's sectors, and to the fonts', the pages' and the boot picture's areas when they are written over the link. The
   driver checks the bounds and the JEDEC ID, and reads back each write. [radio]
 - **Clock:** SPI2 at 8.4 MHz since v0.49 (2.1 before). [radio]
 

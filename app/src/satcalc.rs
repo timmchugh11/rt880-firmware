@@ -3,11 +3,11 @@
 //!
 //! - [`set`]: a prediction started, its next satellite chosen, one satellite's constants made (Sgp4::new is the biggest piece).
 //! - [`run`]: with those constants, up to [`BUDGET`] places of the scan, or the open pass's place this second.
-//! - [`tune`]: from that place the frequencies, and the slot on them; the alarm's words.
+//! - [`tune`]: from that place the frequencies, and the slot on them; the alarm's words; what is followed, in a list written again.
 //!
 //! The scan finds what Ferrite's Plan does (pass.rs: the same steps, the same bisections, soonest first), kept in fewer bytes:
 //! the order of the full scans is looked up in the first rises instead of sorted, and a pass goes into the list as it is found.
-use crate::sats::{Phase, Scan, Sats, NO_PASS, SOON};
+use crate::sats::{Phase, Scan, Sats, NO_PASS, SOON, WAITS};
 use crate::App;
 use ferrite_core::freq::Freq10;
 use ferrite_core::sat::data::Prefs;
@@ -120,7 +120,7 @@ fn sun(unix: u32) -> [f32; 3] {
 #[inline(never)]
 pub(crate) fn run(app: &mut App) {
     let s = &mut app.sat;
-    if s.on_pass && s.looked != s.sec {
+    if s.due() {
         see(s);
     } else if !step(s) {
         s.scan.on = false;
@@ -240,6 +240,9 @@ fn see(s: &mut Sats) {
 /// The alarm's words, or what is left to do for the open pass this second: its frequencies, the slot on them.
 #[inline(never)]
 pub(crate) fn tune(app: &mut App) {
+    if app.sat.ids_of != app.store.sats.ver {
+        return find(app);
+    }
     if core::mem::take(&mut app.sat.say) {
         return say(app);
     }
@@ -279,6 +282,52 @@ pub(crate) fn tune(app: &mut App) {
     take(app, &t, &pr);
 }
 
+/// The list was written: the open pass, the alarm and the one satellite listed are where their numbers are now. (Ferrite's
+/// sat_rebind, and its alarm's.)
+///
+/// - A number the list doesn't have, or two of it have (or 0): there is no pass, or no alarm, and that is said.
+/// - But for a Write broken off, without the info at its end: the pass and the alarm wait for the next list, until the pass is over.
+fn find(app: &mut App) {
+    let (st, s) = (&app.store, &mut app.sat);
+    let [cur, alarm, only] = [s.cur.sat, s.alarm.sat, s.only_list.wrapping_sub(1)].map(|k| s.ids.get(k as usize).map_or(0, |&n| n));
+    (s.ids, s.ids_of) = ([0; 34], st.sats.ver);
+    let (mut at, mut b) = (0, [0u8; REC_LEN]);
+    while st.sat_step(&mut at, &mut b) {
+        s.ids[(b[3] & 31) as usize] = crate::store::le32(&b, 4);
+    }
+    let ids = &mut s.ids;
+    let mut place = |id: u32, wait: u8| {
+        let mut at = (0..WAITS).filter(|&k| id != 0 && ids[k as usize] == id);
+        match (at.next(), at.next()) {
+            (Some(k), None) => k,
+            _ if st.sats.short && wait != 0 => {
+                ids[wait as usize] = id;
+                wait
+            }
+            _ => u8::MAX,
+        }
+    };
+    s.only_list = place(only, 0).wrapping_add(1);
+    let mut gone = "";
+    for (p, id, wait) in [(&mut s.cur, cur, WAITS), (&mut s.alarm, alarm, WAITS + 1)] {
+        if p.dur == 0 {
+            continue;
+        }
+        p.sat = place(id, wait);
+        if p.sat == u8::MAX {
+            *p = NO_PASS;
+            gone = if wait > WAITS { "Alarm off" } else if s.on_pass { "Satellite gone" } else { gone };
+        }
+    }
+    // what was found, or was being looked for, is of the places as they were
+    (s.n, s.phase, s.scan.on, s.who, s.looked, s.track_of) = (0, Phase::Idle, false, 0, 0, (0, 0));
+    app.full |= s.on_pass;
+    if !gone.is_empty() {
+        s.say = false;
+        app.note(gone, if gone.len() < 10 { "its satellite is gone" } else { "not in the list now" });
+    }
+}
+
 /// SAT-12: "SO-50 5 min", "62°, rises SW".
 fn say(app: &mut App) {
     let p = app.sat.alarm;
@@ -301,9 +350,10 @@ fn take(app: &mut App, t: &Transponder, pr: &Prefs) {
         if a == crate::msgs::C && app.msgs.own.is_some() {
             return;
         }
-        crate::scan::leave(app, app.active);
         crate::fm::stop(app);
-        let own = app.zw.back[a].take().unwrap_or(app.slots[a]);
+        let own = *app.own_slot(a);
+        app.zw.back[a] = None;
+        crate::scan::leave(app, app.active);
         app.sat.own = Some((a as u8, app.mute >> a & 1 | (app.off >> a & 1) << 1, own));
         app.mute &= !(1 << a);
         app.off &= !(1 << a);
