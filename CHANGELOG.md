@@ -8,7 +8,7 @@ v0.97 to v0.108 weren't published. It still receives only, unless built with `--
   firmware, it has no voice, or noise, until they are back. The installer asks first, and saves a copy on your computer: **keep that file.** `rt880_flash.py PORT THAT-FILE --voice`, or RT880 Console 0.5.0, puts it back
   ([RECOVERY.md](docs/RECOVERY.md)). That works in an emulator; it hasn't been done on a radio.
 - **To install it, use this version's tools or RT880 Console 0.5.0:** older ones refuse the file. Channels and settings stay.
-- **Scans and Watch on Zones are much faster:** 52 channels a second on the radio, 14 before. An empty channel is left as soon as its noise says so ([RECEIVE.md](docs/RECEIVE.md)). No real call has been tried with it yet: tell us if it passes one over.
+- **Scans and Watch on Zones are much faster:** Watch on Zones looks at about 32 channels a second on the radio (before: 12, by an emulator), and at 52 with a cable in use (before: 14, on the radio). (This gave only the figures with a cable at first; a cable keeps the processor awake.) An empty channel is left as soon as its noise says so ([RECEIVE.md](docs/RECEIVE.md)). No real call has been tried with it yet: tell us if it passes one over.
 - **Your own picture at the start** ([SYSTEM.md](docs/SYSTEM.md)): sent by Console or `tools/rt880_picture.py`, then MENU 0 7 3 3, Picture.
 - **Menus are quicker:** a step takes 44 ms, 143 before. Only what changed is drawn.
 - **On Ferrite 0.9.20.** Two menu numbers are other ones: a scan's Advanced is 0 1 7 (was 0 1 6), Airband 8.33 is 0 7 3 5 (was 0 7 3 4).

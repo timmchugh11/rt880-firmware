@@ -23,7 +23,7 @@ Home: a card that receives says RX, in a frame on the active card, and the other
 meter is grey while the squelch is shut.
 
 **A scan and Watch on Zones are much faster since v0.109.** An empty channel is left after 20 to 30 ms, not 70 to 80: its noise is read twice, and both times it has to be well over the squelch's limit. On any doubt, on AM and at squelch 0 a channel gets its
-whole time as before. Timed on the radio: Watch on Zones 52 channels a second, 14 before; a scan of two channels 44. In an emulator, with the noise as measured on that radio, all 96 calls made up for it were found.
+whole time as before. Timed on the radio: Watch on Zones about 32 channels a second, and 52 while a cable is in use, which keeps the processor from resting between two looks (14 before; without a cable 12, by an emulator); a scan of two channels 44. In an emulator, with the noise as measured on that radio, all 96 calls made up for it were found.
 No real call has been tried yet.
 
 ## HF mode

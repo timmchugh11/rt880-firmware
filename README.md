@@ -29,7 +29,7 @@ doesn't support it: please don't take its faults to them. What is known of the R
 | Receive FM and NFM, squelch, CTCSS, DCS, DTMF decoding, S-meter | Daily use |
 | FM broadcast with RDS | Daily use |
 | Watch over three slots, scan, monitor, mute, band scope with waterfall, frequency counter, tone search | Used on the radio |
-| **[New in v0.109](CHANGELOG.md)**: much faster scans and Watch on Zones | Timed on the radio: 14 channels a second before, 52 now. No real call caught with it yet, only made-up ones |
+| **[New in v0.109](CHANGELOG.md)**: much faster scans and Watch on Zones | Timed on the radio: about 32 channels a second, and 52 with a cable in use, where it was 14. No real call caught with it yet, only made-up ones |
 | [A picture of your own at the start](docs/SYSTEM.md), v0.109 | Sent to the radio and read back the same |
 | **[New in v0.96](CHANGELOG.md)** | **Much of it has only been opened on the radio and tested on a PC** |
 | [Pager](docs/DECODERS.md) (POCSAG 512, 1200, 2400) and Morse IDs, read off the air | Test signals: 48 of 48 pages, 2 of 2 IDs. No other radio's yet |
